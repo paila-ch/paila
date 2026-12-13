@@ -1,0 +1,252 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const DEFAULT_CONFIG = Object.freeze({
+  bridgeUrl: 'http://127.0.0.1:8765',
+  bridgeToken: '',
+  stateDir: path.join(os.homedir(), '.paila', 'state'),
+  mode: Object.freeze({
+    pocketIntervalMs: 60_000,
+    dockedIntervalMs: 15_000,
+    lowPowerMultiplier: 3,
+    chargeCapAlertPct: 80,
+    batteryLowPct: 20,
+    thermalThrottleLevel: 3,
+  }),
+  edgeVoice: Object.freeze({
+    wakeWord: 'paila',
+    sttEndpoint: '',
+    ttsEndpoint: '',
+    vadThresholdRms: 500,
+    timeoutMs: 10_000,
+  }),
+  sip: Object.freeze({
+    enabled: false,
+    registrar: '',
+    username: '',
+    password: '',
+    displayName: 'PAILA Assistant',
+    allowedAutoAnswerNumbers: Object.freeze([]),
+  }),
+  ownerApproval: Object.freeze({
+    webhookUrl: '',
+    webhookToken: '',
+    timeoutMs: 10_000,
+  }),
+  llm: Object.freeze({
+    fastEndpoint: '',
+    frontierEndpoint: '',
+    apiKey: '',
+    timeoutMs: 20_000,
+  }),
+});
+
+function toPositiveInt(raw, fallback, { min = 1, max = 86_400_000 } = {}) {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) return fallback;
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new RangeError(`Expected integer in [${min}, ${max}], got "${raw}"`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    throw new RangeError(`Expected integer in [${min}, ${max}], got "${raw}"`);
+  }
+  return n;
+}
+
+function validateOptionalHttpUrl(raw, fieldName) {
+  const trimmed = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!trimmed) return '';
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new TypeError(`${fieldName} must be a valid HTTP(S) URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new TypeError(`${fieldName} must use http: or https:`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+function parseCsvList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => String(v).trim()).filter(Boolean);
+  }
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  return raw.split(',').map((v) => v.trim()).filter(Boolean);
+}
+
+function resolveStateDir(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return DEFAULT_CONFIG.stateDir;
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/')) return path.resolve(os.homedir(), trimmed.slice(2));
+  return path.resolve(trimmed);
+}
+
+function redactUrlCredentials(rawUrl) {
+  if (!rawUrl) return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.username && !parsed.password) return rawUrl;
+    if (parsed.username) parsed.username = 'REDACTED';
+    if (parsed.password) parsed.password = 'REDACTED';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+/**
+ * Load PAILA Brain configuration from optional JSON file + environment overrides.
+ */
+export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PATH || '' } = {}) {
+  let fileCfg = {};
+  if (configPath && fs.existsSync(configPath)) {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new TypeError('PAILA config file must contain a JSON object');
+    }
+    fileCfg = parsed;
+  }
+
+  const bridgeUrl = validateOptionalHttpUrl(
+    env.PAILA_BRIDGE_URL ?? fileCfg.bridgeUrl ?? DEFAULT_CONFIG.bridgeUrl,
+    'bridgeUrl'
+  );
+  if (!bridgeUrl) {
+    throw new TypeError('bridgeUrl is required');
+  }
+
+  const cfg = {
+    bridgeUrl,
+    bridgeToken: String(env.PAILA_BRIDGE_TOKEN ?? fileCfg.bridgeToken ?? ''),
+    stateDir: resolveStateDir(env.PAILA_STATE_DIR ?? fileCfg.stateDir),
+    mode: {
+      pocketIntervalMs: toPositiveInt(
+        env.PAILA_POCKET_INTERVAL_MS ?? fileCfg.mode?.pocketIntervalMs,
+        DEFAULT_CONFIG.mode.pocketIntervalMs,
+        { min: 1_000, max: 3_600_000 }
+      ),
+      dockedIntervalMs: toPositiveInt(
+        env.PAILA_DOCKED_INTERVAL_MS ?? fileCfg.mode?.dockedIntervalMs,
+        DEFAULT_CONFIG.mode.dockedIntervalMs,
+        { min: 1_000, max: 3_600_000 }
+      ),
+      lowPowerMultiplier: toPositiveInt(
+        env.PAILA_LOW_POWER_MULTIPLIER ?? fileCfg.mode?.lowPowerMultiplier,
+        DEFAULT_CONFIG.mode.lowPowerMultiplier,
+        { min: 1, max: 20 }
+      ),
+      chargeCapAlertPct: toPositiveInt(
+        env.PAILA_CHARGE_CAP_ALERT_PCT ?? fileCfg.mode?.chargeCapAlertPct,
+        DEFAULT_CONFIG.mode.chargeCapAlertPct,
+        { min: 50, max: 100 }
+      ),
+      batteryLowPct: toPositiveInt(
+        env.PAILA_BATTERY_LOW_PCT ?? fileCfg.mode?.batteryLowPct,
+        DEFAULT_CONFIG.mode.batteryLowPct,
+        { min: 5, max: 50 }
+      ),
+      thermalThrottleLevel: toPositiveInt(
+        env.PAILA_THERMAL_THROTTLE_LEVEL ?? fileCfg.mode?.thermalThrottleLevel,
+        DEFAULT_CONFIG.mode.thermalThrottleLevel,
+        { min: 1, max: 6 }
+      ),
+    },
+    edgeVoice: {
+      wakeWord: String(env.PAILA_WAKE_WORD ?? fileCfg.edgeVoice?.wakeWord ?? DEFAULT_CONFIG.edgeVoice.wakeWord)
+        .trim()
+        .toLowerCase() || 'paila',
+      sttEndpoint: validateOptionalHttpUrl(
+        env.PAILA_STT_ENDPOINT ?? fileCfg.edgeVoice?.sttEndpoint ?? '',
+        'edgeVoice.sttEndpoint'
+      ),
+      ttsEndpoint: validateOptionalHttpUrl(
+        env.PAILA_TTS_ENDPOINT ?? fileCfg.edgeVoice?.ttsEndpoint ?? '',
+        'edgeVoice.ttsEndpoint'
+      ),
+      vadThresholdRms: toPositiveInt(
+        env.PAILA_VAD_THRESHOLD_RMS ?? fileCfg.edgeVoice?.vadThresholdRms,
+        DEFAULT_CONFIG.edgeVoice.vadThresholdRms,
+        { min: 1, max: 32_767 }
+      ),
+      timeoutMs: toPositiveInt(
+        env.PAILA_VOICE_TIMEOUT_MS ?? fileCfg.edgeVoice?.timeoutMs,
+        DEFAULT_CONFIG.edgeVoice.timeoutMs,
+        { min: 500, max: 120_000 }
+      ),
+    },
+    sip: {
+      enabled: String(env.PAILA_SIP_ENABLED ?? fileCfg.sip?.enabled ?? 'false').trim().toLowerCase() === 'true',
+      registrar: String(env.PAILA_SIP_REGISTRAR ?? fileCfg.sip?.registrar ?? '').trim(),
+      username: String(env.PAILA_SIP_USERNAME ?? fileCfg.sip?.username ?? '').trim(),
+      password: String(env.PAILA_SIP_PASSWORD ?? fileCfg.sip?.password ?? ''),
+      displayName: String(env.PAILA_SIP_DISPLAY_NAME ?? fileCfg.sip?.displayName ?? DEFAULT_CONFIG.sip.displayName).trim(),
+      allowedAutoAnswerNumbers: parseCsvList(
+        env.PAILA_SIP_ALLOWED_NUMBERS ?? fileCfg.sip?.allowedAutoAnswerNumbers
+      ),
+    },
+    ownerApproval: {
+      webhookUrl: validateOptionalHttpUrl(
+        env.PAILA_OWNER_WEBHOOK_URL ?? fileCfg.ownerApproval?.webhookUrl ?? '',
+        'ownerApproval.webhookUrl'
+      ),
+      webhookToken: String(env.PAILA_OWNER_WEBHOOK_TOKEN ?? fileCfg.ownerApproval?.webhookToken ?? ''),
+      timeoutMs: toPositiveInt(
+        env.PAILA_OWNER_WEBHOOK_TIMEOUT_MS ?? fileCfg.ownerApproval?.timeoutMs,
+        DEFAULT_CONFIG.ownerApproval.timeoutMs,
+        { min: 500, max: 60_000 }
+      ),
+    },
+    llm: {
+      fastEndpoint: validateOptionalHttpUrl(
+        env.PAILA_LLM_FAST_ENDPOINT ?? fileCfg.llm?.fastEndpoint ?? '',
+        'llm.fastEndpoint'
+      ),
+      frontierEndpoint: validateOptionalHttpUrl(
+        env.PAILA_LLM_FRONTIER_ENDPOINT ?? fileCfg.llm?.frontierEndpoint ?? '',
+        'llm.frontierEndpoint'
+      ),
+      apiKey: String(env.PAILA_LLM_API_KEY ?? fileCfg.llm?.apiKey ?? ''),
+      timeoutMs: toPositiveInt(
+        env.PAILA_LLM_TIMEOUT_MS ?? fileCfg.llm?.timeoutMs,
+        DEFAULT_CONFIG.llm.timeoutMs,
+        { min: 1_000, max: 120_000 }
+      ),
+    },
+  };
+
+  return cfg;
+}
+
+/**
+ * Return a safe printable copy of config with all secrets redacted.
+ */
+export function redactConfig(cfg) {
+  const mask = (v) => (v ? '<REDACTED>' : '');
+  return {
+    ...cfg,
+    bridgeUrl: redactUrlCredentials(cfg.bridgeUrl),
+    bridgeToken: mask(cfg.bridgeToken),
+    edgeVoice: {
+      ...cfg.edgeVoice,
+      sttEndpoint: redactUrlCredentials(cfg.edgeVoice?.sttEndpoint),
+      ttsEndpoint: redactUrlCredentials(cfg.edgeVoice?.ttsEndpoint),
+    },
+    sip: { ...cfg.sip, password: mask(cfg.sip?.password) },
+    ownerApproval: {
+      ...cfg.ownerApproval,
+      webhookUrl: redactUrlCredentials(cfg.ownerApproval?.webhookUrl),
+      webhookToken: mask(cfg.ownerApproval?.webhookToken),
+    },
+    llm: {
+      ...cfg.llm,
+      fastEndpoint: redactUrlCredentials(cfg.llm?.fastEndpoint),
+      frontierEndpoint: redactUrlCredentials(cfg.llm?.frontierEndpoint),
+      apiKey: mask(cfg.llm?.apiKey),
+    },
+  };
+}

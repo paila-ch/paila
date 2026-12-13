@@ -1,3 +1,35 @@
 # PAILA — Pocket AI Live Assistant
 
-Dedicated-smartphone personal AI assistant ("a small data center in your pocket").
+**Always live. Always loyal. On its own dedicated smartphone — its own small data center in your pocket.**
+
+## Repository Layout
+- `android/bridge-core/` — Pure Kotlin/JVM MCP JSON-RPC 2.0 server (`McpServer`), `ToolRegistry`, deterministic 3-tier `PolicyGate`, and JUnit 4 test suite.
+- `android/app/` — Native Android Foreground Service APK (`io.paila.bridge`) exposing telephony/SMS, headless notification direct-reply, Accessibility UI automation, GPS/BLE/NFC/ambient sensors, camera/TTS, and a live Tier-2 owner approval UI.
+- `bridge-client/` — Zero-dependency Node.js 22+ MCP client and CLI (`npm run bridge:cli`). Works identically over localhost (Phase 2 on-phone) or over an encrypted tunnel (Phase 1 remote brain).
+- `brain/` — Phase 2 standalone on-phone Linux brain (Termux / Pixel AVF Linux):
+  - `mode-controller.mjs` — Pocket / Docked / Low-Power state machine + 24/7 battery charge-cap alerts
+  - `memory-store.mjs` — Zero-native-dependency local-first JSONL episodic + hybrid semantic memory
+  - `router.mjs` — 3-tier Edge/Fast/Frontier router with strict untrusted-input taint propagation
+  - `edge-voice.mjs` — Edge Tier-0 PCM16 VAD, wake-word detection, local STT/TTS adapters
+  - `sip-voice.mjs` — SIP/VoIP call coordinator gated by `PolicyGate` Tier-2 approval
+  - `approval-relay.mjs` — Deduplicated Tier-2 owner approval relay to the user's personal phone
+  - `heartbeat.mjs` & `index.mjs` — Adaptive heartbeat daemon & CLI
+- `docs/MCP_SPEC.md` & `docs/ARCHITECTURE.md` — Protocol and architecture specifications.
+
+## Quick Start
+
+```bash
+# Run all Node.js tests (Phase 1 + Phase 2)
+npm test
+
+# Run Kotlin bridge-core JVM tests (works on both x86_64 and aarch64)
+npm run android:test
+
+# Build debug APK (requires x86_64 host / GitHub Actions CI for Android aapt2)
+npm run android:build
+
+# Install & run Brain on dedicated phone (Termux or AVF Linux)
+./brain/scripts/install-termux.sh
+./brain/scripts/run-brain.sh --status
+./brain/scripts/run-brain.sh --once
+```
