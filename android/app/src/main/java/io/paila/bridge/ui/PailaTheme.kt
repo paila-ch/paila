@@ -45,19 +45,19 @@ data class PailaPalette(
             animate = true
         )
 
-        /** Boox / E-Ink readers and daylight use. */
+        /** Boox / E-Ink readers and daylight use: pure white canvas, true black ink, crisp borders (zero muddy dithering). */
         val PAPER = PailaPalette(
             mode = PailaHumanFormatter.THEME_PAPER,
-            bg = Color.parseColor("#FAF8F3"),
+            bg = Color.parseColor("#FFFFFF"),
             card = Color.parseColor("#FFFFFF"),
-            cardBorder = Color.parseColor("#CBD5E1"),
-            textPrimary = Color.parseColor("#0F172A"),
-            textMuted = Color.parseColor("#475569"),
-            live = Color.parseColor("#047857"),
-            accent = Color.parseColor("#0369A1"),
-            amber = Color.parseColor("#B45309"),
-            paused = Color.parseColor("#64748B"),
-            btnPrimaryBg = Color.parseColor("#0F172A"),
+            cardBorder = Color.parseColor("#1E293B"),
+            textPrimary = Color.parseColor("#000000"),
+            textMuted = Color.parseColor("#1F2937"),
+            live = Color.parseColor("#065F46"),
+            accent = Color.parseColor("#075985"),
+            amber = Color.parseColor("#92400E"),
+            paused = Color.parseColor("#374151"),
+            btnPrimaryBg = Color.parseColor("#000000"),
             btnPrimaryText = Color.parseColor("#FFFFFF"),
             animate = false
         )
