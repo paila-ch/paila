@@ -1,5 +1,6 @@
 # Build & tool outputs
 node_modules/
+dist/
 android/.gradle/
 android/build/
 android/app/build/

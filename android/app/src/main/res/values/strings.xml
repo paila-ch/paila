@@ -4,4 +4,6 @@
     <string name="notification_bridge_label">PAILA Notification Bridge</string>
     <string name="accessibility_bridge_label">PAILA UI Automation Bridge</string>
     <string name="accessibility_bridge_description">Allows PAILA on its dedicated phone to inspect and operate apps via the local policy-gated MCP bridge.</string>
+    <string name="device_admin_label">PAILA Dedicated Phone Manager</string>
+    <string name="device_admin_description">Zero-root Device Owner management for PAILA on its own dedicated smartphone: persistent permissions, live status face, and docked power settings.</string>
 </resources>

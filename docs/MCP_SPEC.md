@@ -14,9 +14,9 @@ Enforced in native Kotlin code, never in prompts:
 
 | Tier | Behavior | Examples |
 |---|---|---|
-| **Tier 0 (Autonomous)** | Always allowed (read-only sensors & status) | `phone.device_status`, `phone.notifications_list`, `phone.sms_list`, `phone.call_status`, `phone.location_get`, `phone.ble_scan`, `phone.nfc_last`, `phone.ui_dump`, `phone.media_status`, `phone.approvals_list` |
-| **Tier 1 (Bounded)** | Allowed for `source="trusted"` within allowlists & non-sensitive packages; escalates to Tier 2 if `source="untrusted"` or out of bounds | `phone.notify_reply`, `phone.sms_send` (allowlisted contacts), `phone.ui_act` (non-sensitive packages), `phone.camera_snap`, `phone.audio_speak` |
-| **Tier 2 (Owner Approval)** | Always requires single-use, TTL-bound owner approval (`approvalId` + `approvalToken`) cryptographically bound to exact `toolName` + canonical JSON `argsHash` | `phone.call_place`, `phone.sms_send` (non-allowlisted), `phone.ui_act` (settings/banking/wallet/bridge), any Tier 1/2 call triggered by `source="untrusted"` |
+| **Tier 0 (Autonomous)** | Always allowed (read-only sensors & status, even when `PolicyGate.paused` is active) | `phone.device_status`, `phone.notifications_list`, `phone.sms_list`, `phone.call_status`, `phone.location_get`, `phone.ble_scan`, `phone.nfc_last`, `phone.ui_dump`, `phone.media_status`, `phone.approvals_list`, `phone.device_owner_status` |
+| **Tier 1 (Bounded)** | Allowed for `source="trusted"` within allowlists & non-sensitive packages; escalates to Tier 2 if `source="untrusted"` or out of bounds; denied when `PolicyGate.paused` is active | `phone.notify_reply`, `phone.sms_send` (allowlisted contacts), `phone.ui_act` (non-sensitive packages), `phone.camera_snap`, `phone.audio_speak` |
+| **Tier 2 (Owner Approval)** | Always requires single-use, TTL-bound owner approval (`approvalId` + `approvalToken`) cryptographically bound to exact `toolName` + canonical JSON `argsHash`; denied when `PolicyGate.paused` is active | `phone.call_place`, `phone.kiosk_mode`, `phone.sms_send` (non-allowlisted), `phone.ui_act` (settings/banking/wallet/bridge), any Tier 1/2 call triggered by `source="untrusted"` |
 
 ## Registered Tools
 1. `phone.device_status` (T0) — Battery %, charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).
@@ -35,3 +35,5 @@ Enforced in native Kotlin code, never in prompts:
 14. `phone.camera_snap` (T1) — Camera permission & lens verification only (returns `cameraId`; no image capture yet).
 15. `phone.audio_speak` (T1) — On-device TTS utterance.
 16. `phone.approvals_list` (T0) — List pending/recent Tier-2 approval requests.
+17. `phone.device_owner_status` (T0) — Inspect Android Enterprise Device Owner provisioning, lock-task readiness, runtime permission grants, and physical `PolicyGate.paused` state.
+18. `phone.kiosk_mode` (T2) — Enable/disable Live-Face Lock-Task mode on a Device-Owner provisioned phone (requires explicit owner approval).

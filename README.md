@@ -14,12 +14,13 @@
   - `sip-voice.mjs` — SIP/VoIP call coordinator gated by `PolicyGate` Tier-2 approval
   - `approval-relay.mjs` — Deduplicated Tier-2 owner approval relay to the user's personal phone
   - `heartbeat.mjs` & `index.mjs` — Adaptive heartbeat daemon & CLI
-- `docs/MCP_SPEC.md` & `docs/ARCHITECTURE.md` — Protocol and architecture specifications.
+- `provisioning/` — Phase 3 zero-root Android Enterprise Device-Owner QR provisioning generator (`npm run provision:qr`), plus `PailaDeviceAdminReceiver`, `DeviceOwnerController`, `PailaBootReceiver`, physical Pause kill-switch (`PolicyGate.paused`), and Live Status Face UI in `android/app/`.
+- `docs/MCP_SPEC.md`, `docs/ARCHITECTURE.md`, & `docs/PHASE3_DEVICE_OWNER.md` — Protocol, architecture, and QR provisioning specifications.
 
 ## Quick Start
 
 ```bash
-# Run all Node.js tests (Phase 1 + Phase 2)
+# Run all Node.js tests (Phase 1 + Phase 2 + Phase 3)
 npm test
 
 # Run Kotlin bridge-core JVM tests (works on both x86_64 and aarch64)

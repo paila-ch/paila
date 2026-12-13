@@ -87,6 +87,10 @@ class PolicyGate(
         addAll(sensitivePackages)
     }
 
+    /** Physical mute/pause kill-switch controlled from the dedicated phone UI. */
+    @Volatile
+    var paused: Boolean = false
+
     fun setAllowedRecipients(recipients: Collection<String>) {
         allowedRecipients.clear()
         recipients.forEach { allowedRecipients.add(normalizeRecipient(it)) }
@@ -102,6 +106,10 @@ class PolicyGate(
 
         if (defaultTier == CapabilityTier.TIER_0_AUTONOMOUS) {
             return PolicyDecision.Allow
+        }
+
+        if (paused) {
+            return PolicyDecision.Deny("PAILA is paused via physical mute switch on the dedicated phone")
         }
 
         val escalationReason = computeEscalationReason(toolName, defaultTier, arguments, context)

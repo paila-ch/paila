@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import io.paila.bridge.admin.DeviceOwnerController
 import io.paila.bridge.capabilities.CommsProvider
 import io.paila.bridge.capabilities.DeviceStatusProvider
 import io.paila.bridge.capabilities.MediaProvider
@@ -25,6 +26,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArraySet
 
 /**
  * Foreground service hosting the local-only PAILA Hardware MCP Server (127.0.0.1:8765).
@@ -43,17 +45,21 @@ class PailaBridgeService : Service() {
         val allowlist = prefs.getStringSet(KEY_ALLOWED_RECIPIENTS, emptySet()) ?: emptySet()
 
         val deviceStatus = DeviceStatusProvider(this)
+        val deviceOwner = DeviceOwnerController(this)
         val comms = CommsProvider(this)
         sensorRadioProvider = SensorRadioProvider(this).apply { startSensors() }
         mediaProvider = MediaProvider(this).apply { initTts() }
 
-        val gate = PolicyGate(allowedRecipients = allowlist)
+        val gate = PolicyGate(allowedRecipients = allowlist).apply {
+            paused = prefs.getBoolean(KEY_PAUSED, false)
+        }
+        kioskModeRequested = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, false)
         val registry = ToolRegistry(
             policyGate = gate,
             activePackageProvider = { UiAutomationBridge.resolveActivePackage() },
             notificationPackageResolver = { key -> NotificationBridge.getPackageForKey(key) }
         )
-        registerAllTools(registry, deviceStatus, comms, sensorRadioProvider, mediaProvider, gate)
+        registerAllTools(registry, deviceStatus, deviceOwner, comms, sensorRadioProvider, mediaProvider, gate)
 
         val server = McpServer(
             registry = registry,
@@ -66,12 +72,17 @@ class PailaBridgeService : Service() {
             mcpServer = server
             runningPort = server.boundPort
             activePolicyGate = gate
+            activeDeviceStatusProvider = deviceStatus
+            activeSensorRadioProvider = sensorRadioProvider
         } catch (_: Exception) {
             runningPort = -1
             activePolicyGate = null
+            activeDeviceStatusProvider = null
+            activeSensorRadioProvider = null
         }
 
         startForegroundNotification()
+        notifyStateChanged()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,6 +95,9 @@ class PailaBridgeService : Service() {
         mcpServer = null
         runningPort = -1
         activePolicyGate = null
+        activeDeviceStatusProvider = null
+        activeSensorRadioProvider = null
+        notifyStateChanged()
         sensorRadioProvider.stopSensors()
         mediaProvider.shutdown()
         super.onDestroy()
@@ -125,6 +139,7 @@ class PailaBridgeService : Service() {
     private fun registerAllTools(
         registry: ToolRegistry,
         deviceStatus: DeviceStatusProvider,
+        deviceOwner: DeviceOwnerController,
         comms: CommsProvider,
         sensors: SensorRadioProvider,
         media: MediaProvider,
@@ -297,6 +312,55 @@ class PailaBridgeService : Service() {
                 }
             )
         )
+        registry.register(
+            ToolDefinition(
+                name = "phone.device_owner_status",
+                description = "Inspect Android Enterprise Device Owner provisioning, lock-task readiness, runtime permissions, and physical pause state.",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = emptySchema(),
+                handler = {
+                    deviceOwner.getStatus(
+                        policyGatePaused = gate.paused,
+                        kioskRequested = kioskModeRequested
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.kiosk_mode",
+                description = "Enable or disable PAILA Live-Face Lock-Task kiosk mode on a Device-Owner provisioned phone (Tier 2: always requires owner approval).",
+                tier = CapabilityTier.TIER_2_APPROVAL,
+                inputSchema = schemaOf("enable" to "boolean", required = listOf("enable")),
+                handler = { args ->
+                    if (!args.has("enable") || args.opt("enable") !is Boolean) {
+                        JSONObject().put("ok", false).put("error", "Boolean 'enable' is required")
+                    } else {
+                        val enable = args.getBoolean("enable")
+                        if (deviceOwner.isDeviceOwner() && (enable || !deviceOwner.isLockTaskPermitted())) {
+                            deviceOwner.applyManagedPolicies()
+                        }
+                        if (!deviceOwner.isDeviceOwner() || !deviceOwner.isLockTaskPermitted()) {
+                            JSONObject()
+                                .put("ok", false)
+                                .put("isDeviceOwner", deviceOwner.isDeviceOwner())
+                                .put("error", "Lock-Task kiosk mode requires Device Owner provisioning")
+                        } else {
+                            kioskModeRequested = enable
+                            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, enable)
+                                .apply()
+                            notifyStateChanged()
+                            JSONObject()
+                                .put("ok", true)
+                                .put("kioskModeRequested", enable)
+                                .put("note", "Live-Face Lock-Task state updated.")
+                        }
+                    }
+                }
+            )
+        )
     }
 
     private fun emptySchema(): JSONObject = JSONObject()
@@ -321,11 +385,37 @@ class PailaBridgeService : Service() {
         const val KEY_BRIDGE_TOKEN = "bridge_token"
         const val KEY_OWNER_TOKEN = "owner_token"
         const val KEY_ALLOWED_RECIPIENTS = "allowed_recipients"
+        const val KEY_PAUSED = "policy_gate_paused"
 
         @Volatile var runningPort: Int = -1
             private set
         @Volatile var activePolicyGate: PolicyGate? = null
             private set
+        @Volatile var activeDeviceStatusProvider: DeviceStatusProvider? = null
+            private set
+        @Volatile var activeSensorRadioProvider: SensorRadioProvider? = null
+            private set
+        @Volatile var kioskModeRequested: Boolean = false
+            internal set
+
+        private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
+
+        fun addStateListener(listener: () -> Unit) {
+            stateListeners.add(listener)
+        }
+
+        fun removeStateListener(listener: () -> Unit) {
+            stateListeners.remove(listener)
+        }
+
+        internal fun notifyStateChanged() {
+            stateListeners.forEach { listener ->
+                try {
+                    listener()
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         fun getOrCreateToken(prefs: android.content.SharedPreferences, key: String): String {
             val existing = prefs.getString(key, null)
