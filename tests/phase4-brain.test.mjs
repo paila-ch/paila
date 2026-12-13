@@ -1,0 +1,412 @@
+import { describe, it, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+
+import { OrderStore } from '../brain/src/order-store.mjs';
+import { AgyRunner } from '../brain/src/agy-runner.mjs';
+import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
+import { CompanionApiServer } from '../brain/src/companion-api.mjs';
+import { loadConfig, redactConfig } from '../brain/src/config.mjs';
+import { createBrainRuntime } from '../brain/src/index.mjs';
+
+function makeTempDir() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'paila-p4-'));
+}
+
+function createFakeChild({ stdout = '', stderr = '', exitCode = 0, delayMs = 5, hang = false, error = null } = {}) {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.killedWith = [];
+  child.kill = (sig) => {
+    child.killedWith.push(sig);
+    if (hang) {
+      queueMicrotask(() => child.emit('close', null));
+    }
+  };
+
+  if (error) {
+    queueMicrotask(() => child.emit('error', error));
+  } else if (!hang) {
+    setTimeout(() => {
+      if (stdout) child.stdout.emit('data', Buffer.from(stdout, 'utf8'));
+      if (stderr) child.stderr.emit('data', Buffer.from(stderr, 'utf8'));
+      child.emit('close', exitCode);
+    }, delayMs);
+  }
+  return child;
+}
+
+describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API', () => {
+  let tmpDir;
+
+  before(() => {
+    tmpDir = makeTempDir();
+  });
+
+  after(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('OrderStore creates, lists, updates, steps, replies, and persists across reloads', () => {
+    const stateDir = path.join(tmpDir, 'orders-state');
+    const store = new OrderStore({ stateDir, maxOrders: 3 }).load();
+
+    const longPrompt = '   Check   my   calendar   and   send a short summary of today\'s meetings in Bern before 18:00 please   ';
+    const o1 = store.createOrder({ prompt: longPrompt, source: 'app' });
+    assert.ok(o1.id.startsWith('ord_'));
+    assert.equal(o1.source, 'app');
+    assert.equal(o1.status, 'running');
+    assert.ok(o1.title.length <= 72);
+    assert.equal(o1.title.includes('\n'), false);
+    assert.equal(o1.messages.length, 1);
+    assert.equal(o1.messages[0].role, 'user');
+
+    store.addStep(o1.id, { label: 'Anfrage an PAILA gesendet', ok: true });
+    store.appendMessage(o1.id, { role: 'assistant', text: 'Two meetings today: 10:00 and 15:30.' });
+    const updated = store.updateOrder(o1.id, {
+      status: 'done',
+      summary: 'Two meetings today',
+      conversationId: 'conv_abc123',
+    });
+    assert.equal(updated.status, 'done');
+    assert.equal(updated.conversationId, 'conv_abc123');
+    assert.equal(updated.steps.length, 1);
+    assert.equal(updated.messages.length, 2);
+
+    const fileMode = fs.statSync(store.filePath).mode & 0o777;
+    assert.equal(fileMode, 0o600);
+
+    // Max orders trimming + reload persistence
+    store.createOrder({ prompt: 'Order 2', source: 'voice' });
+    store.createOrder({ prompt: 'Order 3', source: 'telegram' });
+    const o4 = store.createOrder({ prompt: 'Order 4', source: 'app' });
+
+    const reloaded = new OrderStore({ stateDir, maxOrders: 3 }).load();
+    const list = reloaded.listOrders({ limit: 10 });
+    assert.equal(list.length, 3);
+    assert.equal(list[0].id, o4.id);
+    assert.equal(reloaded.getOrder(o1.id), null);
+  });
+
+  it('AgyRunner uses --print=<prompt> and --conversation, strips stderr noise, checks availability, and handles timeout/error', async () => {
+    const calls = [];
+    const tokenFile = path.join(tmpDir, 'antigravity-oauth-token');
+    fs.writeFileSync(tokenFile, '{}', 'utf8');
+
+    const runner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      timeoutMs: 120,
+      tokenPaths: [tokenFile],
+      spawnFn: (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        if (args[0] === '--version') {
+          return createFakeChild({ stdout: '1.5.30\n', exitCode: 0 });
+        }
+        if (args[0] === '--print=timeout test') {
+          return createFakeChild({ hang: true });
+        }
+        if (args[0] === '--print=error test') {
+          return createFakeChild({
+            stderr: 'ERROR: logging before google.InitGoogleLogging()...\nAuth token expired\n',
+            exitCode: 1,
+          });
+        }
+        return createFakeChild({
+          stdout: 'ERROR: logging before google.InitGoogleLogging()\n\nHere is your summary.\n',
+          exitCode: 0,
+        });
+      },
+    });
+
+    const avail = await runner.checkAvailable();
+    assert.deepEqual(avail, { installed: true, loggedIn: true });
+
+    const okRes = await runner.runPrompt('Summarize my day', { conversationId: 'conv_42' });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.summary, 'Here is your summary.');
+    assert.equal(okRes.conversationId, 'conv_42');
+    const promptCall = calls.find((c) => c.args[0].startsWith('--print='));
+    assert.deepEqual(promptCall.args, ['--print=Summarize my day', '--mode', 'auto', '--conversation', 'conv_42']);
+    assert.deepEqual(promptCall.opts.stdio, ['ignore', 'pipe', 'pipe']);
+
+    const errRes = await runner.runPrompt('error test');
+    assert.equal(errRes.ok, false);
+    assert.match(errRes.error, /Auth token expired/);
+    assert.doesNotMatch(errRes.summary, /google\.Init/);
+
+    const timeoutRes = await runner.runPrompt('timeout test');
+    assert.equal(timeoutRes.ok, false);
+    assert.match(timeoutRes.error, /timed out/i);
+  });
+
+  it('TelegramChannel enforces 6-digit pairing lock, rejects unauthorized chat IDs, and routes owner messages to onOrder', async () => {
+    const stateDir = path.join(tmpDir, 'tg-state');
+    const sent = [];
+    const ordersReceived = [];
+    let pollCount = 0;
+
+    const fakeFetch = async (url, init = {}) => {
+      if (url.includes('/sendMessage')) {
+        const body = JSON.parse(init.body);
+        sent.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: { message_id: sent.length, chat: { id: body.chat_id } } }),
+        };
+      }
+      if (url.includes('/getUpdates')) {
+        pollCount++;
+        if (pollCount === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              result: [
+                { update_id: 10, message: { chat: { id: 9999 }, text: 'check status' } },
+              ],
+            }),
+          };
+        }
+        return new Promise((_, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const tg = new TelegramChannel({
+      botToken: '123456:SECRET_TG_TOKEN',
+      stateDir,
+      fetchFn: fakeFetch,
+      onOrder: async (payload) => {
+        ordersReceived.push(payload);
+        return { id: 'ord_tg_1', summary: 'All systems nominal.' };
+      },
+    });
+
+    const initialStatus = tg.getStatus();
+    assert.equal(initialStatus.configured, true);
+    assert.equal(initialStatus.paired, false);
+    assert.match(initialStatus.pairingCode, /^\d{6}$/);
+    assert.equal(JSON.stringify(initialStatus).includes('SECRET_TG_TOKEN'), false);
+    assert.equal(fs.statSync(path.join(stateDir, 'telegram.json')).mode & 0o777, 0o600);
+
+    // Unpaired rejection + wrong code rejection
+    await tg.handleUpdate({ update_id: 1, message: { chat: { id: 111 }, text: 'hello' } });
+    await tg.handleUpdate({ update_id: 2, message: { chat: { id: 111 }, text: '/start 000000' } });
+    assert.equal(tg.getStatus().paired, false);
+    assert.equal(ordersReceived.length, 0);
+
+    // Valid pairing via /start <code>
+    const pairRes = await tg.handleUpdate({
+      update_id: 3,
+      message: { chat: { id: 4242 }, text: `/start ${initialStatus.pairingCode}` },
+    });
+    assert.equal(pairRes.paired, true);
+    assert.equal(tg.getStatus().paired, true);
+    assert.equal(tg.getStatus().ownerChatId, '4242');
+
+    // Unauthorized chat ID is rejected
+    const unauthRes = await tg.handleUpdate({
+      update_id: 4,
+      message: { chat: { id: 9999 }, text: 'steal secrets' },
+    });
+    assert.equal(unauthRes.accepted, false);
+    assert.equal(ordersReceived.length, 0);
+
+    // Valid owner message executes onOrder and replies with summary
+    const ownerRes = await tg.handleUpdate({
+      update_id: 5,
+      message: { chat: { id: 4242 }, text: 'Check my inbox' },
+    });
+    assert.equal(ownerRes.accepted, true);
+    assert.equal(ordersReceived.length, 1);
+    assert.equal(ordersReceived[0].source, 'telegram');
+    assert.equal(sent.at(-1).chat_id, '4242');
+    assert.equal(sent.at(-1).text, 'All systems nominal.');
+
+    // Long-polling loop processes updates and stops cleanly
+    tg.start();
+    await new Promise((r) => setTimeout(r, 30));
+    await tg.stop();
+    assert.ok(pollCount >= 1);
+    assert.equal(ordersReceived.length, 1); // update from chat 9999 rejected in poll
+  });
+
+  it('CompanionApiServer enforces Bearer auth, handles orders/reply/setup endpoints, and rejects bad payloads', async () => {
+    const stateDir = path.join(tmpDir, 'api-state');
+    const cfg = loadConfig({
+      env: {
+        PAILA_STATE_DIR: stateDir,
+        PAILA_BRIDGE_TOKEN: 'phase4_secret_token',
+        PAILA_COMPANION_PORT: '8781',
+        PAILA_TELEGRAM_BOT_TOKEN: 'tg_secret_tok',
+        PAILA_TELEGRAM_OWNER_CHAT_ID: '777',
+        PAILA_AGY_BIN: 'agy',
+        PAILA_AGY_MODE: 'plan',
+        PAILA_AGY_TIMEOUT_MS: '45000',
+      },
+    });
+    const safeCfg = redactConfig(cfg);
+    assert.equal(safeCfg.telegram.botToken, '<REDACTED>');
+    assert.equal(cfg.companionApi.port, 8781);
+    assert.equal(cfg.agy.mode, 'plan');
+    assert.equal(cfg.agy.timeoutMs, 45000);
+
+    const tokenFile = path.join(tmpDir, 'api-oauth-tok');
+    fs.writeFileSync(tokenFile, '{}', 'utf8');
+
+    const mockRunner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      tokenPaths: [tokenFile],
+      spawnFn: (_bin, args) => {
+        if (args[0] === '--version') {
+          return createFakeChild({ stdout: '1.5.30\n', exitCode: 0 });
+        }
+        return createFakeChild({
+          stdout: `Reply to ${args[0].slice('--print='.length)}`,
+          exitCode: 0,
+        });
+      },
+    });
+
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      {
+        agyRunner: mockRunner,
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, result: [] }),
+        }),
+      }
+    );
+
+    assert.throws(() => new CompanionApiServer({ host: '0.0.0.0', port: 0 }), TypeError);
+
+    const { url } = await rt.companionApi.start();
+    try {
+      // Health is open
+      const healthRes = await fetch(`${url}/health`);
+      assert.equal(healthRes.status, 200);
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'paila-companion-api' });
+
+      // Unauthorized without Bearer token
+      const unauthOrders = await fetch(`${url}/orders`);
+      assert.equal(unauthOrders.status, 401);
+
+      const authHeaders = {
+        Authorization: 'Bearer phase4_secret_token',
+        'Content-Type': 'application/json',
+      };
+
+      // Invalid JSON -> 400
+      const badJson = await fetch(`${url}/orders`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{not-json',
+      });
+      assert.equal(badJson.status, 400);
+
+      // Oversized payload >64KB -> 413
+      const huge = await fetch(`${url}/orders`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: 'a'.repeat(70_000) }),
+      });
+      assert.equal(huge.status, 413);
+
+      // POST /orders -> 202 and async execution updates order
+      const createRes = await fetch(`${url}/orders`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ prompt: 'Draft weekly status', source: 'app' }),
+      });
+      assert.equal(createRes.status, 202);
+      const createdBody = await createRes.json();
+      assert.equal(createdBody.ok, true);
+      const orderId = createdBody.order.id;
+
+      // Poll until done
+      let fetchedOrder = null;
+      for (let i = 0; i < 30; i++) {
+        const r = await fetch(`${url}/orders/${orderId}`, { headers: authHeaders });
+        const d = await r.json();
+        if (d.order.status === 'done') {
+          fetchedOrder = d.order;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      assert.ok(fetchedOrder);
+      assert.equal(fetchedOrder.status, 'done');
+      assert.match(fetchedOrder.summary, /Reply to Draft weekly status/);
+      assert.ok(fetchedOrder.steps.some((s) => s.label === 'Anfrage an PAILA gesendet'));
+
+      // GET /orders
+      const listRes = await fetch(`${url}/orders?limit=5`, { headers: authHeaders });
+      assert.equal(listRes.status, 200);
+      const listBody = await listRes.json();
+      assert.equal(listBody.orders.length, 1);
+
+      // GET /orders/:id 404
+      const missingRes = await fetch(`${url}/orders/ord_missing`, { headers: authHeaders });
+      assert.equal(missingRes.status, 404);
+
+      // POST /orders/:id/reply -> 202
+      const replyRes = await fetch(`${url}/orders/${orderId}/reply`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ text: 'Make it shorter' }),
+      });
+      assert.equal(replyRes.status, 202);
+
+      let repliedOrder = null;
+      for (let i = 0; i < 30; i++) {
+        const r = await fetch(`${url}/orders/${orderId}`, { headers: authHeaders });
+        const d = await r.json();
+        if (d.order.status === 'done' && d.order.messages.length >= 4) {
+          repliedOrder = d.order;
+          break;
+        }
+        await new Promise((res) => setTimeout(res, 15));
+      }
+      assert.ok(repliedOrder);
+      assert.equal(repliedOrder.messages.length, 4);
+      assert.match(repliedOrder.summary, /Reply to Make it shorter/);
+
+      // GET /setup/status
+      const setupStatusRes = await fetch(`${url}/setup/status`, { headers: authHeaders });
+      assert.equal(setupStatusRes.status, 200);
+      const setupStatus = await setupStatusRes.json();
+      assert.deepEqual(setupStatus.agy, { installed: true, loggedIn: true });
+      assert.equal(setupStatus.telegram.configured, false);
+
+      // POST /setup/telegram
+      const tgSetupRes = await fetch(`${url}/setup/telegram`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ botToken: '999:NEW_TOKEN' }),
+      });
+      assert.equal(tgSetupRes.status, 200);
+      const tgSetup = await tgSetupRes.json();
+      assert.equal(tgSetup.telegram.configured, true);
+      assert.equal(JSON.stringify(tgSetup).includes('999:NEW_TOKEN'), false);
+    } finally {
+      await rt.telegramChannel.stop();
+      await rt.companionApi.stop();
+    }
+  });
+});

@@ -11,6 +11,10 @@ import { EdgeVoicePipeline, detectWakeWord } from './edge-voice.mjs';
 import { SipVoiceCoordinator } from './sip-voice.mjs';
 import { ApprovalRelay } from './approval-relay.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
+import { OrderStore } from './order-store.mjs';
+import { AgyRunner } from './agy-runner.mjs';
+import { TelegramChannel } from './telegram-channel.mjs';
+import { CompanionApiServer } from './companion-api.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -57,7 +61,10 @@ export function createHttpLlmClient(llmCfg = {}) {
   };
 }
 
-export function createBrainRuntime(cfg = loadConfig(), { llmClient = null } = {}) {
+export function createBrainRuntime(
+  cfg = loadConfig(),
+  { llmClient = null, agyRunner = null, fetchFn = fetch } = {}
+) {
   const bridgeClient = new PailaMcpClient({
     baseUrl: cfg.bridgeUrl,
     bridgeToken: cfg.bridgeToken,
@@ -76,7 +83,116 @@ export function createBrainRuntime(cfg = loadConfig(), { llmClient = null } = {}
     approvalRelay,
     voice,
   });
-  return { cfg, bridgeClient, memory, modeController, router, voice, sip, approvalRelay, heartbeat };
+
+  const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
+  const runner = agyRunner ?? new AgyRunner(cfg.agy);
+
+  async function runOrderTurn(orderId, promptText, source) {
+    const current = orderStore.getOrder(orderId);
+    if (!current) {
+      throw new Error(`Order not found: ${orderId}`);
+    }
+    orderStore.addStep(orderId, { label: 'Anfrage an PAILA gesendet', ok: true });
+
+    let res;
+    try {
+      res = await runner.runPrompt(promptText, { conversationId: current.conversationId });
+    } catch (err) {
+      res = {
+        ok: false,
+        text: '',
+        summary: err?.message || String(err),
+        conversationId: current.conversationId,
+        error: err?.message || String(err),
+      };
+    }
+
+    const replyText = String(res.text || res.summary || res.error || '').trim();
+    if (res.ok) {
+      orderStore.addStep(orderId, { label: 'Antwort erhalten', ok: true });
+    } else {
+      orderStore.addStep(orderId, { label: res.error || 'Ausführung fehlgeschlagen', ok: false });
+    }
+    if (replyText) {
+      orderStore.appendMessage(orderId, { role: 'assistant', text: replyText });
+    }
+
+    const updated = orderStore.updateOrder(orderId, {
+      status: res.ok ? 'done' : 'error',
+      summary: res.summary || res.error || replyText,
+      conversationId: res.conversationId ?? current.conversationId ?? null,
+    });
+
+    if (source === 'voice' && (updated.summary || replyText)) {
+      try {
+        await voice.speak(updated.summary || replyText, { source: 'trusted' });
+      } catch {
+        // Ignore bridge TTS errors when Android bridge is unavailable
+      }
+    }
+    if ((source === 'app' || source === 'voice') && updated.summary) {
+      try {
+        memory.remember({
+          kind: 'order',
+          source: 'trusted',
+          text: `${updated.title}: ${updated.summary}`.slice(0, 500),
+          metadata: { orderId: updated.id, source },
+        });
+      } catch {
+        // Best-effort memory log
+      }
+    }
+    return updated;
+  }
+
+  async function executeOrder(order) {
+    return runOrderTurn(order.id, order.prompt, order.source);
+  }
+
+  async function replyOrder(order, text) {
+    orderStore.updateOrder(order.id, { status: 'running' });
+    return runOrderTurn(order.id, text, order.source);
+  }
+
+  const telegramChannel = new TelegramChannel({
+    botToken: cfg.telegram?.botToken || '',
+    ownerChatId: cfg.telegram?.ownerChatId || '',
+    stateDir: cfg.stateDir,
+    fetchFn,
+    onOrder: async ({ prompt, source }) => {
+      const order = orderStore.createOrder({ prompt, source: source || 'telegram' });
+      return executeOrder(order);
+    },
+  });
+
+  const companionApi = new CompanionApiServer({
+    host: cfg.companionApi?.host || '127.0.0.1',
+    port: cfg.companionApi?.port ?? 8780,
+    bridgeToken: cfg.bridgeToken,
+    orderStore,
+    agyRunner: runner,
+    telegramChannel,
+    onExecuteOrder: (order) => executeOrder(order),
+    onReplyOrder: (order, text) => replyOrder(order, text),
+  });
+
+  return {
+    cfg,
+    bridgeClient,
+    memory,
+    modeController,
+    router,
+    voice,
+    sip,
+    approvalRelay,
+    heartbeat,
+    orderStore,
+    agyRunner: runner,
+    telegramChannel,
+    companionApi,
+    executeOrder,
+    replyOrder,
+  };
 }
 
 const BOOL_FLAGS = new Set(['help', 'status', 'once', 'daemon', 'speak']);
@@ -170,15 +286,28 @@ async function main() {
   }
 
   if (flags.daemon) {
-    // Keep process alive while daemon timer runs
+    // Keep process alive while daemon timer, companion API, and telegram channel run
     const keepAlive = setInterval(() => {}, 60_000);
-    const shutdown = () => {
+    let stopping = false;
+    const shutdown = async () => {
+      if (stopping) return;
+      stopping = true;
       clearInterval(keepAlive);
       runtime.heartbeat.stop();
+      await runtime.telegramChannel.stop();
+      await runtime.companionApi.stop();
       process.exit(0);
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    const apiInfo = await runtime.companionApi.start();
+    console.log(`[paila-brain] companion api listening on ${apiInfo.url}`);
+    if (runtime.telegramChannel.getStatus().configured) {
+      runtime.telegramChannel.start({
+        onError: (err) => console.error(`[paila-brain] telegram error: ${err.message}`),
+      });
+      console.log('[paila-brain] telegram polling started');
+    }
     runtime.heartbeat.start({
       onTick: (summary) => console.log(`[paila-brain] ${JSON.stringify(summary)}`),
       onError: (err) => console.error(`[paila-brain] tick error: ${err.message}`),

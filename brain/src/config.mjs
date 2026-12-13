@@ -40,6 +40,19 @@ export const DEFAULT_CONFIG = Object.freeze({
     apiKey: '',
     timeoutMs: 20_000,
   }),
+  companionApi: Object.freeze({
+    host: '127.0.0.1',
+    port: 8780,
+  }),
+  telegram: Object.freeze({
+    botToken: '',
+    ownerChatId: '',
+  }),
+  agy: Object.freeze({
+    bin: 'agy',
+    mode: 'auto',
+    timeoutMs: 120_000,
+  }),
 });
 
 function toPositiveInt(raw, fallback, { min = 1, max = 86_400_000 } = {}) {
@@ -217,6 +230,27 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         { min: 1_000, max: 120_000 }
       ),
     },
+    companionApi: {
+      host: String(fileCfg.companionApi?.host ?? DEFAULT_CONFIG.companionApi.host).trim() || '127.0.0.1',
+      port: toPositiveInt(
+        env.PAILA_COMPANION_PORT ?? fileCfg.companionApi?.port,
+        DEFAULT_CONFIG.companionApi.port,
+        { min: 1, max: 65_535 }
+      ),
+    },
+    telegram: {
+      botToken: String(env.PAILA_TELEGRAM_BOT_TOKEN ?? fileCfg.telegram?.botToken ?? '').trim(),
+      ownerChatId: String(env.PAILA_TELEGRAM_OWNER_CHAT_ID ?? fileCfg.telegram?.ownerChatId ?? '').trim(),
+    },
+    agy: {
+      bin: String(env.PAILA_AGY_BIN ?? fileCfg.agy?.bin ?? DEFAULT_CONFIG.agy.bin).trim() || 'agy',
+      mode: String(env.PAILA_AGY_MODE ?? fileCfg.agy?.mode ?? DEFAULT_CONFIG.agy.mode).trim() || 'auto',
+      timeoutMs: toPositiveInt(
+        env.PAILA_AGY_TIMEOUT_MS ?? fileCfg.agy?.timeoutMs,
+        DEFAULT_CONFIG.agy.timeoutMs,
+        { min: 1_000, max: 600_000 }
+      ),
+    },
   };
 
   return cfg;
@@ -247,6 +281,10 @@ export function redactConfig(cfg) {
       fastEndpoint: redactUrlCredentials(cfg.llm?.fastEndpoint),
       frontierEndpoint: redactUrlCredentials(cfg.llm?.frontierEndpoint),
       apiKey: mask(cfg.llm?.apiKey),
+    },
+    telegram: {
+      ...cfg.telegram,
+      botToken: mask(cfg.telegram?.botToken),
     },
   };
 }

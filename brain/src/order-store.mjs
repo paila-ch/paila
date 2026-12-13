@@ -1,0 +1,212 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const VALID_SOURCES = new Set(['app', 'voice', 'telegram']);
+const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error']);
+
+function makeTitle(prompt) {
+  return String(prompt || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 72);
+}
+
+/**
+ * Atomic JSON store for PAILA orders and multi-turn conversation threads.
+ * Persists to `<stateDir>/orders.json` with 0600 permissions.
+ */
+export class OrderStore {
+  #filePath;
+  #maxOrders;
+  #orders = [];
+  #loaded = false;
+
+  constructor({ stateDir, maxOrders = 100 } = {}) {
+    if (!stateDir) throw new TypeError('stateDir is required');
+    this.#filePath = path.join(stateDir, 'orders.json');
+    this.#maxOrders = Math.max(1, Number(maxOrders) || 100);
+  }
+
+  get filePath() {
+    return this.#filePath;
+  }
+
+  load() {
+    if (this.#loaded) return this;
+    this.#orders = [];
+    if (fs.existsSync(this.#filePath)) {
+      const raw = fs.readFileSync(this.#filePath, 'utf8').trim();
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.orders) ? parsed.orders : []);
+        for (const item of list) {
+          if (item && typeof item === 'object' && typeof item.id === 'string' && typeof item.prompt === 'string') {
+            this.#orders.push(this.#normalizeOrder(item));
+          }
+        }
+        if (this.#orders.length > this.#maxOrders) {
+          this.#orders = this.#orders.slice(-this.#maxOrders);
+        }
+      }
+    }
+    this.#loaded = true;
+    return this;
+  }
+
+  createOrder({ prompt, source = 'app' } = {}) {
+    this.load();
+    const cleanPrompt = String(prompt ?? '').trim();
+    if (!cleanPrompt) {
+      throw new TypeError('Order prompt must be non-empty');
+    }
+    const cleanSource = source == null ? 'app' : String(source).trim().toLowerCase();
+    if (!VALID_SOURCES.has(cleanSource)) {
+      throw new TypeError(`Invalid order source "${source}"`);
+    }
+
+    const now = Date.now();
+    const order = {
+      id: `ord_${crypto.randomBytes(6).toString('hex')}`,
+      source: cleanSource,
+      title: makeTitle(cleanPrompt),
+      prompt: cleanPrompt,
+      status: 'running',
+      summary: '',
+      steps: [],
+      messages: [{ role: 'user', text: cleanPrompt, ts: now }],
+      conversationId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.#orders.push(order);
+    if (this.#orders.length > this.#maxOrders) {
+      this.#orders = this.#orders.slice(-this.#maxOrders);
+    }
+    this.#save();
+    return structuredClone(order);
+  }
+
+  getOrder(id) {
+    this.load();
+    const key = String(id || '').trim();
+    if (!key) return null;
+    const found = this.#orders.find((o) => o.id === key);
+    return found ? structuredClone(found) : null;
+  }
+
+  listOrders({ limit = 20 } = {}) {
+    this.load();
+    const safeLimit = Math.max(1, Math.min(this.#maxOrders, Number(limit) || 20));
+    return [...this.#orders]
+      .reverse()
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, safeLimit)
+      .map((o) => structuredClone(o));
+  }
+
+  appendMessage(id, { role, text } = {}) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanRole = String(role || '').trim().toLowerCase();
+    if (cleanRole !== 'user' && cleanRole !== 'assistant') {
+      throw new TypeError(`Invalid message role "${role}"`);
+    }
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText) {
+      throw new TypeError('Message text must be non-empty');
+    }
+    const now = Date.now();
+    order.messages.push({ role: cleanRole, text: cleanText, ts: now });
+    order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  addStep(id, { label, ok = true } = {}) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanLabel = String(label ?? '').trim();
+    if (!cleanLabel) {
+      throw new TypeError('Step label must be non-empty');
+    }
+    const now = Date.now();
+    order.steps.push({ ts: now, label: cleanLabel, ok: Boolean(ok) });
+    order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  updateOrder(id, patch = {}) {
+    this.load();
+    const order = this.#findMutable(id);
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new TypeError('Order patch must be an object');
+    }
+
+    if (patch.status !== undefined) {
+      const cleanStatus = String(patch.status).trim().toLowerCase();
+      if (!VALID_STATUSES.has(cleanStatus)) {
+        throw new TypeError(`Invalid order status "${patch.status}"`);
+      }
+      order.status = cleanStatus;
+    }
+    if (patch.summary !== undefined) {
+      order.summary = String(patch.summary ?? '');
+    }
+    if (patch.conversationId !== undefined) {
+      order.conversationId = patch.conversationId ? String(patch.conversationId) : null;
+    }
+    if (patch.title !== undefined) {
+      const cleanTitle = makeTitle(patch.title);
+      if (cleanTitle) order.title = cleanTitle;
+    }
+
+    order.updatedAt = Number.isFinite(patch.updatedAt) ? patch.updatedAt : Date.now();
+    this.#save();
+    return structuredClone(order);
+  }
+
+  #findMutable(id) {
+    const key = String(id || '').trim();
+    const found = this.#orders.find((o) => o.id === key);
+    if (!found) {
+      throw new Error(`Order not found: ${key}`);
+    }
+    return found;
+  }
+
+  #normalizeOrder(raw) {
+    const now = Date.now();
+    return {
+      id: String(raw.id),
+      source: VALID_SOURCES.has(raw.source) ? raw.source : 'app',
+      title: makeTitle(raw.title || raw.prompt),
+      prompt: String(raw.prompt),
+      status: VALID_STATUSES.has(raw.status) ? raw.status : 'error',
+      summary: typeof raw.summary === 'string' ? raw.summary : '',
+      steps: Array.isArray(raw.steps)
+        ? raw.steps
+            .filter((s) => s && typeof s.label === 'string')
+            .map((s) => ({ ts: Number.isFinite(s.ts) ? s.ts : now, label: s.label, ok: s.ok !== false }))
+        : [],
+      messages: Array.isArray(raw.messages)
+        ? raw.messages
+            .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
+            .map((m) => ({ role: m.role, text: m.text, ts: Number.isFinite(m.ts) ? m.ts : now }))
+        : [],
+      conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
+      createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+      updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
+    };
+  }
+
+  #save() {
+    fs.mkdirSync(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.#filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const body = JSON.stringify({ orders: this.#orders }, null, 2);
+    fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, this.#filePath);
+  }
+}

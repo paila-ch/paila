@@ -9,6 +9,7 @@
     "test:phase1": "node --test tests/phase1-*.test.mjs",
     "test:phase2": "node --test tests/phase2-*.test.mjs",
     "test:phase3": "node --test tests/phase3-*.test.mjs",
+    "test:phase4": "node --test tests/phase4-*.test.mjs",
     "provision:qr": "node provisioning/src/qr-generator.mjs",
     "android:test": "cd android && ./gradlew :bridge-core:test --no-daemon",
     "android:build": "cd android && ANDROID_HOME=${ANDROID_HOME:-/home/ubuntu/android-sdk} ./gradlew :bridge-core:test :app:assembleDebug --no-daemon",

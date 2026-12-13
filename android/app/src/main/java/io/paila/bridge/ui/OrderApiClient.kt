@@ -1,0 +1,315 @@
+package io.paila.bridge.ui
+
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+
+data class OrderStep(val ts: Long, val label: String, val ok: Boolean)
+
+data class OrderMessage(val role: String, val text: String, val ts: Long)
+
+data class PailaOrder(
+    val id: String,
+    val source: String,
+    val title: String,
+    val prompt: String,
+    val status: String,
+    val summary: String,
+    val steps: List<OrderStep>,
+    val messages: List<OrderMessage>,
+    val createdAt: Long,
+    val updatedAt: Long
+)
+
+data class CompanionSetupStatus(
+    val reachable: Boolean,
+    val agyInstalled: Boolean,
+    val agyLoggedIn: Boolean,
+    val telegramConfigured: Boolean,
+    val telegramPaired: Boolean,
+    val telegramPairingCode: String
+)
+
+/**
+ * Lightweight dependency-free HTTP client for the local PAILA Brain Companion API (127.0.0.1:8780).
+ */
+class OrderApiClient(
+    private val baseUrl: String = "http://127.0.0.1:8780",
+    private val tokenProvider: () -> String
+) {
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "paila-order-api").apply { isDaemon = true }
+    }
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
+
+    fun listOrders(limit: Int = 20): List<PailaOrder>? {
+        val safeLimit = limit.coerceIn(1, 200)
+        val res = request("GET", "/orders?limit=$safeLimit") ?: return null
+        if (res.code !in 200..299) return null
+        val trimmed = res.body.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return try {
+            if (trimmed.startsWith("[")) {
+                parseOrderArray(JSONArray(trimmed))
+            } else {
+                val obj = JSONObject(trimmed)
+                val arr = obj.optJSONArray("orders")
+                    ?: obj.optJSONArray("items")
+                    ?: obj.optJSONArray("data")
+                when {
+                    arr != null -> parseOrderArray(arr)
+                    obj.optBoolean("ok", false) -> emptyList()
+                    else -> null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun getOrder(id: String): PailaOrder? {
+        if (id.isBlank()) return null
+        val encoded = encodePathSegment(id)
+        val res = request("GET", "/orders/$encoded") ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
+    fun createOrder(prompt: String, source: String): PailaOrder? {
+        val body = JSONObject()
+            .put("prompt", prompt)
+            .put("source", source)
+        val res = request("POST", "/orders", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
+    fun replyOrder(id: String, text: String): PailaOrder? {
+        if (id.isBlank()) return null
+        val encoded = encodePathSegment(id)
+        val body = JSONObject().put("text", text)
+        val res = request("POST", "/orders/$encoded/reply", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
+    fun getSetupStatus(): CompanionSetupStatus {
+        val res = request("GET", "/setup/status") ?: return unreachableSetupStatus()
+        if (res.code !in 200..299) return unreachableSetupStatus()
+        return parseSetupStatus(res.body) ?: unreachableSetupStatus()
+    }
+
+    fun configureTelegram(botToken: String): CompanionSetupStatus? {
+        val body = JSONObject().put("botToken", botToken)
+        val res = request("POST", "/setup/telegram", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseSetupStatus(res.body)
+    }
+
+    fun listOrdersAsync(limit: Int = 20, callback: (List<PailaOrder>?) -> Unit) {
+        runAsync({ listOrders(limit) }, callback)
+    }
+
+    fun getOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {
+        runAsync({ getOrder(id) }, callback)
+    }
+
+    fun createOrderAsync(prompt: String, source: String, callback: (PailaOrder?) -> Unit) {
+        runAsync({ createOrder(prompt, source) }, callback)
+    }
+
+    fun replyOrderAsync(id: String, text: String, callback: (PailaOrder?) -> Unit) {
+        runAsync({ replyOrder(id, text) }, callback)
+    }
+
+    fun getSetupStatusAsync(callback: (CompanionSetupStatus) -> Unit) {
+        runAsync({ getSetupStatus() }, callback)
+    }
+
+    fun configureTelegramAsync(botToken: String, callback: (CompanionSetupStatus?) -> Unit) {
+        runAsync({ configureTelegram(botToken) }, callback)
+    }
+
+    fun shutdown() {
+        executor.shutdownNow()
+    }
+
+    private fun <T> runAsync(work: () -> T, callback: (T) -> Unit) {
+        try {
+            executor.execute {
+                val result = work()
+                mainHandler.post { callback(result) }
+            }
+        } catch (_: RejectedExecutionException) {
+            // Executor already shut down during teardown.
+        }
+    }
+
+    private data class HttpResponse(val code: Int, val body: String)
+
+    private fun request(method: String, path: String, jsonBody: JSONObject? = null): HttpResponse? {
+        val cleanBase = baseUrl.trimEnd('/')
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("$cleanBase$cleanPath")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                setRequestProperty("Accept", "application/json")
+                val token = tokenProvider().trim()
+                if (token.isNotEmpty()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+                if (jsonBody != null) {
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                }
+            }
+            if (jsonBody != null) {
+                val payload = jsonBody.toString().toByteArray(StandardCharsets.UTF_8)
+                conn.outputStream.use { it.write(payload) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            HttpResponse(code, text)
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseOrderResponse(rawBody: String): PailaOrder? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val root = JSONObject(trimmed)
+            val orderObj = root.optJSONObject("order") ?: root
+            if (!orderObj.has("id") && root.optBoolean("ok", true).not()) {
+                return null
+            }
+            if (optCleanString(orderObj, "id").isEmpty()) return null
+            parseOrder(orderObj)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseOrderArray(arr: JSONArray): List<PailaOrder> {
+        val out = ArrayList<PailaOrder>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val parsed = parseOrder(obj)
+            if (parsed.id.isNotEmpty()) out.add(parsed)
+        }
+        return out
+    }
+
+    private fun parseOrder(obj: JSONObject): PailaOrder {
+        val prompt = optCleanString(obj, "prompt")
+        val title = optCleanString(obj, "title").ifBlank {
+            prompt.lineSequence().firstOrNull().orEmpty().trim().take(60)
+        }
+        val createdAt = obj.optLong("createdAt", 0L)
+        val updatedAt = obj.optLong("updatedAt", createdAt)
+
+        val stepsArr = obj.optJSONArray("steps")
+        val steps = if (stepsArr != null) {
+            ArrayList<OrderStep>(stepsArr.length()).apply {
+                for (i in 0 until stepsArr.length()) {
+                    val s = stepsArr.optJSONObject(i) ?: continue
+                    add(
+                        OrderStep(
+                            ts = s.optLong("ts", 0L),
+                            label = optCleanString(s, "label"),
+                            ok = s.optBoolean("ok", true)
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        val msgsArr = obj.optJSONArray("messages")
+        val messages = if (msgsArr != null) {
+            ArrayList<OrderMessage>(msgsArr.length()).apply {
+                for (i in 0 until msgsArr.length()) {
+                    val m = msgsArr.optJSONObject(i) ?: continue
+                    add(
+                        OrderMessage(
+                            role = optCleanString(m, "role").ifBlank { "assistant" },
+                            text = optCleanString(m, "text"),
+                            ts = m.optLong("ts", 0L)
+                        )
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
+
+        return PailaOrder(
+            id = optCleanString(obj, "id"),
+            source = optCleanString(obj, "source").ifBlank { "app" },
+            title = title,
+            prompt = prompt,
+            status = optCleanString(obj, "status").ifBlank { "pending" },
+            summary = optCleanString(obj, "summary"),
+            steps = steps,
+            messages = messages,
+            createdAt = createdAt,
+            updatedAt = updatedAt
+        )
+    }
+
+    private fun parseSetupStatus(rawBody: String): CompanionSetupStatus? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val root = JSONObject(trimmed)
+            if (!root.optBoolean("ok", true)) return null
+            val obj = root.optJSONObject("status") ?: root
+            CompanionSetupStatus(
+                reachable = obj.optBoolean("reachable", true),
+                agyInstalled = obj.optBoolean("agyInstalled", false),
+                agyLoggedIn = obj.optBoolean("agyLoggedIn", false),
+                telegramConfigured = obj.optBoolean("telegramConfigured", false),
+                telegramPaired = obj.optBoolean("telegramPaired", false),
+                telegramPairingCode = optCleanString(obj, "telegramPairingCode")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun unreachableSetupStatus(): CompanionSetupStatus = CompanionSetupStatus(
+        reachable = false,
+        agyInstalled = false,
+        agyLoggedIn = false,
+        telegramConfigured = false,
+        telegramPaired = false,
+        telegramPairingCode = ""
+    )
+
+    private fun optCleanString(obj: JSONObject, key: String): String =
+        if (obj.isNull(key)) "" else obj.optString(key, "")
+
+    private fun encodePathSegment(segment: String): String =
+        URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+
+    private companion object {
+        const val TIMEOUT_MS = 4000
+    }
+}
