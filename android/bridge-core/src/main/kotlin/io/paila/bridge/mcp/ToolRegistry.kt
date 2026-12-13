@@ -30,10 +30,16 @@ data class ToolExecutionResult(
     val isError: Boolean = false
 )
 
+/**
+ * @param onToolExecuted optional observer invoked after every evaluated call of a registered tool
+ *   (allowed, approval-required or denied), e.g. to feed the on-phone activity timeline. It runs on
+ *   the calling thread; exceptions it throws are swallowed so observers can never break tool calls.
+ */
 class ToolRegistry(
     val policyGate: PolicyGate,
     private val activePackageProvider: () -> String? = { null },
-    private val notificationPackageResolver: (String) -> String? = { null }
+    private val notificationPackageResolver: (String) -> String? = { null },
+    private val onToolExecuted: ((toolName: String, ok: Boolean, approvalRequired: Boolean) -> Unit)? = null
 ) {
     private val tools = ConcurrentHashMap<String, ToolDefinition>()
 
@@ -90,12 +96,13 @@ class ToolRegistry(
             }
         }
 
-        return when (val decision = policyGate.evaluate(tool.name, tool.tier, effectiveArgs, context)) {
+        val decision = policyGate.evaluate(tool.name, tool.tier, effectiveArgs, context)
+        val result = when (decision) {
             is PolicyDecision.Allow -> {
                 try {
-                    val result = tool.handler(effectiveArgs)
-                    val handlerOk = !result.has("ok") || result.optBoolean("ok", true)
-                    ToolExecutionResult(ok = handlerOk, payload = result, isError = !handlerOk)
+                    val payload = tool.handler(effectiveArgs)
+                    val handlerOk = !payload.has("ok") || payload.optBoolean("ok", true)
+                    ToolExecutionResult(ok = handlerOk, payload = payload, isError = !handlerOk)
                 } catch (e: Exception) {
                     ToolExecutionResult(
                         ok = false,
@@ -124,6 +131,16 @@ class ToolRegistry(
                         .put("reason", decision.reason)
                 )
             }
+        }
+        notifyExecuted(tool.name, result.ok, decision is PolicyDecision.RequireApproval)
+        return result
+    }
+
+    private fun notifyExecuted(toolName: String, ok: Boolean, approvalRequired: Boolean) {
+        val observer = onToolExecuted ?: return
+        try {
+            observer(toolName, ok, approvalRequired)
+        } catch (_: Exception) {
         }
     }
 }

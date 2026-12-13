@@ -1,0 +1,135 @@
+package io.paila.bridge.ui
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import io.paila.bridge.PailaBridgeService
+import java.util.Locale
+
+/** Curated colour set for one look of the companion UI. All colours are ARGB ints. */
+data class PailaPalette(
+    val mode: String,
+    val bg: Int,
+    val card: Int,
+    val cardBorder: Int,
+    val textPrimary: Int,
+    val textMuted: Int,
+    val live: Int,
+    val accent: Int,
+    val amber: Int,
+    val paused: Int,
+    val btnPrimaryBg: Int,
+    val btnPrimaryText: Int,
+    /** False for E-Ink: no animation, ripples or translucency, to avoid ghosting and flicker. */
+    val animate: Boolean
+) {
+    val isDark: Boolean get() = mode == PailaHumanFormatter.THEME_NIGHT
+
+    companion object {
+        /** OLED / LCD phones. */
+        val NIGHT = PailaPalette(
+            mode = PailaHumanFormatter.THEME_NIGHT,
+            bg = Color.parseColor("#08111F"),
+            card = Color.parseColor("#111D31"),
+            cardBorder = Color.parseColor("#233554"),
+            textPrimary = Color.parseColor("#F8FAFC"),
+            textMuted = Color.parseColor("#CBD5E1"),
+            live = Color.parseColor("#34D399"),
+            accent = Color.parseColor("#38BDF8"),
+            amber = Color.parseColor("#FBBF24"),
+            paused = Color.parseColor("#94A3B8"),
+            btnPrimaryBg = Color.parseColor("#34D399"),
+            btnPrimaryText = Color.parseColor("#06101C"),
+            animate = true
+        )
+
+        /** Boox / E-Ink readers and daylight use. */
+        val PAPER = PailaPalette(
+            mode = PailaHumanFormatter.THEME_PAPER,
+            bg = Color.parseColor("#FAF8F3"),
+            card = Color.parseColor("#FFFFFF"),
+            cardBorder = Color.parseColor("#CBD5E1"),
+            textPrimary = Color.parseColor("#0F172A"),
+            textMuted = Color.parseColor("#475569"),
+            live = Color.parseColor("#047857"),
+            accent = Color.parseColor("#0369A1"),
+            amber = Color.parseColor("#B45309"),
+            paused = Color.parseColor("#64748B"),
+            btnPrimaryBg = Color.parseColor("#0F172A"),
+            btnPrimaryText = Color.parseColor("#FFFFFF"),
+            animate = false
+        )
+    }
+}
+
+/** Persisted look & language preferences (`paila_bridge_prefs`) plus small drawing helpers. */
+object PailaTheme {
+    const val KEY_THEME = "ui_theme"
+    const val KEY_LANG = "ui_lang"
+    const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+
+    const val THEME_AUTO = "auto"
+    const val THEME_PAPER = PailaHumanFormatter.THEME_PAPER
+    const val THEME_NIGHT = PailaHumanFormatter.THEME_NIGHT
+
+    const val LANG_AUTO = "auto"
+    const val LANG_DE = "de"
+    const val LANG_EN = "en"
+
+    private val THEME_VALUES = setOf(THEME_AUTO, THEME_PAPER, THEME_NIGHT)
+    private val LANG_VALUES = setOf(LANG_AUTO, LANG_DE, LANG_EN)
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun themePreference(context: Context): String =
+        prefs(context).getString(KEY_THEME, THEME_AUTO)?.takeIf { it in THEME_VALUES } ?: THEME_AUTO
+
+    fun setThemePreference(context: Context, value: String) {
+        require(value in THEME_VALUES) { "Unknown theme '$value'" }
+        prefs(context).edit().putString(KEY_THEME, value).apply()
+    }
+
+    fun languagePreference(context: Context): String =
+        prefs(context).getString(KEY_LANG, LANG_AUTO)?.takeIf { it in LANG_VALUES } ?: LANG_AUTO
+
+    fun setLanguagePreference(context: Context, value: String) {
+        require(value in LANG_VALUES) { "Unknown language '$value'" }
+        prefs(context).edit().putString(KEY_LANG, value).apply()
+    }
+
+    /** Effective `"paper"` / `"night"` mode, resolving `"auto"` from the device's E-Ink fingerprint. */
+    fun resolvedThemeMode(context: Context): String = when (val pref = themePreference(context)) {
+        THEME_AUTO -> PailaHumanFormatter.selectDefaultThemeMode(Build.MANUFACTURER, Build.BRAND, Build.MODEL)
+        else -> pref
+    }
+
+    fun palette(context: Context): PailaPalette =
+        if (resolvedThemeMode(context) == THEME_PAPER) PailaPalette.PAPER else PailaPalette.NIGHT
+
+    fun locale(context: Context): UiLocale = when (languagePreference(context)) {
+        LANG_DE -> UiLocale.DE
+        LANG_EN -> UiLocale.EN
+        else -> UiLocale.fromLanguage(Locale.getDefault().language)
+    }
+
+    fun isOnboardingCompleted(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun setOnboardingCompleted(context: Context) {
+        prefs(context).edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).apply()
+    }
+
+    fun roundedBox(fillColor: Int, strokeColor: Int, strokeWidthPx: Int, radiusPx: Float): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(fillColor)
+            if (strokeWidthPx > 0) setStroke(strokeWidthPx, strokeColor)
+        }
+
+    fun withAlpha(color: Int, alpha: Float): Int =
+        Color.argb((alpha.coerceIn(0f, 1f) * 255).toInt(), Color.red(color), Color.green(color), Color.blue(color))
+}

@@ -296,12 +296,33 @@ class PolicyGate(
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
 
+    /**
+     * Display-only summary for the owner's approval card (the binding check uses [ApprovalRequest.argsHash]).
+     * Long string values are shortened first so short identifying fields such as an SMS recipient
+     * survive even when another value (e.g. a long message body) sorts before them.
+     */
     private fun summarizeArgs(arguments: JSONObject): String {
         val raw = canonicalizeJson(arguments)
-        return if (raw.length <= 200) raw else raw.substring(0, 197) + "..."
+        if (raw.length <= MAX_SUMMARY_CHARS) return raw
+        val compact = canonicalizeJson(shortenStrings(arguments))
+        return if (compact.length <= MAX_SUMMARY_CHARS) compact else compact.substring(0, MAX_SUMMARY_CHARS - 3) + "..."
+    }
+
+    private fun shortenStrings(value: Any?): Any? = when (value) {
+        is JSONObject -> JSONObject().also { out ->
+            value.keys().forEach { key -> out.put(key, shortenStrings(value.opt(key))) }
+        }
+        is JSONArray -> JSONArray().also { out ->
+            for (i in 0 until value.length()) out.put(shortenStrings(value.opt(i)))
+        }
+        is String -> if (value.length <= MAX_SUMMARY_VALUE_CHARS) value else value.take(MAX_SUMMARY_VALUE_CHARS - 3) + "..."
+        else -> value
     }
 
     companion object {
+        private const val MAX_SUMMARY_CHARS = 200
+        private const val MAX_SUMMARY_VALUE_CHARS = 60
+
         val DEFAULT_SENSITIVE_PACKAGES = setOf(
             "com.android.settings",
             "com.android.systemui",

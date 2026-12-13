@@ -22,6 +22,8 @@ import io.paila.bridge.mcp.ToolRegistry
 import io.paila.bridge.mcp.optNonNullString
 import io.paila.bridge.policy.CapabilityTier
 import io.paila.bridge.policy.PolicyGate
+import io.paila.bridge.ui.ActivityEntry
+import io.paila.bridge.ui.ActivityLog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.SecureRandom
@@ -49,6 +51,7 @@ class PailaBridgeService : Service() {
         val comms = CommsProvider(this)
         sensorRadioProvider = SensorRadioProvider(this).apply { startSensors() }
         mediaProvider = MediaProvider(this).apply { initTts() }
+        activeMediaProvider = mediaProvider
 
         val gate = PolicyGate(allowedRecipients = allowlist).apply {
             paused = prefs.getBoolean(KEY_PAUSED, false)
@@ -57,7 +60,12 @@ class PailaBridgeService : Service() {
         val registry = ToolRegistry(
             policyGate = gate,
             activePackageProvider = { UiAutomationBridge.resolveActivePackage() },
-            notificationPackageResolver = { key -> NotificationBridge.getPackageForKey(key) }
+            notificationPackageResolver = { key -> NotificationBridge.getPackageForKey(key) },
+            onToolExecuted = { toolName, ok, approvalRequired ->
+                // Approval requests surface as cards on the face, not as timeline moments.
+                if (!approvalRequired) activityLog.record(toolName, ok)
+                notifyStateChanged()
+            }
         )
         registerAllTools(registry, deviceStatus, deviceOwner, comms, sensorRadioProvider, mediaProvider, gate)
 
@@ -97,6 +105,7 @@ class PailaBridgeService : Service() {
         activePolicyGate = null
         activeDeviceStatusProvider = null
         activeSensorRadioProvider = null
+        activeMediaProvider = null
         notifyStateChanged()
         sensorRadioProvider.stopSensors()
         mediaProvider.shutdown()
@@ -395,8 +404,15 @@ class PailaBridgeService : Service() {
             private set
         @Volatile var activeSensorRadioProvider: SensorRadioProvider? = null
             private set
+        @Volatile var activeMediaProvider: MediaProvider? = null
+            private set
         @Volatile var kioskModeRequested: Boolean = false
             internal set
+
+        private val activityLog = ActivityLog(capacity = ActivityLog.DEFAULT_CAPACITY)
+
+        /** Newest-first friendly timeline source for the Live Companion Face (max 10, in-memory only). */
+        fun recentActivity(): List<ActivityEntry> = activityLog.snapshot()
 
         private val stateListeners = CopyOnWriteArraySet<() -> Unit>()
 

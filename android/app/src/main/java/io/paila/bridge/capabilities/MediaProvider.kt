@@ -76,7 +76,11 @@ class MediaProvider(private val context: Context) {
             .put("micMuted", audio?.isMicrophoneMute ?: false)
     }
 
-    fun speak(text: String): JSONObject {
+    /**
+     * Queues [text] for playback. When [locale] is given and installed, only this utterance uses it;
+     * the engine's previous voice is restored right after queueing.
+     */
+    fun speak(text: String, locale: Locale? = null): JSONObject {
         if (text.isBlank()) {
             return JSONObject().put("ok", false).put("error", "Missing 'text'")
         }
@@ -86,7 +90,15 @@ class MediaProvider(private val context: Context) {
             if (!ttsReady || engine == null) {
                 return JSONObject().put("ok", false).put("error", "TextToSpeech engine not ready")
             }
-            engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+            val previousVoice = engine.voice
+            val switched = locale != null &&
+                engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE &&
+                engine.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE
+            val queued = engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+            if (switched && previousVoice != null) {
+                engine.setVoice(previousVoice)
+            }
+            queued
         }
         return JSONObject()
             .put("ok", result == TextToSpeech.SUCCESS)

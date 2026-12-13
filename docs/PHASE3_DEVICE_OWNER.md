@@ -12,7 +12,7 @@ Phase 3 turns any dedicated Android smartphone into a turnkey PAILA device **wit
      - Keeps the screen awake while docked on power (`STAY_ON_WHILE_PLUGGED_IN`).
      - Imports optional `ownerDisplayName` and `allowedRecipientsCsv` from `PROVISIONING_ADMIN_EXTRAS_BUNDLE`.
 2. **PAILA Live Status Face & Physical Kill-Switch (`MainActivity` + `PolicyGate.paused`):**
-   - Calm live status banner (`● LIVE · DOCKED · Battery 78%` vs `PAUSED · Actions muted on this device`).
+   - Calm Live Companion Face with breathing halo, human headline and mode/battery chip (see [COMPANION_UI.md](COMPANION_UI.md)).
    - One-tap **Pause / Resume PAILA** switch directly on the dedicated phone that deterministically blocks all Tier-1 and Tier-2 actions in `PolicyGate` while keeping Tier-0 health/status readable.
    - Optional Lock-Task kiosk toggle (`phone.kiosk_mode`, Tier 2 owner-approved) and boot auto-restart (`PailaBootReceiver`).
 3. **2 New MCP Tools (18 total):**
@@ -20,6 +20,9 @@ Phase 3 turns any dedicated Android smartphone into a turnkey PAILA device **wit
    - `phone.kiosk_mode` (**Tier 2**): Toggles Live-Face Lock-Task mode on a Device-Owner phone (requires explicit owner approval).
 
 ## Generating a Provisioning QR Payload
+For end users (100% browser-local, zero backend): use **[`https://paila.io/setup/`](https://paila.io/setup/)**.
+
+From the CLI:
 ```bash
 PAILA_WIFI_PW='...' node provisioning/src/qr-generator.mjs \
   --url https://github.com/paila-ch/paila/releases/latest/download/app-debug.apk \

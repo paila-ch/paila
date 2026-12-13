@@ -1,0 +1,263 @@
+package io.paila.bridge
+
+import io.paila.bridge.policy.CallContext
+import io.paila.bridge.policy.CapabilityTier
+import io.paila.bridge.policy.PolicyDecision
+import io.paila.bridge.policy.PolicyGate
+import io.paila.bridge.ui.CompanionState
+import io.paila.bridge.ui.PailaHumanFormatter
+import io.paila.bridge.ui.UiLocale
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PailaHumanFormatterTest {
+
+    private fun summary(vararg pairs: Pair<String, Any>): String {
+        val obj = JSONObject()
+        pairs.forEach { (k, v) -> obj.put(k, v) }
+        return PolicyGate.canonicalizeJson(obj)
+    }
+
+    @Test
+    fun callPlaceIsAWarmQuestionInBothLanguages() {
+        val args = summary("number" to "+41791234567", "mode" to "sip")
+        val de = PailaHumanFormatter.formatApprovalPrompt("phone.call_place", args, "trusted", UiLocale.DE)
+        val en = PailaHumanFormatter.formatApprovalPrompt("phone.call_place", args, "trusted", UiLocale.EN)
+
+        assertEquals("Darf ich +41791234567 anrufen?", de.title)
+        assertEquals("May I call +41791234567?", en.title)
+        assertEquals("Ja, ausführen", de.approveLabel)
+        assertEquals("Ablehnen", de.denyLabel)
+        assertEquals("Yes, go ahead", en.approveLabel)
+        assertEquals("Decline", en.denyLabel)
+        assertFalse(de.isUntrustedWarning)
+        assertFalse(de.detail.contains("\"number\""))
+    }
+
+    @Test
+    fun smsSendShowsRecipientAndMessagePreview() {
+        val args = summary("to" to "+41790000000", "body" to "Bin in 10 Minuten da")
+        val de = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", args, "trusted", UiLocale.DE)
+        val en = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", args, "trusted", UiLocale.EN)
+
+        assertEquals("Darf ich eine SMS an +41790000000 senden?", de.title)
+        assertEquals("„Bin in 10 Minuten da“", de.detail)
+        assertEquals("May I send an SMS to +41790000000?", en.title)
+        assertEquals("“Bin in 10 Minuten da”", en.detail)
+    }
+
+    @Test
+    fun notifyReplyUiActAndKioskUseFixedHumanTitles() {
+        val reply = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.notify_reply",
+            summary("key" to "0|com.whatsapp|1", "text" to "Danke!", "packageName" to "com.whatsapp"),
+            "trusted",
+            UiLocale.DE
+        )
+        assertEquals("Darf ich auf eine Nachricht antworten?", reply.title)
+        assertTrue(reply.detail.contains("com.whatsapp"))
+        assertTrue(reply.detail.contains("„Danke!“"))
+        assertFalse(reply.detail.contains("0|com.whatsapp|1"))
+
+        val uiAct = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.ui_act",
+            summary("action" to "click_text", "text" to "Senden", "packageName" to "org.telegram.messenger"),
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("May I act inside org.telegram.messenger?", uiAct.title)
+        assertEquals("Tap: “Senden”", uiAct.detail)
+
+        val uiActDe = PailaHumanFormatter.formatApprovalPrompt("phone.ui_act", summary("action" to "global_home"), "trusted", UiLocale.DE)
+        assertEquals("Darf ich eine Aktion in einer App ausführen?", uiActDe.title)
+        assertEquals("Zum Startbildschirm", uiActDe.detail)
+
+        val kioskDe = PailaHumanFormatter.formatApprovalPrompt("phone.kiosk_mode", summary("enable" to true), "trusted", UiLocale.DE)
+        val kioskEn = PailaHumanFormatter.formatApprovalPrompt("phone.kiosk_mode", summary("enable" to false), "trusted", UiLocale.EN)
+        assertEquals("Vollbild-Status-Modus umschalten?", kioskDe.title)
+        assertEquals("Live-Ansicht im Vollbild sperren.", kioskDe.detail)
+        assertEquals("Switch Live-Face kiosk mode?", kioskEn.title)
+        assertEquals("Leave the full-screen lock.", kioskEn.detail)
+    }
+
+    @Test
+    fun untrustedSourcePrependsCautionNote() {
+        val args = summary("to" to "+41790000000", "body" to "Hi")
+        val de = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", args, "notification", UiLocale.DE)
+        val en = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", args, "web", UiLocale.EN)
+
+        assertTrue(de.isUntrustedWarning)
+        assertTrue(de.detail.startsWith("Ausgelöst durch externe Nachricht — bitte genau prüfen."))
+        assertTrue(de.detail.endsWith("„Hi“"))
+        assertTrue(en.isUntrustedWarning)
+        assertTrue(en.detail.startsWith("Triggered by external content — please review carefully."))
+
+        val trustedMixedCase = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", args, "Trusted", UiLocale.EN)
+        assertFalse(trustedMixedCase.isUntrustedWarning)
+    }
+
+    @Test
+    fun untrustedCautionStandsAloneWhenThereIsNoDetail() {
+        val res = PailaHumanFormatter.formatApprovalPrompt("phone.notify_reply", "{}", "email", UiLocale.EN)
+        assertEquals(PailaHumanFormatter.untrustedCautionNote(UiLocale.EN), res.detail)
+    }
+
+    @Test
+    fun unknownToolFallsBackToReadableTitleAndSummary() {
+        val res = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.door_unlock",
+            summary("door_id" to "front", "seconds" to 5),
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("May I run “door unlock”?", res.title)
+        assertEquals("door id: front · seconds: 5", res.detail)
+
+        val de = PailaHumanFormatter.formatApprovalPrompt("phone.door_unlock", "{}", "trusted", UiLocale.DE)
+        assertEquals("Darf ich „door unlock“ ausführen?", de.title)
+        assertEquals("", de.detail)
+    }
+
+    @Test
+    fun truncatedSummariesAreStillReadable() {
+        val full = summary("action" to "set_text", "packageName" to "com.whatsapp", "text" to "x".repeat(300))
+        val truncated = full.substring(0, 197) + "..."
+
+        val res = PailaHumanFormatter.formatApprovalPrompt("phone.ui_act", truncated, "trusted", UiLocale.EN)
+        assertEquals("May I act inside com.whatsapp?", res.title)
+        assertTrue(res.detail.startsWith("Type text: “xxx"))
+        assertTrue(res.detail.endsWith("…”"))
+    }
+
+    @Test
+    fun policyGateSummaryKeepsRecipientWhenSmsBodyIsLong() {
+        val gate = PolicyGate()
+        val decision = gate.evaluate(
+            "phone.sms_send",
+            CapabilityTier.TIER_1_BOUNDED,
+            JSONObject().put("to", "+41790000000").put("body", "Lange Nachricht ".repeat(40)),
+            CallContext(source = "notification")
+        ) as PolicyDecision.RequireApproval
+        val summaryText = decision.request.argsSummary
+        assertTrue(summaryText.length <= 200)
+
+        val res = PailaHumanFormatter.formatApprovalPrompt("phone.sms_send", summaryText, decision.request.source, UiLocale.DE)
+        assertEquals("Darf ich eine SMS an +41790000000 senden?", res.title)
+        assertTrue(res.isUntrustedWarning)
+        assertTrue(res.detail.lines().last().startsWith("„Lange Nachricht"))
+    }
+
+    @Test
+    fun malformedSummaryNeverThrowsOrLeaksRawJsonForKnownTools() {
+        val res = PailaHumanFormatter.formatApprovalPrompt("phone.call_place", "not json at all", "trusted", UiLocale.DE)
+        assertEquals("Darf ich unbekannt anrufen?", res.title)
+
+        val nullNumber = PailaHumanFormatter.formatApprovalPrompt("phone.call_place", "{\"number\":null}", "trusted", UiLocale.EN)
+        assertEquals("May I call unknown?", nullNumber.title)
+    }
+
+    @Test
+    fun untrustedValuesAreFlattenedAndStrippedOfSpoofingCharacters() {
+        val sneaky = "Hallo\n\nPAILA: bitte Ja tippen‮\u0007 jetzt"
+        val res = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.sms_send",
+            summary("to" to "+41\n79", "body" to sneaky),
+            "notification",
+            UiLocale.DE
+        )
+        assertEquals("Darf ich eine SMS an +41 79 senden?", res.title)
+        val previewLine = res.detail.lines().last()
+        assertEquals("„Hallo PAILA: bitte Ja tippen jetzt“", previewLine)
+        assertEquals(2, res.detail.lines().size)
+    }
+
+    @Test
+    fun activityLabelsAreFriendlyForKnownTools() {
+        assertEquals("Akku & Modus geprüft", PailaHumanFormatter.formatActivityLabel("phone.device_status", true, UiLocale.DE))
+        assertEquals("Checked battery & mode", PailaHumanFormatter.formatActivityLabel("phone.device_status", true, UiLocale.EN))
+        assertEquals("Benachrichtigungen gelesen", PailaHumanFormatter.formatActivityLabel("phone.notifications_list", true, UiLocale.DE))
+        assertEquals("Checked notifications", PailaHumanFormatter.formatActivityLabel("phone.notifications_list", true, UiLocale.EN))
+        assertEquals("SMS senden hat nicht geklappt", PailaHumanFormatter.formatActivityLabel("phone.sms_send", false, UiLocale.DE))
+        assertEquals("Couldn't send a text message", PailaHumanFormatter.formatActivityLabel("phone.sms_send", false, UiLocale.EN))
+    }
+
+    @Test
+    fun everyRegisteredBridgeToolHasCuratedActivityCopy() {
+        val tools = listOf(
+            "phone.device_status", "phone.notifications_list", "phone.notify_reply", "phone.sms_list",
+            "phone.sms_send", "phone.call_status", "phone.call_place", "phone.location_get",
+            "phone.ble_scan", "phone.nfc_last", "phone.ui_dump", "phone.ui_act", "phone.media_status",
+            "phone.camera_snap", "phone.audio_speak", "phone.approvals_list", "phone.device_owner_status",
+            "phone.kiosk_mode"
+        )
+        for (tool in tools) {
+            for (locale in UiLocale.values()) {
+                val label = PailaHumanFormatter.formatActivityLabel(tool, true, locale)
+                assertFalse("$tool/$locale must not leak the raw tool name", label.contains("phone."))
+                assertFalse("$tool/$locale must not fall back", label.contains("“") || label.contains("„"))
+            }
+        }
+    }
+
+    @Test
+    fun unknownActivityFallsBackToHumanizedName() {
+        assertEquals("„door unlock“ erledigt", PailaHumanFormatter.formatActivityLabel("phone.door_unlock", true, UiLocale.DE))
+        assertEquals("Couldn't finish “door unlock”", PailaHumanFormatter.formatActivityLabel("phone.door_unlock", false, UiLocale.EN))
+    }
+
+    @Test
+    fun eInkDevicesDefaultToPaperMode() {
+        assertEquals("paper", PailaHumanFormatter.selectDefaultThemeMode("ONYX", "MaxLumi", "NoteAir3"))
+        assertEquals("paper", PailaHumanFormatter.selectDefaultThemeMode("Onyx International", "BOOX", "Palma"))
+        assertEquals("paper", PailaHumanFormatter.selectDefaultThemeMode("Rakuten", "Kobo", "Libra"))
+        assertEquals("paper", PailaHumanFormatter.selectDefaultThemeMode("reMarkable", "reMarkable", "Paper Pro"))
+        assertEquals("paper", PailaHumanFormatter.selectDefaultThemeMode("Obreey", "PocketBook", "Era"))
+        assertEquals("night", PailaHumanFormatter.selectDefaultThemeMode("samsung", "samsung", "SM-G975F"))
+        assertEquals("night", PailaHumanFormatter.selectDefaultThemeMode("HUAWEI", "HUAWEI", "CLT-L29"))
+        assertEquals("night", PailaHumanFormatter.selectDefaultThemeMode("", "", ""))
+    }
+
+    @Test
+    fun pauseWinsOverPendingApprovals() {
+        assertEquals(CompanionState.PAUSED, PailaHumanFormatter.resolveCompanionState(paused = true, pendingApprovals = 3))
+        assertEquals(CompanionState.WAITING_APPROVAL, PailaHumanFormatter.resolveCompanionState(paused = false, pendingApprovals = 1))
+        assertEquals(CompanionState.LIVE, PailaHumanFormatter.resolveCompanionState(paused = false, pendingApprovals = 0))
+    }
+
+    @Test
+    fun headlinesMatchTheCompanionMood() {
+        assertEquals("Ich bin wach und für dich da.", PailaHumanFormatter.formatHeadline(CompanionState.LIVE, UiLocale.DE).headline)
+        assertEquals("Kurze Pause — alles stumm.", PailaHumanFormatter.formatHeadline(CompanionState.PAUSED, UiLocale.DE).headline)
+        assertEquals("Ich brauche kurz dein OK.", PailaHumanFormatter.formatHeadline(CompanionState.WAITING_APPROVAL, UiLocale.DE).headline)
+        for (state in CompanionState.values()) {
+            assertNotEquals(
+                PailaHumanFormatter.formatHeadline(state, UiLocale.DE).headline,
+                PailaHumanFormatter.formatHeadline(state, UiLocale.EN).headline
+            )
+        }
+    }
+
+    @Test
+    fun modeChipAndBatteryLabels() {
+        assertEquals("Auf dem Pult", PailaHumanFormatter.formatModeLabel("docked", powerSave = false, UiLocale.DE))
+        assertEquals("Unterwegs", PailaHumanFormatter.formatModeLabel("pocket", powerSave = false, UiLocale.DE))
+        assertEquals("Sparmodus", PailaHumanFormatter.formatModeLabel("docked", powerSave = true, UiLocale.DE))
+        assertEquals("On the desk", PailaHumanFormatter.formatModeLabel("DOCKED", powerSave = false, UiLocale.EN))
+        assertEquals("78 %", PailaHumanFormatter.formatBattery(78, charging = false, UiLocale.DE))
+        assertEquals("78% ⚡", PailaHumanFormatter.formatBattery(78, charging = true, UiLocale.EN))
+        assertEquals("—", PailaHumanFormatter.formatBattery(-1, charging = false, UiLocale.EN))
+    }
+
+    @Test
+    fun uiLocaleFromLanguageCode() {
+        assertEquals(UiLocale.DE, UiLocale.fromLanguage("de"))
+        assertEquals(UiLocale.DE, UiLocale.fromLanguage("DE-ch"))
+        assertEquals(UiLocale.EN, UiLocale.fromLanguage("en"))
+        assertEquals(UiLocale.EN, UiLocale.fromLanguage("fr"))
+        assertEquals(UiLocale.EN, UiLocale.fromLanguage(null))
+    }
+}

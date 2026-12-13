@@ -123,7 +123,13 @@ class DeviceOwnerController(private val context: Context) {
             .put("lastPolicyApplyMs", prefs.getLong(KEY_LAST_POLICY_APPLY_MS, 0L))
     }
 
-    private fun applicableRuntimePermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> =
+    /** Runtime permissions PAILA relies on that are still not granted on this phone. */
+    fun missingRuntimePermissions(): List<String> =
+        applicableRuntimePermissions().filter { perm ->
+            context.checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED
+        }
+
+    fun applicableRuntimePermissions(sdkInt: Int = Build.VERSION.SDK_INT): List<String> =
         MANAGED_RUNTIME_PERMISSIONS.filter { perm ->
             when (perm) {
                 Manifest.permission.POST_NOTIFICATIONS -> sdkInt >= Build.VERSION_CODES.TIRAMISU

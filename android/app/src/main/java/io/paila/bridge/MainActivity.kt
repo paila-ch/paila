@@ -2,64 +2,139 @@ package io.paila.bridge
 
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.NotificationManager
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
+import android.content.SharedPreferences
+import android.graphics.drawable.ColorDrawable
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import io.paila.bridge.admin.DeviceOwnerController
 import io.paila.bridge.capabilities.DeviceStatusProvider
 import io.paila.bridge.capabilities.NotificationBridge
 import io.paila.bridge.capabilities.SensorRadioProvider
 import io.paila.bridge.capabilities.UiAutomationBridge
+import io.paila.bridge.policy.ApprovalRequest
+import io.paila.bridge.ui.CompanionState
+import io.paila.bridge.ui.PailaHaloView
+import io.paila.bridge.ui.PailaHumanFormatter
+import io.paila.bridge.ui.PailaPalette
+import io.paila.bridge.ui.PailaTheme
+import io.paila.bridge.ui.PailaWidgets
+import io.paila.bridge.ui.PillStyle
+import io.paila.bridge.ui.UiLocale
+import java.text.DateFormat
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+import java.util.Date
+import java.util.Locale
 
 /**
- * Phase 3 PAILA Live Status Face & Owner Control Dashboard on its dedicated smartphone:
- * - Calm Live / Paused status banner with instant physical Pause / Resume kill-switch
- * - Live telemetry (Pocket / Docked mode, battery %, Device-Owner managed badge)
- * - Optional Device-Owner Lock-Task Live Face mode and one-tap managed policy sync
- * - NFC tag intake, permission shortcuts, and pending Tier-2 owner approvals
+ * PAILA's on-phone companion, in three calm modes:
+ * 1. First-run 3-step Welcome Wizard (language & look, connect senses, say hello).
+ * 2. Live Companion Face: breathing halo, human headline, owner approval cards, pause / say-hi
+ *    controls and today's moments.
+ * 3. Tucked-away Settings & Developer sheet: look, language, Device-Owner Lock-Task, permission
+ *    shortcuts, raw endpoint and sensitive token copy.
  */
 class MainActivity : Activity() {
 
-    private lateinit var liveBannerView: TextView
-    private lateinit var statusView: TextView
-    private lateinit var pauseButton: Button
-    private lateinit var kioskButton: Button
-    private lateinit var applyPolicyButton: Button
-    private lateinit var approvalsContainer: LinearLayout
+    private enum class Screen { WIZARD, FACE, SETTINGS }
+
+    private data class LiveSnapshot(
+        val paused: Boolean,
+        val pending: List<ApprovalRequest>,
+        val batteryPct: Int,
+        val charging: Boolean,
+        val modeHint: String,
+        val powerSave: Boolean,
+        val port: Int,
+        val isDeviceOwner: Boolean,
+        val kioskRequested: Boolean
+    )
+
+    private data class CheckItem(
+        val done: Boolean,
+        val optional: Boolean,
+        val title: String,
+        val explanation: String,
+        val actionLabel: String?,
+        val action: (() -> Unit)?
+    )
+
+    private lateinit var prefs: SharedPreferences
     private lateinit var deviceOwnerController: DeviceOwnerController
     private lateinit var localDeviceStatusProvider: DeviceStatusProvider
+    private lateinit var palette: PailaPalette
+    private lateinit var ui: PailaWidgets
+    private var locale = UiLocale.EN
+
+    private var screen = Screen.FACE
+    private var wizardStep = 1
+    private var wizardOpenedFromSettings = false
+
+    /** Updates the dynamic parts of the current screen in place; rebuilt by [render]. */
+    private var refreshCurrentScreen: () -> Unit = {}
+    /** Last rendered content signatures, so unchanged lists are never redrawn (no E-Ink flashes). */
+    private val renderedSignatures = mutableMapOf<String, String>()
+    /** Typed as Any so pre-API-33 runtimes never resolve OnBackInvokedCallback. */
+    private var backCallback: Any? = null
 
     private val bridgeStateListener: () -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
                 syncLockTaskIfRequested()
-                refreshDashboard()
+                refreshCurrentScreen()
             }
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         deviceOwnerController = DeviceOwnerController(this)
         localDeviceStatusProvider = DeviceStatusProvider(this)
+
+        val restored = savedInstanceState?.getString(STATE_SCREEN)?.let { name -> Screen.entries.firstOrNull { it.name == name } }
+        if (restored != null) {
+            screen = restored
+            wizardStep = savedInstanceState.getInt(STATE_WIZARD_STEP, 1).coerceIn(1, WIZARD_STEPS)
+            wizardOpenedFromSettings = savedInstanceState.getBoolean(STATE_WIZARD_FROM_SETTINGS, false)
+        } else {
+            screen = if (PailaTheme.isOnboardingCompleted(this)) Screen.FACE else Screen.WIZARD
+        }
+
         handleNfcIntent(intent)
         startBridgeService()
-        buildUi()
-        refreshDashboard()
+        render()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_SCREEN, screen.name)
+        outState.putInt(STATE_WIZARD_STEP, wizardStep)
+        outState.putBoolean(STATE_WIZARD_FROM_SETTINGS, wizardOpenedFromSettings)
     }
 
     override fun onStart() {
@@ -80,12 +155,17 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         syncLockTaskIfRequested()
-        refreshDashboard()
+        refreshCurrentScreen()
+    }
+
+    @Deprecated("Only reached below API 33; newer releases use OnBackInvokedCallback")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (!navigateBack()) super.onBackPressed()
     }
 
     private fun startBridgeService() {
-        val svcIntent = Intent(this, PailaBridgeService::class.java)
-        startForegroundService(svcIntent)
+        startForegroundService(Intent(this, PailaBridgeService::class.java))
     }
 
     @Suppress("DEPRECATION")
@@ -101,97 +181,718 @@ class MainActivity : Activity() {
             }
             if (tag != null) {
                 SensorRadioProvider.recordNfcTag(tag)
-                Toast.makeText(this, "NFC tag captured by PAILA Bridge", Toast.LENGTH_SHORT).show()
+                toast(tr("NFC-Tag erkannt.", "NFC tag captured."))
             }
         }
     }
 
-    private fun buildUi() {
-        val root = LinearLayout(this).apply {
+    // ---------------------------------------------------------------------------------------
+    // Rendering
+    // ---------------------------------------------------------------------------------------
+
+    private fun tr(de: String, en: String): String = if (locale == UiLocale.DE) de else en
+
+    private fun javaLocale(): Locale = if (locale == UiLocale.DE) Locale.GERMAN else Locale.ENGLISH
+
+    /** Rebuilds the whole view tree for the current screen, theme and language. */
+    private fun render() {
+        palette = PailaTheme.palette(this)
+        locale = PailaTheme.locale(this)
+        ui = PailaWidgets(this, palette)
+        renderedSignatures.clear()
+
+        val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 56, 40, 48)
-            setBackgroundColor(Color.parseColor("#08111F"))
+            setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(32))
+        }
+        refreshCurrentScreen = when (screen) {
+            Screen.WIZARD -> buildWizard(column)
+            Screen.FACE -> buildFace(column)
+            Screen.SETTINGS -> buildSettings(column)
         }
 
-        val title = TextView(this).apply {
-            text = "PAILA"
-            textSize = 30f
-            setTextColor(Color.parseColor("#F8FAFC"))
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(palette.bg)
+            addView(column)
         }
-
-        liveBannerView = TextView(this).apply {
-            textSize = 18f
-            setPadding(24, 20, 24, 20)
-            setBackgroundColor(Color.parseColor("#111D31"))
-            setTextColor(Color.parseColor("#34D399"))
-        }
-
-        statusView = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 18, 0, 22)
-        }
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        pauseButton = makeButton("Pause PAILA (Mute Actions)") { togglePauseSwitch() }
-        kioskButton = makeButton("Toggle Live-Face Lock-Task") { toggleKioskLockTask() }
-        applyPolicyButton = makeButton("Apply Device-Owner Policies") {
-            val res = deviceOwnerController.applyManagedPolicies()
-            val msg = if (res.optBoolean("ok")) {
-                "Policies applied (${res.optInt("grantedPermissionsCount")} perms granted)"
-            } else {
-                res.optString("error", "Not a Device Owner")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            // targetSdk 35+ is always edge-to-edge on Android 15+: keep content clear of the bars.
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
             }
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-            refreshDashboard()
         }
-
-        btnRow.addView(pauseButton)
-        btnRow.addView(makeButton("Refresh Status & Approvals") { refreshDashboard() })
-        btnRow.addView(kioskButton)
-        btnRow.addView(applyPolicyButton)
-        btnRow.addView(makeButton("Copy Bridge Token") { copyPrefToken(PailaBridgeService.KEY_BRIDGE_TOKEN, "Bridge token") })
-        btnRow.addView(makeButton("Copy Owner Approval Token") { copyPrefToken(PailaBridgeService.KEY_OWNER_TOKEN, "Owner token") })
-        btnRow.addView(makeButton("Enable Notification Access") {
-            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-        })
-        btnRow.addView(makeButton("Enable Accessibility Service") {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        })
-
-        val approvalsHeader = TextView(this).apply {
-            text = "Pending Tier-2 Owner Approvals"
-            textSize = 18f
-            setTextColor(Color.parseColor("#38BDF8"))
-            setPadding(0, 32, 0, 12)
-        }
-        approvalsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-
-        root.addView(title)
-        root.addView(liveBannerView)
-        root.addView(statusView)
-        root.addView(btnRow)
-        root.addView(approvalsHeader)
-        root.addView(approvalsContainer)
-
-        val scroll = ScrollView(this).apply { addView(root) }
         setContentView(scroll)
+        window.setBackgroundDrawable(ColorDrawable(palette.bg))
+        applySystemBarColors()
+        updateBackHandling()
+        refreshCurrentScreen()
+    }
+
+    private fun applySystemBarColors() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (palette.isDark) 0 else lightBars, lightBars)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = palette.bg
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = palette.bg
+        }
+    }
+
+    private fun showScreen(next: Screen) {
+        screen = next
+        render()
+    }
+
+    private fun openWizard(fromSettings: Boolean) {
+        wizardStep = 1
+        wizardOpenedFromSettings = fromSettings
+        showScreen(Screen.WIZARD)
+    }
+
+    /** @return true when the back press was consumed by in-app navigation. */
+    private fun navigateBack(): Boolean = when {
+        screen == Screen.SETTINGS -> {
+            showScreen(Screen.FACE)
+            true
+        }
+        screen == Screen.WIZARD && wizardStep > 1 -> {
+            wizardStep -= 1
+            render()
+            true
+        }
+        screen == Screen.WIZARD && wizardOpenedFromSettings -> {
+            showScreen(Screen.SETTINGS)
+            true
+        }
+        else -> false
+    }
+
+    private fun updateBackHandling() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val consumesBack = screen == Screen.SETTINGS ||
+            (screen == Screen.WIZARD && (wizardStep > 1 || wizardOpenedFromSettings))
+        val registered = backCallback as OnBackInvokedCallback?
+        if (consumesBack && registered == null) {
+            val callback = OnBackInvokedCallback { navigateBack() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+            backCallback = callback
+        } else if (!consumesBack && registered != null) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(registered)
+            backCallback = null
+        }
+    }
+
+    /** Sets [value] only when it changed, avoiding needless relayouts and E-Ink refreshes. */
+    private fun TextView.update(value: CharSequence) {
+        if (text.toString() != value.toString()) text = value
+    }
+
+    /** Runs [block] only when [signature] differs from what [key] last rendered. */
+    private inline fun renderIfChanged(key: String, signature: String, block: () -> Unit) {
+        if (renderedSignatures[key] == signature) return
+        renderedSignatures[key] = signature
+        block()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Mode 2 — Live Companion Face
+    // ---------------------------------------------------------------------------------------
+
+    private fun buildFace(column: LinearLayout): () -> Unit {
+        val modeChip = ui.chip("")
+        val settingsButton = ui.pill("⚙", PillStyle.QUIET) { showScreen(Screen.SETTINGS) }.apply {
+            contentDescription = tr("Einstellungen & Technik", "Settings & tech")
+            minWidth = ui.dp(52)
+            minimumWidth = ui.dp(52)
+            setPadding(ui.dp(8), 0, ui.dp(8), 0)
+            textSize = 22f
+        }
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 16)
+            addView(
+                ui.text("PAILA", 26f, bold = true).apply { letterSpacing = 0.14f },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(modeChip)
+            addView(settingsButton)
+        }
+        column.addView(topBar)
+
+        val halo = PailaHaloView(this).apply { palette = this@MainActivity.palette }
+        val headline = ui.text("", 22f, bold = true).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val subtext = ui.text("", 15f, palette.textMuted).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val hero = ui.card().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(ui.dp(20), ui.dp(24), ui.dp(20), ui.dp(24))
+            addView(halo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = ui.dp(16)
+            })
+            addView(headline, ui.blockParams(bottomMarginDp = 6))
+            addView(subtext, ui.blockParams())
+        }
+        column.addView(hero)
+
+        val approvals = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams()
+        }
+        column.addView(approvals)
+
+        val pauseButton = ui.pill("", PillStyle.SECONDARY) { togglePauseSwitch() }
+        val helloButton = ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.PRIMARY) { sayHello() }
+        column.addView(ui.row(pauseButton, helloButton).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(16)
+        })
+
+        val activityList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Heute erledigt", "Today's moments")))
+            addView(activityList)
+        })
+
+        return {
+            val snap = readSnapshot()
+            val state = PailaHumanFormatter.resolveCompanionState(snap.paused, snap.pending.size)
+            val copy = PailaHumanFormatter.formatHeadline(state, locale)
+            val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
+            val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
+
+            modeChip.update("$mode · $battery")
+            halo.state = state
+            halo.contentDescription = copy.headline
+            headline.update(copy.headline)
+            headline.setTextColor(if (state == CompanionState.LIVE) palette.textPrimary else stateColor(state))
+            subtext.update(
+                if (snap.port <= 0 && !snap.paused) tr("Ich starte gerade meine Verbindung …", "I'm just starting my connection …")
+                else copy.subtext
+            )
+            pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
+            renderIfChanged("pauseStyle", snap.paused.toString()) {
+                ui.stylePill(pauseButton, if (snap.paused) PillStyle.ACCENT else PillStyle.SECONDARY)
+            }
+            ui.setPillEnabled(helloButton, !snap.paused)
+
+            renderIfChanged("approvals", snap.pending.joinToString(",") { it.id }) {
+                approvals.removeAllViews()
+                snap.pending.forEach { approvals.addView(buildApprovalCard(it)) }
+            }
+            renderActivity(activityList)
+        }
+    }
+
+    private fun stateColor(state: CompanionState): Int = when (state) {
+        CompanionState.LIVE -> palette.live
+        CompanionState.WAITING_APPROVAL -> palette.amber
+        CompanionState.PAUSED -> palette.paused
+    }
+
+    private fun buildApprovalCard(req: ApprovalRequest): LinearLayout {
+        val formatted = PailaHumanFormatter.formatApprovalPrompt(req.toolName, req.argsSummary, req.source, locale)
+        val card = ui.card(borderColor = if (formatted.isUntrustedWarning) palette.amber else palette.accent)
+        var detail = formatted.detail
+        if (formatted.isUntrustedWarning) {
+            val caution = PailaHumanFormatter.untrustedCautionNote(locale)
+            card.addView(ui.banner("⚠  $caution"))
+            detail = detail.removePrefix(caution).trim()
+        }
+        card.addView(ui.text(formatted.title, 19f, bold = true), ui.blockParams(bottomMarginDp = 6))
+        if (detail.isNotBlank()) {
+            card.addView(ui.text(detail, 15f, palette.textMuted), ui.blockParams(bottomMarginDp = 14))
+        }
+        val approve = ui.pill(formatted.approveLabel, PillStyle.PRIMARY) { decideApproval(req.id, approve = true) }
+        val deny = ui.pill(formatted.denyLabel, PillStyle.SECONDARY) { decideApproval(req.id, approve = false) }
+        card.addView(ui.row(approve, deny).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
+        })
+        return card
+    }
+
+    private fun decideApproval(approvalId: String, approve: Boolean) {
+        val gate = PailaBridgeService.activePolicyGate
+        if (gate == null) {
+            toast(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
+            return
+        }
+        val (_, token) = gate.decide(approvalId, approve)
+        when {
+            approve && token != null -> {
+                copySensitiveClip("PAILA Approval Token", token)
+                toast(tr("Freigegeben — Freigabe-Code kopiert.", "Approved — approval code copied."))
+            }
+            approve -> toast(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
+            else -> toast(tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it."))
+        }
+        refreshCurrentScreen()
+    }
+
+    private fun renderActivity(container: LinearLayout) {
+        val today = LocalDate.now()
+        val zone = ZoneId.systemDefault()
+        val entries = PailaBridgeService.recentActivity()
+            .filter { Instant.ofEpochMilli(it.timestampMs).atZone(zone).toLocalDate() == today }
+            .take(MAX_ACTIVITY_LINES)
+        val signature = locale.name + entries.joinToString("|") { "${it.timestampMs}:${it.toolName}:${it.ok}" }
+        renderIfChanged("activity", signature) {
+            container.removeAllViews()
+            if (entries.isEmpty()) {
+                container.addView(ui.text(tr("Noch keine Aktionen — alles ruhig.", "Nothing yet — all calm."), 15f, palette.textMuted))
+                return@renderIfChanged
+            }
+            val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
+            entries.forEach { entry ->
+                val line = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = ui.blockParams(bottomMarginDp = 8)
+                }
+                line.addView(ui.text(timeFormat.format(Date(entry.timestampMs)), 14f, palette.textMuted).apply {
+                    minWidth = ui.dp(56)
+                })
+                line.addView(
+                    ui.text(
+                        (if (entry.ok) "✓  " else "!  ") + PailaHumanFormatter.formatActivityLabel(entry.toolName, entry.ok, locale),
+                        15f,
+                        if (entry.ok) palette.textPrimary else palette.amber
+                    ),
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                container.addView(line)
+            }
+        }
+    }
+
+    private fun sayHello() {
+        if (isPaused()) {
+            toast(tr("Ich bin pausiert — tippe zuerst auf „Weiter“.", "I'm paused — tap “Resume” first."))
+            return
+        }
+        val media = PailaBridgeService.activeMediaProvider
+        if (media == null) {
+            toast(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
+            return
+        }
+        val greeting = tr(
+            "Hallo! Ich bin PAILA. Ich bin wach und für dich da.",
+            "Hi! I'm PAILA. I'm awake and here for you."
+        )
+        val result = media.speak(greeting, javaLocale())
+        if (result.optBoolean("ok")) {
+            toast(tr("PAILA sagt Hallo 👋", "PAILA says hi 👋"))
+        } else {
+            toast(tr("Meine Stimme ist noch nicht bereit — versuch es gleich nochmal.", "My voice isn't ready yet — try again in a moment."))
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Mode 1 — 3-step Welcome Wizard
+    // ---------------------------------------------------------------------------------------
+
+    private fun buildWizard(column: LinearLayout): () -> Unit {
+        column.addView(ui.chip(tr("Schritt $wizardStep von $WIZARD_STEPS", "Step $wizardStep of $WIZARD_STEPS"), palette.accent).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = ui.dp(10)
+            }
+        })
+        column.addView(progressBar())
+
+        return when (wizardStep) {
+            1 -> buildWizardWelcome(column)
+            2 -> buildWizardSenses(column)
+            else -> buildWizardHello(column)
+        }
+    }
+
+    private fun progressBar(): LinearLayout {
+        val segments = (1..WIZARD_STEPS).map { step ->
+            View(this).apply {
+                val color = if (step <= wizardStep) palette.accent else palette.cardBorder
+                background = PailaTheme.roundedBox(color, color, 0, ui.dp(3).toFloat())
+                minimumHeight = ui.dp(6)
+            }
+        }
+        return ui.row(*segments.toTypedArray(), gapDp = 6).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(20)
+        }
+    }
+
+    private fun wizardHeader(column: LinearLayout, title: String, body: String) {
+        column.addView(ui.text(title, 26f, bold = true), ui.blockParams(bottomMarginDp = 10))
+        column.addView(ui.text(body, 16f, palette.textMuted), ui.blockParams(bottomMarginDp = 20))
+    }
+
+    private fun wizardNav(column: LinearLayout, next: Button) {
+        val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
+        if (wizardStep > 1 || wizardOpenedFromSettings) {
+            column.addView(ui.row(back, next))
+        } else {
+            column.addView(next, ui.blockParams(bottomMarginDp = 12))
+        }
+    }
+
+    private fun goToWizardStep(step: Int) {
+        wizardStep = step.coerceIn(1, WIZARD_STEPS)
+        render()
+    }
+
+    private fun buildWizardWelcome(column: LinearLayout): () -> Unit {
+        column.addView(PailaHaloView(this).apply { palette = this@MainActivity.palette }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = ui.dp(20)
+        })
+        wizardHeader(
+            column,
+            tr("Willkommen bei PAILA", "Welcome to PAILA"),
+            tr(
+                "Schön, dass du da bist! Ich bin PAILA, deine persönliche Assistentin. Ich wohne auf diesem " +
+                    "eigenen Telefon, das nur für mich da ist — dein privates Handy bleibt unberührt. " +
+                    "Heikle Schritte mache ich nie ohne dein OK.",
+                "Lovely to meet you! I'm PAILA, your personal assistant. I live on this dedicated phone " +
+                    "that's just for me — your own phone stays untouched. I never take sensitive steps without your OK."
+            )
+        )
+
+        val card = ui.card()
+        card.addView(ui.sectionLabel(tr("Sprache", "Language")))
+        val langSelected = if (locale == UiLocale.DE) PailaTheme.LANG_DE else PailaTheme.LANG_EN
+        card.addView(ui.choiceRow(listOf(PailaTheme.LANG_DE to "Deutsch", PailaTheme.LANG_EN to "English"), langSelected) {
+            PailaTheme.setLanguagePreference(this, it)
+            render()
+        })
+        card.addView(ui.sectionLabel(tr("Aussehen", "Look")))
+        card.addView(themeChoiceRow(longLabels = true))
+        card.addView(ui.text(
+            tr(
+                "Papier-Modus ist ruhig und kontrastreich — ideal für E-Ink-Geräte wie Boox und für Tageslicht.",
+                "Paper mode is calm and high-contrast — ideal for E-Ink devices like Boox and for daylight."
+            ),
+            14f,
+            palette.textMuted
+        ))
+        column.addView(card)
+
+        wizardNav(column, ui.pill(tr("Weiter →", "Next →"), PillStyle.PRIMARY) { goToWizardStep(2) })
+        return {}
+    }
+
+    private fun buildWizardSenses(column: LinearLayout): () -> Unit {
+        wizardHeader(
+            column,
+            tr("Sinne verbinden", "Connect my senses"),
+            tr(
+                "Damit ich dir wirklich helfen kann, brauche ich ein paar Zugänge. Alles bleibt auf diesem " +
+                    "Telefon, und für Heikles frage ich dich immer zuerst.",
+                "To truly help you I need a few kinds of access. Everything stays on this phone, " +
+                    "and I always ask you first before anything sensitive."
+            )
+        )
+        if (deviceOwnerController.isDeviceOwner() && deviceOwnerController.missingRuntimePermissions().isNotEmpty()) {
+            // Device Owner can grant runtime permissions itself; idempotent with the provisioning-time apply.
+            deviceOwnerController.applyManagedPolicies()
+        }
+        val checklist = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams()
+        }
+        column.addView(checklist)
+        wizardNav(column, ui.pill(tr("Weiter →", "Next →"), PillStyle.PRIMARY) { goToWizardStep(3) })
+
+        return {
+            val items = readinessItems()
+            renderIfChanged("checklist", locale.name + items.joinToString { "${it.title}:${it.done}:${it.explanation}" }) {
+                checklist.removeAllViews()
+                items.forEach { checklist.addView(buildCheckRow(it)) }
+            }
+        }
+    }
+
+    private fun readinessItems(): List<CheckItem> {
+        val isDeviceOwner = deviceOwnerController.isDeviceOwner()
+        val total = deviceOwnerController.applicableRuntimePermissions().size
+        val missing = deviceOwnerController.missingRuntimePermissions()
+        val granted = total - missing.size
+        return listOf(
+            CheckItem(
+                done = isDeviceOwner,
+                optional = true,
+                title = tr("Eigenes PAILA-Telefon (Device Owner)", "Dedicated PAILA phone (Device Owner)"),
+                explanation = if (isDeviceOwner) {
+                    tr("Perfekt — ich verwalte dieses Telefon selbst und habe mir das Nötige schon eingerichtet.",
+                        "Perfect — I manage this phone myself and already set up what I need.")
+                } else {
+                    tr("Optional: Mit der QR-Einrichtung nach dem Zurücksetzen richte ich mich ganz allein ein. Es geht auch ohne.",
+                        "Optional: with QR setup after a factory reset I configure everything myself. It works without, too.")
+                },
+                actionLabel = null,
+                action = null
+            ),
+            CheckItem(
+                done = isNotificationAccessGranted(),
+                optional = false,
+                title = tr("Benachrichtigungen", "Notifications"),
+                explanation = tr("Damit ich Nachrichten sehe und auf deinen Wunsch antworten kann.",
+                    "So I can see messages and reply when you want me to."),
+                actionLabel = tr("Zugriff erlauben", "Allow access"),
+                action = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            ),
+            CheckItem(
+                done = isAccessibilityEnabled(),
+                optional = false,
+                title = tr("Bedienhilfe", "Accessibility helper"),
+                explanation = tr("Damit ich Apps für dich bedienen kann — heikle Apps nur mit deinem OK.",
+                    "So I can operate apps for you — sensitive apps only with your OK."),
+                actionLabel = tr("Bedienhilfe aktivieren", "Turn on helper"),
+                action = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            ),
+            CheckItem(
+                done = missing.isEmpty(),
+                optional = false,
+                title = tr("Telefon, SMS, Standort, Kamera & Mikrofon", "Phone, SMS, location, camera & mic"),
+                explanation = when {
+                    missing.isEmpty() && isDeviceOwner ->
+                        tr("Automatisch erteilt ($granted/$total).", "Granted automatically ($granted/$total).")
+                    missing.isEmpty() -> tr("Alles erlaubt ($granted/$total).", "All allowed ($granted/$total).")
+                    else -> tr("Noch ${missing.size} von $total offen.", "${missing.size} of $total still open.")
+                },
+                actionLabel = if (isDeviceOwner) tr("Automatisch erteilen", "Grant automatically") else tr("Erlauben", "Allow"),
+                action = {
+                    if (isDeviceOwner) {
+                        deviceOwnerController.applyManagedPolicies()
+                        refreshCurrentScreen()
+                    } else {
+                        requestPermissions(deviceOwnerController.missingRuntimePermissions().toTypedArray(), REQUEST_RUNTIME_PERMISSIONS)
+                    }
+                }
+            )
+        )
+    }
+
+    private fun buildCheckRow(item: CheckItem): LinearLayout {
+        val statusColor = when {
+            item.done -> palette.live
+            item.optional -> palette.textMuted
+            else -> palette.amber
+        }
+        val card = ui.card(borderColor = if (item.done) palette.live else palette.cardBorder)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ui.text(if (item.done) "✓" else if (item.optional) "○" else "•", 20f, statusColor, bold = true).apply {
+                minWidth = ui.dp(32)
+            })
+            addView(ui.text(item.title, 17f, bold = true), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        card.addView(header, ui.blockParams(bottomMarginDp = 6))
+        card.addView(ui.text(item.explanation, 14f, palette.textMuted))
+        if (!item.done && item.action != null && item.actionLabel != null) {
+            card.addView(ui.pill(item.actionLabel, PillStyle.SECONDARY, item.action), ui.blockParams(topMarginDp = 12))
+        }
+        return card
+    }
+
+    private fun buildWizardHello(column: LinearLayout): () -> Unit {
+        column.addView(PailaHaloView(this).apply { palette = this@MainActivity.palette }, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            bottomMargin = ui.dp(20)
+        })
+        wizardHeader(
+            column,
+            tr("Sag Hallo & los geht's", "Say hi & let's go"),
+            tr(
+                "Tippe auf „Hallo PAILA testen“ und hör mir kurz zu. Danach zeige ich dir meine ruhige Live-Ansicht — " +
+                    "dort siehst du, was ich tue, und kannst mich jederzeit pausieren.",
+                "Tap “Test hello PAILA” and listen for a moment. Then I'll show you my calm live view — " +
+                    "where you can see what I'm doing and pause me any time."
+            )
+        )
+        column.addView(ui.pill(tr("Hallo PAILA testen", "Test hello PAILA"), PillStyle.SECONDARY) { sayHello() }, ui.blockParams(bottomMarginDp = 12))
+        wizardNav(column, ui.pill(tr("Fertig — Live-Ansicht öffnen", "Done — open live view"), PillStyle.PRIMARY) {
+            PailaTheme.setOnboardingCompleted(this)
+            wizardOpenedFromSettings = false
+            showScreen(Screen.FACE)
+        })
+        return {}
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Mode 3 — Settings & Developer sheet
+    // ---------------------------------------------------------------------------------------
+
+    private fun buildSettings(column: LinearLayout): () -> Unit {
+        val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
+        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = ui.dp(16)
+        })
+        column.addView(ui.text(tr("⚙ Einstellungen & Technik", "⚙ Settings & tech"), 24f, bold = true), ui.blockParams(bottomMarginDp = 16))
+
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Aussehen", "Look")))
+            addView(themeChoiceRow(longLabels = false))
+            addView(ui.sectionLabel(tr("Sprache", "Language")))
+            addView(ui.choiceRow(
+                listOf(PailaTheme.LANG_AUTO to "Auto", PailaTheme.LANG_DE to "DE", PailaTheme.LANG_EN to "EN"),
+                PailaTheme.languagePreference(this@MainActivity)
+            ) {
+                PailaTheme.setLanguagePreference(this@MainActivity, it)
+                render()
+            })
+            addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) { openWizard(fromSettings = true) })
+        })
+
+        val ownerStatus = ui.text("", 15f, palette.textMuted)
+        val kioskButton = ui.pill("", PillStyle.SECONDARY) { toggleKioskLockTask() }
+        val policyButton = ui.pill(tr("Device-Owner-Richtlinien anwenden", "Apply Device-Owner policies"), PillStyle.SECONDARY) {
+            applyDeviceOwnerPolicies()
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel("Device Owner"))
+            addView(ownerStatus, ui.blockParams(bottomMarginDp = 12))
+            addView(kioskButton, ui.blockParams(bottomMarginDp = 10))
+            addView(policyButton)
+        })
+
+        val senseStatus = ui.text("", 15f, palette.textMuted)
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Sinne & Berechtigungen", "Senses & permissions")))
+            addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Benachrichtigungszugriff", "Notification access"), PillStyle.SECONDARY) {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }, ui.blockParams(bottomMarginDp = 10))
+            addView(ui.pill(tr("Bedienungshilfen", "Accessibility settings"), PillStyle.SECONDARY) {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            })
+        })
+
+        val endpoint = ui.text("", 15f, palette.textPrimary).apply { setTextIsSelectable(true) }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Technik", "Developer")))
+            addView(endpoint, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Bridge-Token kopieren", "Copy Bridge Token"), PillStyle.SECONDARY) {
+                copyPrefToken(PailaBridgeService.KEY_BRIDGE_TOKEN, "Bridge token")
+            }, ui.blockParams(bottomMarginDp = 10))
+            addView(ui.pill(tr("Owner-Token kopieren", "Copy Owner Token"), PillStyle.SECONDARY) {
+                copyPrefToken(PailaBridgeService.KEY_OWNER_TOKEN, "Owner token")
+            })
+        })
+
+        return {
+            val snap = readSnapshot()
+            ownerStatus.update(
+                if (snap.isDeviceOwner) {
+                    tr("Aktiv — PAILA verwaltet dieses Telefon.", "Active — PAILA manages this phone.")
+                } else {
+                    tr("Nicht eingerichtet. Lock-Task und Richtlinien brauchen die QR-Einrichtung.",
+                        "Not provisioned. Lock-Task and policies need QR setup.")
+                }
+            )
+            kioskButton.update(
+                if (snap.kioskRequested) tr("Live-Vollbild (Lock-Task) beenden", "Exit Live-Face Lock-Task")
+                else tr("Live-Vollbild (Lock-Task) starten", "Enter Live-Face Lock-Task")
+            )
+            ui.setPillEnabled(kioskButton, snap.isDeviceOwner)
+            ui.setPillEnabled(policyButton, snap.isDeviceOwner)
+
+            val on = tr("verbunden", "connected")
+            val off = tr("nicht aktiv", "not enabled")
+            senseStatus.update(
+                tr("Benachrichtigungen: ", "Notifications: ") + (if (NotificationBridge.connected) on else off) + "\n" +
+                    tr("Bedienhilfe: ", "Accessibility: ") + (if (UiAutomationBridge.isConnected) on else off)
+            )
+            endpoint.update(
+                "Endpoint: " + if (snap.port > 0) "http://127.0.0.1:${snap.port}/mcp" else tr("startet …", "starting …")
+            )
+        }
+    }
+
+    private fun themeChoiceRow(longLabels: Boolean): LinearLayout {
+        val options = listOf(
+            PailaTheme.THEME_AUTO to "Auto",
+            PailaTheme.THEME_PAPER to if (longLabels) tr("Papier-Modus", "Paper mode") else tr("Papier", "Paper"),
+            PailaTheme.THEME_NIGHT to if (longLabels) tr("Nacht-Modus", "Night mode") else tr("Nacht", "Night")
+        )
+        return ui.choiceRow(options, PailaTheme.themePreference(this)) {
+            PailaTheme.setThemePreference(this, it)
+            render()
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // State & actions
+    // ---------------------------------------------------------------------------------------
+
+    private fun isPaused(): Boolean =
+        PailaBridgeService.activePolicyGate?.paused ?: prefs.getBoolean(PailaBridgeService.KEY_PAUSED, false)
+
+    private fun readSnapshot(): LiveSnapshot {
+        val kioskRequested = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, PailaBridgeService.kioskModeRequested)
+        PailaBridgeService.kioskModeRequested = kioskRequested
+        val sensors = PailaBridgeService.activeSensorRadioProvider
+        val telemetry = (PailaBridgeService.activeDeviceStatusProvider ?: localDeviceStatusProvider).getStatus(
+            ambientLux = sensors?.ambientLux,
+            isNearProximity = sensors?.nearProximity
+        )
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return LiveSnapshot(
+            paused = isPaused(),
+            pending = PailaBridgeService.activePolicyGate?.listApprovals(onlyPending = true).orEmpty(),
+            batteryPct = telemetry.optInt("batteryPct", -1),
+            charging = telemetry.optBoolean("charging", false),
+            modeHint = telemetry.optString("modeHint", "pocket"),
+            powerSave = power?.isPowerSaveMode == true,
+            port = PailaBridgeService.runningPort,
+            isDeviceOwner = deviceOwnerController.isDeviceOwner(),
+            kioskRequested = kioskRequested
+        )
+    }
+
+    private fun isNotificationAccessGranted(): Boolean {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        val component = ComponentName(this, NotificationBridge::class.java)
+        return NotificationBridge.connected || nm?.isNotificationListenerAccessGranted(component) == true
+    }
+
+    private fun isAccessibilityEnabled(): Boolean {
+        if (UiAutomationBridge.isConnected) return true
+        val component = ComponentName(this, UiAutomationBridge::class.java)
+        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+        return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
     }
 
     private fun togglePauseSwitch() {
-        val prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         val gate = PailaBridgeService.activePolicyGate
-        val nextPaused = if (gate != null) {
-            !gate.paused
-        } else {
-            !prefs.getBoolean(PailaBridgeService.KEY_PAUSED, false)
-        }
+        val nextPaused = !isPaused()
         gate?.paused = nextPaused
         prefs.edit().putBoolean(PailaBridgeService.KEY_PAUSED, nextPaused).apply()
-        val label = if (nextPaused) "PAILA paused — all actions blocked" else "PAILA resumed"
-        Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
-        refreshDashboard()
+        toast(
+            if (nextPaused) tr("Pausiert — ich führe nichts aus.", "Paused — I won't act on anything.")
+            else tr("Ich bin wieder für dich da.", "I'm back for you.")
+        )
+        refreshCurrentScreen()
+    }
+
+    private fun applyDeviceOwnerPolicies() {
+        val res = deviceOwnerController.applyManagedPolicies()
+        toast(
+            if (res.optBoolean("ok")) {
+                tr("Richtlinien angewendet (${res.optInt("grantedPermissionsCount")} Berechtigungen).",
+                    "Policies applied (${res.optInt("grantedPermissionsCount")} permissions granted).")
+            } else {
+                res.optString("error", "Not a Device Owner")
+            }
+        )
+        refreshCurrentScreen()
     }
 
     private fun toggleKioskLockTask() {
@@ -199,26 +900,22 @@ class MainActivity : Activity() {
             deviceOwnerController.applyManagedPolicies()
         }
         if (!deviceOwnerController.isDeviceOwner() || !deviceOwnerController.isLockTaskPermitted()) {
-            Toast.makeText(this, "Lock-Task requires Device-Owner QR setup", Toast.LENGTH_SHORT).show()
+            toast(tr("Lock-Task braucht die Device-Owner-QR-Einrichtung.", "Lock-Task requires Device-Owner QR setup."))
             return
         }
-        val prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         val current = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, PailaBridgeService.kioskModeRequested)
         val next = !current
         if (next) {
             deviceOwnerController.applyManagedPolicies()
         }
         PailaBridgeService.kioskModeRequested = next
-        prefs.edit()
-            .putBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, next)
-            .apply()
+        prefs.edit().putBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, next).apply()
         syncLockTaskIfRequested()
-        refreshDashboard()
+        refreshCurrentScreen()
     }
 
     private fun syncLockTaskIfRequested() {
         if (!deviceOwnerController.isDeviceOwner() || !deviceOwnerController.isLockTaskPermitted()) return
-        val prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         val requested = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, PailaBridgeService.kioskModeRequested)
         PailaBridgeService.kioskModeRequested = requested
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -233,16 +930,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun makeButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        setOnClickListener { onClick() }
-    }
-
     private fun copyPrefToken(key: String, label: String) {
-        val prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         val token = PailaBridgeService.getOrCreateToken(prefs, key)
         copySensitiveClip(label, token)
-        Toast.makeText(this, "$label copied to clipboard", Toast.LENGTH_SHORT).show()
+        toast(tr("$label kopiert.", "$label copied to clipboard."))
     }
 
     private fun copySensitiveClip(label: String, secret: String) {
@@ -256,84 +947,16 @@ class MainActivity : Activity() {
         cm.setPrimaryClip(clip)
     }
 
-    private fun refreshDashboard() {
-        val prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
-        val port = PailaBridgeService.runningPort
-        val paused = PailaBridgeService.activePolicyGate?.paused
-            ?: prefs.getBoolean(PailaBridgeService.KEY_PAUSED, false)
-        val kioskRequested = prefs.getBoolean(
-            DeviceOwnerController.KEY_KIOSK_REQUESTED,
-            PailaBridgeService.kioskModeRequested
-        )
-        PailaBridgeService.kioskModeRequested = kioskRequested
-        val isDeviceOwner = deviceOwnerController.isDeviceOwner()
-        val telemetry = (PailaBridgeService.activeDeviceStatusProvider ?: localDeviceStatusProvider).getStatus(
-            ambientLux = PailaBridgeService.activeSensorRadioProvider?.ambientLux,
-            isNearProximity = PailaBridgeService.activeSensorRadioProvider?.nearProximity
-        )
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
 
-        val modeHint = telemetry?.optString("modeHint", "pocket")?.uppercase() ?: "POCKET"
-        val batteryPct = telemetry?.optInt("batteryPct", -1) ?: -1
-        val charging = telemetry?.optBoolean("charging", false) == true
-
-        if (paused) {
-            liveBannerView.text = "PAUSED · Actions muted on this device"
-            liveBannerView.setTextColor(Color.parseColor("#FBBF24"))
-            pauseButton.text = "Resume PAILA"
-        } else {
-            val battText = if (batteryPct >= 0) "$batteryPct%" + if (charging) " (charging)" else "" else "—"
-            liveBannerView.text = "● LIVE · $modeHint · Battery $battText"
-            liveBannerView.setTextColor(Color.parseColor("#34D399"))
-            pauseButton.text = "Pause PAILA (Mute Actions)"
-        }
-
-        kioskButton.isEnabled = isDeviceOwner
-        applyPolicyButton.isEnabled = isDeviceOwner
-        kioskButton.text = if (kioskRequested) {
-            "Exit Live-Face Lock-Task"
-        } else {
-            "Enter Live-Face Lock-Task"
-        }
-
-        val lines = listOf(
-            "Provisioning: " + if (isDeviceOwner) "DEVICE OWNER (Managed Dedicated Phone)" else "Standard Mode",
-            "Endpoint: " + if (port > 0) "http://127.0.0.1:$port/mcp" else "Starting...",
-            "Notification Bridge: " + if (NotificationBridge.connected) "CONNECTED" else "Not enabled",
-            "Accessibility Bridge: " + if (UiAutomationBridge.isConnected) "CONNECTED" else "Not enabled"
-        )
-        statusView.text = lines.joinToString("\n")
-
-        approvalsContainer.removeAllViews()
-        val pending = PailaBridgeService.activePolicyGate?.listApprovals(onlyPending = true).orEmpty()
-        if (pending.isEmpty()) {
-            approvalsContainer.addView(TextView(this).apply {
-                text = "No pending approvals."
-                setTextColor(Color.parseColor("#94A3B8"))
-            })
-            return
-        }
-        pending.forEach { req ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(16, 16, 16, 24)
-            }
-            card.addView(TextView(this).apply {
-                text = "${req.toolName} (${req.id})\nReason: ${req.reason}\nArgs: ${req.argsSummary}"
-                setTextColor(Color.parseColor("#F1F5F9"))
-            })
-            card.addView(makeButton("Approve ${req.id}") {
-                val (_, token) = PailaBridgeService.activePolicyGate?.decide(req.id, true) ?: (null to null)
-                if (token != null) {
-                    copySensitiveClip("PAILA Approval Token", token)
-                    Toast.makeText(this, "Approved! Token copied.", Toast.LENGTH_SHORT).show()
-                }
-                refreshDashboard()
-            })
-            card.addView(makeButton("Deny ${req.id}") {
-                PailaBridgeService.activePolicyGate?.decide(req.id, false)
-                refreshDashboard()
-            })
-            approvalsContainer.addView(card)
-        }
+    private companion object {
+        const val WIZARD_STEPS = 3
+        const val MAX_ACTIVITY_LINES = 5
+        const val REQUEST_RUNTIME_PERMISSIONS = 4201
+        const val STATE_SCREEN = "paila_screen"
+        const val STATE_WIZARD_STEP = "paila_wizard_step"
+        const val STATE_WIZARD_FROM_SETTINGS = "paila_wizard_from_settings"
     }
 }

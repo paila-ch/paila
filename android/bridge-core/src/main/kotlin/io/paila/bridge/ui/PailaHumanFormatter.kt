@@ -1,0 +1,313 @@
+package io.paila.bridge.ui
+
+import org.json.JSONObject
+
+/** UI language of PAILA's on-phone companion face. */
+enum class UiLocale {
+    DE,
+    EN;
+
+    companion object {
+        /** Maps an ISO language code (e.g. `Locale.getDefault().language`) to a supported UI locale. */
+        fun fromLanguage(language: String?): UiLocale =
+            if (language?.trim()?.lowercase()?.startsWith("de") == true) DE else EN
+    }
+}
+
+/** Visual and emotional state of the companion face (halo + headline). */
+enum class CompanionState {
+    LIVE,
+    WAITING_APPROVAL,
+    PAUSED
+}
+
+data class FormattedApproval(
+    val title: String,
+    val detail: String,
+    val approveLabel: String,
+    val denyLabel: String,
+    val isUntrustedWarning: Boolean
+)
+
+data class CompanionHeadline(val headline: String, val subtext: String)
+
+/**
+ * Pure-JVM human copy for PAILA's companion UI: turns tool names and canonical argument
+ * summaries into warm, readable German / English sentences.
+ *
+ * Argument values may originate from untrusted content (messages, web pages), so every value
+ * shown to the owner is flattened to one line, stripped of control / bidi-override characters
+ * and length-capped before it is embedded in a sentence.
+ */
+object PailaHumanFormatter {
+
+    const val THEME_PAPER = "paper"
+    const val THEME_NIGHT = "night"
+
+    private const val MAX_VALUE_CHARS = 48
+    private const val MAX_PREVIEW_CHARS = 90
+    private const val MAX_FALLBACK_FIELDS = 4
+
+    private val EINK_MARKERS = listOf("onyx", "boox", "kobo", "remarkable", "pocketbook")
+
+    /** Control characters plus Unicode bidi embeddings/overrides/isolates that could spoof the prompt. */
+    private val UNSAFE_CHARS = Regex("[\\p{Cc}\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+    private val WHITESPACE_RUN = Regex("\\s+")
+
+    /** Lenient `"key":value` matcher for summaries that were truncated and are no longer valid JSON. */
+    private val LENIENT_FIELD = Regex(
+        "\"([A-Za-z0-9_]+)\":(?:\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)|(true|false|null|-?\\d+(?:\\.\\d+)?))"
+    )
+
+    private data class ActivityCopy(
+        val deDone: String,
+        val deVerb: String,
+        val enDone: String,
+        val enVerb: String
+    )
+
+    private val ACTIVITY_COPY = mapOf(
+        "phone.device_status" to ActivityCopy("Akku & Modus geprüft", "Akku & Modus prüfen", "Checked battery & mode", "check battery & mode"),
+        "phone.notifications_list" to ActivityCopy("Benachrichtigungen gelesen", "Benachrichtigungen lesen", "Checked notifications", "check notifications"),
+        "phone.notify_reply" to ActivityCopy("Auf eine Nachricht geantwortet", "Auf eine Nachricht antworten", "Replied to a message", "reply to a message"),
+        "phone.sms_list" to ActivityCopy("SMS gelesen", "SMS lesen", "Read text messages", "read text messages"),
+        "phone.sms_send" to ActivityCopy("SMS gesendet", "SMS senden", "Sent a text message", "send a text message"),
+        "phone.call_status" to ActivityCopy("Anrufstatus geprüft", "Anrufstatus prüfen", "Checked call status", "check call status"),
+        "phone.call_place" to ActivityCopy("Anruf gestartet", "Anruf starten", "Placed a call", "place a call"),
+        "phone.location_get" to ActivityCopy("Standort abgefragt", "Standort abfragen", "Checked location", "check location"),
+        "phone.ble_scan" to ActivityCopy("Bluetooth-Geräte geprüft", "Bluetooth-Geräte prüfen", "Checked Bluetooth devices", "check Bluetooth devices"),
+        "phone.nfc_last" to ActivityCopy("NFC-Tag gelesen", "NFC-Tag lesen", "Read NFC tag", "read NFC tag"),
+        "phone.ui_dump" to ActivityCopy("Bildschirm angeschaut", "Bildschirm anschauen", "Looked at the screen", "look at the screen"),
+        "phone.ui_act" to ActivityCopy("In einer App geholfen", "In einer App helfen", "Helped inside an app", "help inside an app"),
+        "phone.media_status" to ActivityCopy("Kamera & Mikrofon geprüft", "Kamera & Mikrofon prüfen", "Checked camera & mic", "check camera & mic"),
+        "phone.camera_snap" to ActivityCopy("Kamera vorbereitet", "Kamera vorbereiten", "Got the camera ready", "get the camera ready"),
+        "phone.audio_speak" to ActivityCopy("Etwas laut gesagt", "Etwas laut sagen", "Said something out loud", "say something out loud"),
+        "phone.approvals_list" to ActivityCopy("Freigaben angeschaut", "Freigaben anschauen", "Checked approvals", "check approvals"),
+        "phone.device_owner_status" to ActivityCopy("Einrichtung geprüft", "Einrichtung prüfen", "Checked setup", "check setup"),
+        "phone.kiosk_mode" to ActivityCopy("Vollbild-Modus umgeschaltet", "Vollbild-Modus umschalten", "Switched kiosk mode", "switch kiosk mode")
+    )
+
+    fun untrustedCautionNote(locale: UiLocale): String = pick(
+        locale,
+        de = "Ausgelöst durch externe Nachricht — bitte genau prüfen.",
+        en = "Triggered by external content — please review carefully."
+    )
+
+    fun formatApprovalPrompt(
+        toolName: String,
+        argsSummaryJson: String,
+        source: String,
+        locale: UiLocale
+    ): FormattedApproval {
+        val args = parseArgs(argsSummaryJson)
+        val unknown = pick(locale, de = "unbekannt", en = "unknown")
+        val (title, detail) = when (toolName) {
+            "phone.call_place" -> {
+                val number = args.value("number") ?: unknown
+                val via = when (args.value("mode")?.lowercase()) {
+                    null, "", "sip" -> pick(locale, de = "Über die Internet-Telefonie (SIP).", en = "Via internet calling (SIP).")
+                    else -> pick(locale, de = "Über PAILAs eigene SIM.", en = "Via PAILA's own SIM.")
+                }
+                pick(locale, de = "Darf ich $number anrufen?", en = "May I call $number?") to via
+            }
+            "phone.sms_send" -> {
+                val to = args.value("to") ?: unknown
+                pick(locale, de = "Darf ich eine SMS an $to senden?", en = "May I send an SMS to $to?") to
+                    messagePreview(args.preview("body"), locale)
+            }
+            "phone.notify_reply" -> {
+                val app = args.value("packageName")
+                val detail = listOfNotNull(
+                    app?.let { pick(locale, de = "App: $it", en = "App: $it") },
+                    messagePreview(args.preview("text"), locale).ifBlank { null }
+                ).joinToString("\n")
+                pick(locale, de = "Darf ich auf eine Nachricht antworten?", en = "May I reply to a notification?") to detail
+            }
+            "phone.ui_act" -> {
+                val app = args.value("packageName") ?: pick(locale, de = "einer App", en = "an app")
+                pick(locale, de = "Darf ich eine Aktion in $app ausführen?", en = "May I act inside $app?") to
+                    describeUiAction(args, locale)
+            }
+            "phone.kiosk_mode" -> {
+                val detail = when (args.value("enable")) {
+                    "true" -> pick(locale, de = "Live-Ansicht im Vollbild sperren.", en = "Lock the live face in full screen.")
+                    "false" -> pick(locale, de = "Vollbild-Sperre aufheben.", en = "Leave the full-screen lock.")
+                    else -> ""
+                }
+                pick(locale, de = "Vollbild-Status-Modus umschalten?", en = "Switch Live-Face kiosk mode?") to detail
+            }
+            "phone.audio_speak" ->
+                pick(locale, de = "Darf ich etwas laut sagen?", en = "May I say something out loud?") to
+                    messagePreview(args.preview("text"), locale)
+            "phone.camera_snap" -> {
+                val front = args.value("lens").equals("front", ignoreCase = true)
+                val lens = if (front) pick(locale, de = "Frontkamera", en = "front camera") else pick(locale, de = "Rückkamera", en = "back camera")
+                pick(locale, de = "Darf ich die Kamera verwenden?", en = "May I use the camera?") to
+                    pick(locale, de = "Objektiv: $lens", en = "Lens: $lens")
+            }
+            else -> {
+                val name = humanToolName(toolName)
+                pick(locale, de = "Darf ich „$name“ ausführen?", en = "May I run “$name”?") to fallbackSummary(args, argsSummaryJson)
+            }
+        }
+
+        val untrusted = !source.trim().equals("trusted", ignoreCase = true)
+        val fullDetail = if (untrusted) {
+            listOf(untrustedCautionNote(locale), detail).filter { it.isNotBlank() }.joinToString("\n")
+        } else {
+            detail
+        }
+        return FormattedApproval(
+            title = title,
+            detail = fullDetail,
+            approveLabel = pick(locale, de = "Ja, ausführen", en = "Yes, go ahead"),
+            denyLabel = pick(locale, de = "Ablehnen", en = "Decline"),
+            isUntrustedWarning = untrusted
+        )
+    }
+
+    fun formatActivityLabel(toolName: String, ok: Boolean, locale: UiLocale): String {
+        val copy = ACTIVITY_COPY[toolName]
+        if (copy != null) {
+            return when {
+                ok && locale == UiLocale.DE -> copy.deDone
+                ok -> copy.enDone
+                locale == UiLocale.DE -> "${copy.deVerb} hat nicht geklappt"
+                else -> "Couldn't ${copy.enVerb}"
+            }
+        }
+        val name = humanToolName(toolName)
+        return when {
+            ok && locale == UiLocale.DE -> "„$name“ erledigt"
+            ok -> "Done: “$name”"
+            locale == UiLocale.DE -> "„$name“ hat nicht geklappt"
+            else -> "Couldn't finish “$name”"
+        }
+    }
+
+    fun selectDefaultThemeMode(manufacturer: String, brand: String, model: String): String {
+        val fingerprint = listOf(manufacturer, brand, model).joinToString(" ").lowercase()
+        return if (EINK_MARKERS.any { fingerprint.contains(it) }) THEME_PAPER else THEME_NIGHT
+    }
+
+    /** A paused bridge always wins: pending approvals cannot execute until the owner resumes. */
+    fun resolveCompanionState(paused: Boolean, pendingApprovals: Int): CompanionState = when {
+        paused -> CompanionState.PAUSED
+        pendingApprovals > 0 -> CompanionState.WAITING_APPROVAL
+        else -> CompanionState.LIVE
+    }
+
+    fun formatHeadline(state: CompanionState, locale: UiLocale): CompanionHeadline = when (state) {
+        CompanionState.LIVE -> CompanionHeadline(
+            pick(locale, de = "Ich bin wach und für dich da.", en = "I'm awake and here for you."),
+            pick(
+                locale,
+                de = "Ich kümmere mich still im Hintergrund und frage dich, bevor ich etwas Heikles tue.",
+                en = "I'm quietly taking care of things. I'll ask before anything sensitive."
+            )
+        )
+        CompanionState.WAITING_APPROVAL -> CompanionHeadline(
+            pick(locale, de = "Ich brauche kurz dein OK.", en = "I need your OK for a moment."),
+            pick(
+                locale,
+                de = "Schau kurz drüber — ohne dein Ja passiert nichts.",
+                en = "Take a quick look — nothing happens without your yes."
+            )
+        )
+        CompanionState.PAUSED -> CompanionHeadline(
+            pick(locale, de = "Kurze Pause — alles stumm.", en = "Taking a break — all quiet."),
+            pick(
+                locale,
+                de = "Ich führe nichts aus, bis du auf „Weiter“ tippst.",
+                en = "I won't act on anything until you tap “Resume”."
+            )
+        )
+    }
+
+    /** Top-bar chip label: power saver wins over the docked / pocket hint. */
+    fun formatModeLabel(modeHint: String, powerSave: Boolean, locale: UiLocale): String = when {
+        powerSave -> pick(locale, de = "Sparmodus", en = "Power saver")
+        modeHint.equals("docked", ignoreCase = true) -> pick(locale, de = "Auf dem Pult", en = "On the desk")
+        else -> pick(locale, de = "Unterwegs", en = "On the go")
+    }
+
+    fun formatBattery(batteryPct: Int, charging: Boolean, locale: UiLocale): String {
+        if (batteryPct !in 0..100) return "—"
+        val pct = if (locale == UiLocale.DE) "$batteryPct %" else "$batteryPct%"
+        return if (charging) "$pct ⚡" else pct
+    }
+
+    private fun pick(locale: UiLocale, de: String, en: String): String = if (locale == UiLocale.DE) de else en
+
+    private fun humanToolName(toolName: String): String =
+        sanitize(toolName.removePrefix("phone.").replace('_', ' ').replace('.', ' '), MAX_VALUE_CHARS)
+            .ifBlank { "?" }
+
+    private fun messagePreview(preview: String?, locale: UiLocale): String {
+        if (preview.isNullOrBlank()) return ""
+        return if (locale == UiLocale.DE) "„$preview“" else "“$preview”"
+    }
+
+    private fun describeUiAction(args: ParsedArgs, locale: UiLocale): String {
+        val target = args.preview("text") ?: args.preview("target")
+        val action = when (args.value("action")?.lowercase()) {
+            "click_text" -> pick(locale, de = "Antippen", en = "Tap")
+            "set_text" -> pick(locale, de = "Text eingeben", en = "Type text")
+            "scroll_forward" -> pick(locale, de = "Weiterscrollen", en = "Scroll forward")
+            "scroll_backward" -> pick(locale, de = "Zurückscrollen", en = "Scroll back")
+            "global_back" -> pick(locale, de = "Zurück-Taste", en = "Back button")
+            "global_home" -> pick(locale, de = "Zum Startbildschirm", en = "Go to home screen")
+            "global_recents" -> pick(locale, de = "Letzte Apps öffnen", en = "Open recent apps")
+            null -> null
+            else -> args.value("action")
+        } ?: return messagePreview(target, locale)
+        return if (target.isNullOrBlank()) action else "$action: ${messagePreview(target, locale)}"
+    }
+
+    private fun fallbackSummary(args: ParsedArgs, raw: String): String {
+        if (args.fields.isEmpty()) return sanitize(raw, MAX_PREVIEW_CHARS).takeUnless { it == "{}" }.orEmpty()
+        return args.fields.entries
+            .take(MAX_FALLBACK_FIELDS)
+            .joinToString(" · ") { (k, v) -> "${k.replace('_', ' ')}: ${sanitize(v, MAX_VALUE_CHARS)}" }
+    }
+
+    private class ParsedArgs(val fields: Map<String, String>) {
+        fun value(key: String): String? = fields[key]?.let { sanitize(it, MAX_VALUE_CHARS) }?.ifBlank { null }
+        fun preview(key: String): String? = fields[key]?.let { sanitize(it, MAX_PREVIEW_CHARS) }?.ifBlank { null }
+    }
+
+    private fun parseArgs(raw: String): ParsedArgs {
+        val trimmed = raw.trim()
+        val strict = try {
+            val obj = JSONObject(trimmed)
+            obj.keys().asSequence().associateWith { key ->
+                val v = obj.opt(key)
+                if (v == null || v == JSONObject.NULL) "" else v.toString()
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (strict != null) return ParsedArgs(strict.toSortedMap())
+
+        // PolicyGate truncates long summaries to 200 chars, which breaks JSON; recover what we can.
+        val lenient = linkedMapOf<String, String>()
+        LENIENT_FIELD.findAll(trimmed).forEach { m ->
+            val key = m.groupValues[1]
+            val str = m.groups[2]?.value
+            lenient[key] = if (str != null) unescapeJsonString(str) else m.groupValues[3].takeUnless { it == "null" }.orEmpty()
+        }
+        return ParsedArgs(lenient)
+    }
+
+    private fun unescapeJsonString(escaped: String): String =
+        try {
+            JSONObject("{\"v\":\"$escaped\"}").getString("v")
+        } catch (_: Exception) {
+            escaped.replace("\\\"", "\"").replace("\\\\", "\\")
+        }
+
+    private fun sanitize(value: String, maxChars: Int): String {
+        val flat = UNSAFE_CHARS.replace(value, " ").replace(WHITESPACE_RUN, " ").trim()
+        return if (flat.length <= maxChars) flat else flat.take(maxChars - 1).trimEnd() + "…"
+    }
+}

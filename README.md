@@ -1,6 +1,8 @@
-# PAILA — Pocket AI Live Assistant
+# PAILA — Pocket AI Live Assistant *(DE: Persönlicher Alltags-Intelligenz-Live-Assistent)*
 
 **Always live. Always loyal. On its own dedicated smartphone — its own small data center in your pocket.**
+
+Quick browser-local QR onboarding: **[`https://paila.io/setup/`](https://paila.io/setup/)**
 
 ## Repository Layout
 - `android/bridge-core/` — Pure Kotlin/JVM MCP JSON-RPC 2.0 server (`McpServer`), `ToolRegistry`, deterministic 3-tier `PolicyGate`, and JUnit 4 test suite.
