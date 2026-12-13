@@ -1,0 +1,18 @@
+# Build & tool outputs
+node_modules/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+*.apk
+*.aab
+*.iml
+.idea/
+.DS_Store
+
+# Runtime state & secrets
+.env
+.env.*
+*.log
+.paila-state/
