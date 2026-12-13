@@ -23,6 +23,8 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
 
     private val density = context.resources.displayMetrics.density
     private val strokePx = dp(if (palette.animate) 1 else 2)
+    /** Larger typography across the companion UI, with extra legibility in Paper / E-Ink mode. */
+    private val fontScale = if (palette.animate) 1.15f else 1.35f
 
     fun dp(value: Int): Int = if (value <= 0) 0 else (value * density + 0.5f).toInt().coerceAtLeast(1)
 
@@ -33,10 +35,10 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
         bold: Boolean = false
     ): TextView = TextView(context).apply {
         text = value
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp * fontScale)
         setTextColor(color)
         if (bold) typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        setLineSpacing(0f, 1.15f)
+        setLineSpacing(0f, 1.18f)
     }
 
     fun card(borderColor: Int = palette.cardBorder): LinearLayout = LinearLayout(context).apply {
@@ -66,11 +68,12 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
             text = label
             isAllCaps = false
             stateListAnimator = null
-            minHeight = dp(52)
-            minimumHeight = dp(52)
+            val minH = dp(if (palette.animate) 56 else 64)
+            minHeight = minH
+            minimumHeight = minH
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f * fontScale)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
             stylePill(this, style)
             setOnClickListener { onClick() }
         }
@@ -108,10 +111,11 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
             pill(label, if (value == selected) PillStyle.ACCENT else PillStyle.SECONDARY) {
                 if (value != selected) onSelect(value)
             }.apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                val maxChoiceSp = if (palette.animate) 16 else 19
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, maxChoiceSp.toFloat())
                 setPadding(dp(8), dp(8), dp(8), dp(8))
                 maxLines = 1
-                setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, TypedValue.COMPLEX_UNIT_SP)
+                setAutoSizeTextTypeUniformWithConfiguration(12, maxChoiceSp, 1, TypedValue.COMPLEX_UNIT_SP)
                 isSelected = value == selected
             }
         }
