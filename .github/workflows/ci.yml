@@ -1,0 +1,33 @@
+name: PAILA CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  node-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm test
+
+  android-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Run bridge-core JVM tests and build paila-bridge debug APK
+        working-directory: android
+        run: ./gradlew :bridge-core:test :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paila-bridge-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

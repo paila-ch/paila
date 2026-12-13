@@ -1,0 +1,37 @@
+# PAILA Hardware Bridge — MCP Specification (Phase 1)
+
+## Transport & Security Model
+- **Bind Address:** `127.0.0.1:8765` (strictly loopback; Variant 1 remote brains connect over WireGuard/Tailscale/SSH port-forward, Variant 2 on-phone brains connect directly over localhost).
+- **Protocol:** JSON-RPC 2.0 MCP over HTTP `POST /mcp` (`initialize`, `ping`, `tools/list`, `tools/call`).
+- **Dual-Token Separation:**
+  - `bridgeToken` (`Authorization: Bearer <bridgeToken>`) authorizes agent tool calls on `/mcp` and read-only `GET /approvals`.
+  - `ownerToken` (`Authorization: Bearer <ownerToken>`) authorizes `POST /approvals/decide`. The agent brain never holds `ownerToken` and cannot self-approve Tier-2 requests.
+- **Foreground service:** `PailaBridgeService` runs as a `specialUse` foreground service (a `dataSync` FGS is capped at 6 h/day from targetSdk 35).
+- **Body & Socket Hardening:** 256 KB max request payload, 10 s socket timeout, constant-time bearer comparison.
+
+## Deterministic 3-Tier Policy Firewall (`PolicyGate`)
+Enforced in native Kotlin code, never in prompts:
+
+| Tier | Behavior | Examples |
+|---|---|---|
+| **Tier 0 (Autonomous)** | Always allowed (read-only sensors & status) | `phone.device_status`, `phone.notifications_list`, `phone.sms_list`, `phone.call_status`, `phone.location_get`, `phone.ble_scan`, `phone.nfc_last`, `phone.ui_dump`, `phone.media_status`, `phone.approvals_list` |
+| **Tier 1 (Bounded)** | Allowed for `source="trusted"` within allowlists & non-sensitive packages; escalates to Tier 2 if `source="untrusted"` or out of bounds | `phone.notify_reply`, `phone.sms_send` (allowlisted contacts), `phone.ui_act` (non-sensitive packages), `phone.camera_snap`, `phone.audio_speak` |
+| **Tier 2 (Owner Approval)** | Always requires single-use, TTL-bound owner approval (`approvalId` + `approvalToken`) cryptographically bound to exact `toolName` + canonical JSON `argsHash` | `phone.call_place`, `phone.sms_send` (non-allowlisted), `phone.ui_act` (settings/banking/wallet/bridge), any Tier 1/2 call triggered by `source="untrusted"` |
+
+## Registered Tools
+1. `phone.device_status` (T0) — Battery %, charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).
+2. `phone.notifications_list` (T0) — Active notifications with `canReply` indicator.
+3. `phone.notify_reply` (T1) — Headless `RemoteInput` direct reply (WhatsApp, Threema, Signal, Telegram, SMS). Authoritative package name resolved from the tracked notification key.
+4. `phone.sms_list` (T0) — Recent SMS on PAILA's own SIM.
+5. `phone.sms_send` (T1/T2) — Send SMS via PAILA's own SIM.
+6. `phone.call_status` (T0) — Telecom in-call status.
+7. `phone.call_place` (T2) — Place call (`sip` handoff default on stock Android; `cellular` optional).
+8. `phone.location_get` (T0) — Last known GPS/network coordinates.
+9. `phone.ble_scan` (T0) — Bluetooth adapter state and paired devices.
+10. `phone.nfc_last` (T0) — Most recently tapped NFC tag UID & technologies.
+11. `phone.ui_dump` (T0) — Bounded semantic UI tree via `AccessibilityService`.
+12. `phone.ui_act` (T1/T2) — Semantic UI actions (`click_text`, `set_text`, `scroll_forward/backward`, `global_back/home/recents`).
+13. `phone.media_status` (T0) — Camera lenses, audio mode/volume, TTS readiness.
+14. `phone.camera_snap` (T1) — Camera permission & lens verification only (returns `cameraId`; no image capture yet).
+15. `phone.audio_speak` (T1) — On-device TTS utterance.
+16. `phone.approvals_list` (T0) — List pending/recent Tier-2 approval requests.
