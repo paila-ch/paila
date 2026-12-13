@@ -10,8 +10,9 @@ data class ActivityEntry(
  * Thread-safe, bounded, newest-first in-memory log of executed tools for the
  * "Heute erledigt" / "Today's moments" timeline.
  *
- * Consecutive repeats of the same tool and outcome (e.g. the Brain's heartbeat polling
- * `phone.device_status`) are coalesced into the newest entry so they cannot flood the timeline.
+ * Repeats of the same tool and outcome (e.g. the Brain's cyclic heartbeat polling
+ * `phone.device_status`, `phone.notifications_list`, etc.) are coalesced into the newest
+ * entry so background polling cycles cannot flood the timeline or evict user-facing actions.
  */
 class ActivityLog(
     private val capacity: Int = DEFAULT_CAPACITY,
@@ -23,19 +24,14 @@ class ActivityLog(
 
     private val entries = ArrayDeque<ActivityEntry>(capacity)
 
-    fun record(toolName: String, ok: Boolean): ActivityEntry {
+    fun record(toolName: String, ok: Boolean): ActivityEntry = synchronized(entries) {
         val entry = ActivityEntry(timestampMs = clockMs(), toolName = toolName, ok = ok)
-        synchronized(entries) {
-            val newest = entries.firstOrNull()
-            if (newest != null && newest.toolName == toolName && newest.ok == ok) {
-                entries.removeFirst()
-            }
-            entries.addFirst(entry)
-            while (entries.size > capacity) {
-                entries.removeLast()
-            }
+        entries.removeIf { it.toolName == toolName && it.ok == ok }
+        entries.addFirst(entry)
+        while (entries.size > capacity) {
+            entries.removeLast()
         }
-        return entry
+        entry
     }
 
     /** Newest-first copy of up to [limit] entries. */

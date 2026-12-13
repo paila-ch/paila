@@ -90,15 +90,31 @@ class MediaProvider(private val context: Context) {
             if (!ttsReady || engine == null) {
                 return JSONObject().put("ok", false).put("error", "TextToSpeech engine not ready")
             }
-            val previousVoice = engine.voice
-            val switched = locale != null &&
+            val previousVoice = try { engine.voice } catch (_: Exception) { null }
+            val switched = locale != null && try {
                 engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE &&
-                engine.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE
-            val queued = engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
-            if (switched && previousVoice != null) {
-                engine.setVoice(previousVoice)
+                    engine.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE
+            } catch (_: Exception) {
+                false
             }
-            queued
+            try {
+                engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+            } catch (e: Exception) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: e.javaClass.simpleName)
+            } finally {
+                if (switched) {
+                    try {
+                        if (previousVoice != null) {
+                            engine.setVoice(previousVoice)
+                        } else {
+                            engine.setLanguage(Locale.getDefault())
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
         }
         return JSONObject()
             .put("ok", result == TextToSpeech.SUCCESS)

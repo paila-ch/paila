@@ -18,9 +18,24 @@ android {
     // Stable signing key so CI builds update an installed (Device-Owner) PAILA in place.
     // Set PAILA_SIGNING_KEYSTORE + PAILA_SIGNING_PASSWORD (CI: GitHub secrets); otherwise the
     // local default debug key is used.
-    val signingKeystore = System.getenv("PAILA_SIGNING_KEYSTORE")?.takeIf { it.isNotBlank() }?.let(::file)
+    val signingKeystoreRaw = System.getenv("PAILA_SIGNING_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
     val signingPassword = System.getenv("PAILA_SIGNING_PASSWORD")?.takeIf { it.isNotBlank() }
-    val pailaSigning = if (signingKeystore != null && signingKeystore.exists() && signingPassword != null) {
+    val pailaSigning = if (signingKeystoreRaw != null) {
+        val candidate = File(signingKeystoreRaw)
+        val signingKeystore = when {
+            candidate.isAbsolute -> candidate
+            candidate.exists() -> candidate
+            rootProject.file(signingKeystoreRaw).exists() -> rootProject.file(signingKeystoreRaw)
+            rootProject.projectDir.parentFile?.resolve(signingKeystoreRaw)?.exists() == true ->
+                rootProject.projectDir.parentFile.resolve(signingKeystoreRaw)
+            else -> file(signingKeystoreRaw)
+        }
+        if (!signingKeystore.isFile) {
+            throw GradleException("PAILA_SIGNING_KEYSTORE does not exist: ${signingKeystore.path}")
+        }
+        if (signingPassword == null) {
+            throw GradleException("PAILA_SIGNING_PASSWORD must be set when PAILA_SIGNING_KEYSTORE is configured")
+        }
         signingConfigs.create("paila") {
             storeFile = signingKeystore
             storePassword = signingPassword

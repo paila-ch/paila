@@ -23,7 +23,7 @@
 
 ## Code map
 - `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines, mode/battery chip, E-Ink theme detection. All argument values are flattened to one line, stripped of control/bidi-override characters and length-capped before display, because they can come from untrusted content.
-- `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; consecutive repeats such as heartbeat `phone.device_status` polls are coalesced).
+- `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; repeats of the same tool and outcome such as cyclic heartbeat polls are coalesced).
 - `ToolRegistry(onToolExecuted = …)`: observer called after every evaluated call of a registered tool. `PailaBridgeService` records non-approval outcomes into the activity log and calls `notifyStateChanged()` so the face refreshes live; `PailaBridgeService.recentActivity()` and `activeMediaProvider` back the timeline and `Sag Hallo`.
 - `PolicyGate` approval `argsSummary` shortens long string values before the 200-char cap, so short identifying fields (e.g. an SMS recipient) stay visible on the approval card. Approval binding still uses the full-argument `argsHash`.
 - `app/.../ui/PailaTheme.kt`, `PailaHaloView.kt`, `PailaWidgets.kt`: palettes and prefs, the halo emblem (ring = live, dot = waiting for OK, bars = paused), and shared cards/pills/chips.

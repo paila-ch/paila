@@ -50,14 +50,10 @@ object PailaHumanFormatter {
 
     private val EINK_MARKERS = listOf("onyx", "boox", "kobo", "remarkable", "pocketbook")
 
-    /** Control characters plus Unicode bidi embeddings/overrides/isolates that could spoof the prompt. */
-    private val UNSAFE_CHARS = Regex("[\\p{Cc}\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
+    /** Control chars, Unicode line/paragraph separators, and bidi controls that could spoof the prompt. */
+    private val UNSAFE_CHARS = Regex("[\\p{Cc}\\p{Zl}\\p{Zp}\\u061C\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]")
     private val WHITESPACE_RUN = Regex("\\s+")
-
-    /** Lenient `"key":value` matcher for summaries that were truncated and are no longer valid JSON. */
-    private val LENIENT_FIELD = Regex(
-        "\"([A-Za-z0-9_]+)\":(?:\"((?:[^\"\\\\]|\\\\.)*)(?:\"|$)|(true|false|null|-?\\d+(?:\\.\\d+)?))"
-    )
+    private val PRIMITIVE_TOKEN = Regex("^(?:true|false|null|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)$")
 
     private data class ActivityCopy(
         val deDone: String,
@@ -104,9 +100,13 @@ object PailaHumanFormatter {
         val (title, detail) = when (toolName) {
             "phone.call_place" -> {
                 val number = args.value("number") ?: unknown
-                val via = when (args.value("mode")?.lowercase()) {
-                    null, "", "sip" -> pick(locale, de = "Über die Internet-Telefonie (SIP).", en = "Via internet calling (SIP).")
-                    else -> pick(locale, de = "Über PAILAs eigene SIM.", en = "Via PAILA's own SIM.")
+                val mode = args.value("mode")?.lowercase()
+                val via = when {
+                    mode == "sip" || (mode == null && (!args.truncated || "mode" in args.fields)) ->
+                        pick(locale, de = "Über die Internet-Telefonie (SIP).", en = "Via internet calling (SIP).")
+                    mode != null ->
+                        pick(locale, de = "Über PAILAs eigene SIM.", en = "Via PAILA's own SIM.")
+                    else -> ""
                 }
                 pick(locale, de = "Darf ich $number anrufen?", en = "May I call $number?") to via
             }
@@ -140,10 +140,15 @@ object PailaHumanFormatter {
                 pick(locale, de = "Darf ich etwas laut sagen?", en = "May I say something out loud?") to
                     messagePreview(args.preview("text"), locale)
             "phone.camera_snap" -> {
-                val front = args.value("lens").equals("front", ignoreCase = true)
-                val lens = if (front) pick(locale, de = "Frontkamera", en = "front camera") else pick(locale, de = "Rückkamera", en = "back camera")
-                pick(locale, de = "Darf ich die Kamera verwenden?", en = "May I use the camera?") to
-                    pick(locale, de = "Objektiv: $lens", en = "Lens: $lens")
+                val rawLens = args.value("lens")
+                val detail = when {
+                    rawLens.equals("front", ignoreCase = true) ->
+                        pick(locale, de = "Objektiv: Frontkamera", en = "Lens: front camera")
+                    rawLens != null || !args.truncated || "lens" in args.fields ->
+                        pick(locale, de = "Objektiv: Rückkamera", en = "Lens: back camera")
+                    else -> ""
+                }
+                pick(locale, de = "Darf ich die Kamera verwenden?", en = "May I use the camera?") to detail
             }
             else -> {
                 val name = humanToolName(toolName)
@@ -151,7 +156,7 @@ object PailaHumanFormatter {
             }
         }
 
-        val untrusted = !source.trim().equals("trusted", ignoreCase = true)
+        val untrusted = !source.equals("trusted", ignoreCase = true)
         val fullDetail = if (untrusted) {
             listOf(untrustedCautionNote(locale), detail).filter { it.isNotBlank() }.joinToString("\n")
         } else {
@@ -268,10 +273,10 @@ object PailaHumanFormatter {
         if (args.fields.isEmpty()) return sanitize(raw, MAX_PREVIEW_CHARS).takeUnless { it == "{}" }.orEmpty()
         return args.fields.entries
             .take(MAX_FALLBACK_FIELDS)
-            .joinToString(" · ") { (k, v) -> "${k.replace('_', ' ')}: ${sanitize(v, MAX_VALUE_CHARS)}" }
+            .joinToString(" · ") { (k, v) -> "${sanitize(k.replace('_', ' '), MAX_VALUE_CHARS)}: ${sanitize(v, MAX_VALUE_CHARS)}" }
     }
 
-    private class ParsedArgs(val fields: Map<String, String>) {
+    private class ParsedArgs(val fields: Map<String, String>, val truncated: Boolean = false) {
         fun value(key: String): String? = fields[key]?.let { sanitize(it, MAX_VALUE_CHARS) }?.ifBlank { null }
         fun preview(key: String): String? = fields[key]?.let { sanitize(it, MAX_PREVIEW_CHARS) }?.ifBlank { null }
     }
@@ -287,24 +292,137 @@ object PailaHumanFormatter {
         } catch (_: Exception) {
             null
         }
-        if (strict != null) return ParsedArgs(strict.toSortedMap())
+        if (strict != null) return ParsedArgs(strict.toSortedMap(), truncated = false)
 
-        // PolicyGate truncates long summaries to 200 chars, which breaks JSON; recover what we can.
-        val lenient = linkedMapOf<String, String>()
-        LENIENT_FIELD.findAll(trimmed).forEach { m ->
-            val key = m.groupValues[1]
-            val str = m.groups[2]?.value
-            lenient[key] = if (str != null) unescapeJsonString(str) else m.groupValues[3].takeUnless { it == "null" }.orEmpty()
-        }
-        return ParsedArgs(lenient)
+        // PolicyGate truncates long summaries to 200 chars, which breaks JSON; recover top-level fields only
+        // so nested objects/arrays can never spoof top-level keys such as `to`, `number`, or `packageName`.
+        return ParsedArgs(parseTruncatedTopLevel(trimmed), truncated = true)
     }
 
-    private fun unescapeJsonString(escaped: String): String =
-        try {
-            JSONObject("{\"v\":\"$escaped\"}").getString("v")
-        } catch (_: Exception) {
-            escaped.replace("\\\"", "\"").replace("\\\\", "\\")
+    private fun parseTruncatedTopLevel(raw: String): Map<String, String> {
+        if (!raw.startsWith("{")) return emptyMap()
+        val len = raw.length
+        var i = 1
+        val out = linkedMapOf<String, String>()
+
+        fun skipWs() {
+            while (i < len && raw[i].isWhitespace()) i++
         }
+
+        fun readJsonString(): Pair<String, Boolean> {
+            i++ // opening quote
+            val start = i
+            while (i < len) {
+                when (raw[i]) {
+                    '\\' -> {
+                        i += 2
+                        if (i > len) i = len
+                    }
+                    '"' -> {
+                        val content = raw.substring(start, i)
+                        i++
+                        return content to true
+                    }
+                    else -> i++
+                }
+            }
+            return raw.substring(start, len) to false
+        }
+
+        fun skipNested() {
+            var depth = 0
+            while (i < len) {
+                when (raw[i]) {
+                    '"' -> readJsonString()
+                    '{', '[' -> {
+                        depth++
+                        i++
+                    }
+                    '}', ']' -> {
+                        depth--
+                        i++
+                        if (depth == 0) return
+                    }
+                    else -> i++
+                }
+            }
+        }
+
+        while (i < len) {
+            skipWs()
+            if (i >= len || raw[i] == '}') break
+            if (raw[i] == ',') {
+                i++
+                continue
+            }
+            if (raw[i] != '"') break
+            val (rawKey, keyClosed) = readJsonString()
+            if (!keyClosed) break
+            val key = unescapeJsonString(rawKey)
+            skipWs()
+            if (i >= len || raw[i] != ':') break
+            i++
+            skipWs()
+            if (i >= len) break
+            when (raw[i]) {
+                '"' -> {
+                    val (rawVal, valClosed) = readJsonString()
+                    out.putIfAbsent(key, unescapeJsonString(rawVal))
+                    if (!valClosed) break
+                }
+                '{', '[' -> skipNested()
+                else -> {
+                    val start = i
+                    while (i < len && raw[i] != ',' && raw[i] != '}' && !raw[i].isWhitespace()) i++
+                    val token = raw.substring(start, i)
+                    if (PRIMITIVE_TOKEN.matches(token)) {
+                        out.putIfAbsent(key, if (token == "null") "" else token)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun unescapeJsonString(escaped: String): String {
+        if (!escaped.contains('\\')) return escaped
+        val sb = StringBuilder(escaped.length)
+        var i = 0
+        val len = escaped.length
+        while (i < len) {
+            val c = escaped[i++]
+            if (c != '\\') {
+                sb.append(c)
+                continue
+            }
+            if (i >= len) break
+            when (val esc = escaped[i++]) {
+                '"', '\\', '/' -> sb.append(esc)
+                'b' -> sb.append('\b')
+                'f' -> sb.append('\u000C')
+                'n' -> sb.append('\n')
+                'r' -> sb.append('\r')
+                't' -> sb.append('\t')
+                'u' -> {
+                    if (i + 4 <= len) {
+                        val code = escaped.substring(i, i + 4).toIntOrNull(16)
+                        if (code != null) {
+                            sb.append(code.toChar())
+                            i += 4
+                            continue
+                        }
+                    }
+                    while (i < len && escaped[i].let { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        i++
+                    }
+                }
+                else -> sb.append(esc)
+            }
+        }
+        return sb.toString()
+    }
 
     private fun sanitize(value: String, maxChars: Int): String {
         val flat = UNSAFE_CHARS.replace(value, " ").replace(WHITESPACE_RUN, " ").trim()

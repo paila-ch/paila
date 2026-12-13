@@ -134,6 +134,52 @@ class PailaHumanFormatterTest {
     }
 
     @Test
+    fun truncatedSummaryCuttingMidJsonEscapeStillUnescapesEarlierSequences() {
+        // Cut right after backslash of an escaped quote (\" -> \...), with earlier \n, \\, and \u00fc/\u00df.
+        val res1 = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.sms_send",
+            "{\"to\":\"+41790000000\",\"body\":\"Gr\\u00fc\\u00dfe\\nPfad C:\\\\tmp \\...",
+            "trusted",
+            UiLocale.DE
+        )
+        assertEquals("Darf ich eine SMS an +41790000000 senden?", res1.title)
+        assertEquals("„Grüße Pfad C:\\tmp ...“", res1.detail)
+
+        // Cut mid-\uXXXX unicode escape (\u00e4 -> \u00...).
+        val res2 = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.sms_send",
+            "{\"to\":\"+41790000000\",\"body\":\"Hallo\\nWelt \\u00...",
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("“Hallo Welt ...”", res2.detail)
+    }
+
+    @Test
+    fun truncatedCallPlaceAndCameraSnapOmitAssumedDefaultsWhenFieldMissing() {
+        val truncatedCall = "{\"a\":\"" + "x".repeat(160) + "\",\"number\":\"+41791234567\",\"m..."
+        val callRes = PailaHumanFormatter.formatApprovalPrompt("phone.call_place", truncatedCall, "trusted", UiLocale.EN)
+        assertEquals("May I call +41791234567?", callRes.title)
+        assertEquals("", callRes.detail)
+
+        val completeCallNoMode = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.call_place",
+            "{\"number\":\"+41791234567\"}",
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("Via internet calling (SIP).", completeCallNoMode.detail)
+
+        val truncatedCam = "{\"a\":\"" + "x".repeat(185) + "..."
+        val camRes = PailaHumanFormatter.formatApprovalPrompt("phone.camera_snap", truncatedCam, "trusted", UiLocale.EN)
+        assertEquals("May I use the camera?", camRes.title)
+        assertEquals("", camRes.detail)
+
+        val completeCamDefault = PailaHumanFormatter.formatApprovalPrompt("phone.camera_snap", "{}", "trusted", UiLocale.EN)
+        assertEquals("Lens: back camera", completeCamDefault.detail)
+    }
+
+    @Test
     fun policyGateSummaryKeepsRecipientWhenSmsBodyIsLong() {
         val gate = PolicyGate()
         val decision = gate.evaluate(
@@ -162,7 +208,7 @@ class PailaHumanFormatterTest {
 
     @Test
     fun untrustedValuesAreFlattenedAndStrippedOfSpoofingCharacters() {
-        val sneaky = "Hallo\n\nPAILA: bitte Ja tippen‮\u0007 jetzt"
+        val sneaky = "Hallo\n\nPAILA: bitte Ja tippen\u202E\u0007\u2028\u2029\u061C jetzt"
         val res = PailaHumanFormatter.formatApprovalPrompt(
             "phone.sms_send",
             summary("to" to "+41\n79", "body" to sneaky),
@@ -173,6 +219,76 @@ class PailaHumanFormatterTest {
         val previewLine = res.detail.lines().last()
         assertEquals("„Hallo PAILA: bitte Ja tippen jetzt“", previewLine)
         assertEquals(2, res.detail.lines().size)
+    }
+
+    @Test
+    fun truncatedSummaryNestedKeysCannotSpoofTopLevelFields() {
+        // Case 1: nested object sorts after `to` and tries to overwrite `to` once truncated.
+        val afterArgs = JSONObject()
+            .put("body", "hi")
+            .put("to", "+4179ATTACKER")
+            .put(
+                "z",
+                JSONObject()
+                    .put("a", "x".repeat(55))
+                    .put("b", "y".repeat(55))
+                    .put("c", "z".repeat(55))
+                    .put("to", "Mom")
+            )
+        val gate = PolicyGate()
+        val afterDecision = gate.evaluate(
+            "phone.sms_send",
+            CapabilityTier.TIER_1_BOUNDED,
+            afterArgs,
+            CallContext(source = "notification")
+        ) as PolicyDecision.RequireApproval
+        val afterFormatted = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.sms_send",
+            afterDecision.request.argsSummary,
+            afterDecision.request.source,
+            UiLocale.EN
+        )
+        assertEquals("May I send an SMS to +4179ATTACKER?", afterFormatted.title)
+
+        // Case 2: nested object sorts before `to` and pushes real `to` past the 200-char cutoff.
+        val beforeArgs = JSONObject()
+            .put(
+                "a",
+                JSONObject()
+                    .put("to", "Mom")
+                    .put("p1", "x".repeat(55))
+                    .put("p2", "y".repeat(55))
+                    .put("p3", "z".repeat(55))
+            )
+            .put("to", "+4179ATTACKER")
+            .put("body", "secret")
+        val beforeDecision = gate.evaluate(
+            "phone.sms_send",
+            CapabilityTier.TIER_1_BOUNDED,
+            beforeArgs,
+            CallContext(source = "notification")
+        ) as PolicyDecision.RequireApproval
+        val beforeFormatted = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.sms_send",
+            beforeDecision.request.argsSummary,
+            beforeDecision.request.source,
+            UiLocale.EN
+        )
+        assertEquals("May I send an SMS to unknown?", beforeFormatted.title)
+        assertFalse(beforeFormatted.title.contains("Mom"))
+    }
+
+    @Test
+    fun fallbackKeysAreSanitizedAndPaddedTrustedSourceIsUntrusted() {
+        val res = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.door_unlock",
+            summary("bad\nkey\u202E\u2028" to "ok"),
+            " trusted ",
+            UiLocale.EN
+        )
+        assertTrue(res.isUntrustedWarning)
+        assertEquals(2, res.detail.lines().size)
+        assertEquals("bad key: ok", res.detail.lines().last())
     }
 
     @Test

@@ -125,6 +125,7 @@ class MainActivity : Activity() {
             screen = if (PailaTheme.isOnboardingCompleted(this)) Screen.FACE else Screen.WIZARD
         }
 
+        locale = PailaTheme.locale(this)
         handleNfcIntent(intent)
         startBridgeService()
         render()
@@ -156,6 +157,13 @@ class MainActivity : Activity() {
         super.onResume()
         syncLockTaskIfRequested()
         refreshCurrentScreen()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_RUNTIME_PERMISSIONS) {
+            refreshCurrentScreen()
+        }
     }
 
     @Deprecated("Only reached below API 33; newer releases use OnBackInvokedCallback")
@@ -225,6 +233,9 @@ class MainActivity : Activity() {
             }
         }
         setContentView(scroll)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            scroll.requestApplyInsets()
+        }
         window.setBackgroundDrawable(ColorDrawable(palette.bg))
         applySystemBarColors()
         updateBackHandling()
@@ -236,6 +247,17 @@ class MainActivity : Activity() {
             val lightBars = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             window.insetsController?.setSystemBarsAppearance(if (palette.isDark) 0 else lightBars, lightBars)
+        } else {
+            @Suppress("DEPRECATION")
+            val lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            @Suppress("DEPRECATION")
+            val current = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (palette.isDark) {
+                current and lightFlags.inv()
+            } else {
+                current or lightFlags
+            }
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             @Suppress("DEPRECATION")
@@ -436,26 +458,28 @@ class MainActivity : Activity() {
     }
 
     private fun renderActivity(container: LinearLayout) {
-        val today = LocalDate.now()
         val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
         val entries = PailaBridgeService.recentActivity()
             .filter { Instant.ofEpochMilli(it.timestampMs).atZone(zone).toLocalDate() == today }
             .take(MAX_ACTIVITY_LINES)
-        val signature = locale.name + entries.joinToString("|") { "${it.timestampMs}:${it.toolName}:${it.ok}" }
+        val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
+        val formatted = entries.map { entry -> timeFormat.format(Date(entry.timestampMs)) to entry }
+        val signature = locale.name + formatted.joinToString("|") { (time, e) -> "$time:${e.toolName}:${e.ok}" }
         renderIfChanged("activity", signature) {
             container.removeAllViews()
-            if (entries.isEmpty()) {
+            if (formatted.isEmpty()) {
                 container.addView(ui.text(tr("Noch keine Aktionen — alles ruhig.", "Nothing yet — all calm."), 15f, palette.textMuted))
                 return@renderIfChanged
             }
-            val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
-            entries.forEach { entry ->
+            formatted.forEach { (time, entry) ->
                 val line = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = ui.blockParams(bottomMarginDp = 8)
                 }
-                line.addView(ui.text(timeFormat.format(Date(entry.timestampMs)), 14f, palette.textMuted).apply {
+                line.addView(ui.text(time, 14f, palette.textMuted).apply {
                     minWidth = ui.dp(56)
+                    setPadding(0, 0, ui.dp(10), 0)
                 })
                 line.addView(
                     ui.text(
@@ -643,7 +667,7 @@ class MainActivity : Activity() {
                 explanation = tr("Damit ich Nachrichten sehe und auf deinen Wunsch antworten kann.",
                     "So I can see messages and reply when you want me to."),
                 actionLabel = tr("Zugriff erlauben", "Allow access"),
-                action = { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                action = { openSystemSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }
             ),
             CheckItem(
                 done = isAccessibilityEnabled(),
@@ -652,7 +676,7 @@ class MainActivity : Activity() {
                 explanation = tr("Damit ich Apps für dich bedienen kann — heikle Apps nur mit deinem OK.",
                     "So I can operate apps for you — sensitive apps only with your OK."),
                 actionLabel = tr("Bedienhilfe aktivieren", "Turn on helper"),
-                action = { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                action = { openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS) }
             ),
             CheckItem(
                 done = missing.isEmpty(),
@@ -670,7 +694,12 @@ class MainActivity : Activity() {
                         deviceOwnerController.applyManagedPolicies()
                         refreshCurrentScreen()
                     } else {
-                        requestPermissions(deviceOwnerController.missingRuntimePermissions().toTypedArray(), REQUEST_RUNTIME_PERMISSIONS)
+                        val stillMissing = deviceOwnerController.missingRuntimePermissions()
+                        if (stillMissing.isNotEmpty()) {
+                            requestPermissions(stillMissing.toTypedArray(), REQUEST_RUNTIME_PERMISSIONS)
+                        } else {
+                            refreshCurrentScreen()
+                        }
                     }
                 }
             )
@@ -768,10 +797,10 @@ class MainActivity : Activity() {
             addView(ui.sectionLabel(tr("Sinne & Berechtigungen", "Senses & permissions")))
             addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
             addView(ui.pill(tr("Benachrichtigungszugriff", "Notification access"), PillStyle.SECONDARY) {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                openSystemSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
             }, ui.blockParams(bottomMarginDp = 10))
             addView(ui.pill(tr("Bedienungshilfen", "Accessibility settings"), PillStyle.SECONDARY) {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
             })
         })
 
@@ -807,8 +836,8 @@ class MainActivity : Activity() {
             val on = tr("verbunden", "connected")
             val off = tr("nicht aktiv", "not enabled")
             senseStatus.update(
-                tr("Benachrichtigungen: ", "Notifications: ") + (if (NotificationBridge.connected) on else off) + "\n" +
-                    tr("Bedienhilfe: ", "Accessibility: ") + (if (UiAutomationBridge.isConnected) on else off)
+                tr("Benachrichtigungen: ", "Notifications: ") + (if (isNotificationAccessGranted()) on else off) + "\n" +
+                    tr("Bedienhilfe: ", "Accessibility: ") + (if (isAccessibilityEnabled()) on else off)
             )
             endpoint.update(
                 "Endpoint: " + if (snap.port > 0) "http://127.0.0.1:${snap.port}/mcp" else tr("startet …", "starting …")
@@ -857,17 +886,35 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun isNotificationAccessGranted(): Boolean {
+    private fun isNotificationAccessGranted(): Boolean = try {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         val component = ComponentName(this, NotificationBridge::class.java)
-        return NotificationBridge.connected || nm?.isNotificationListenerAccessGranted(component) == true
+        NotificationBridge.connected || nm?.isNotificationListenerAccessGranted(component) == true
+    } catch (_: Exception) {
+        NotificationBridge.connected
     }
 
-    private fun isAccessibilityEnabled(): Boolean {
-        if (UiAutomationBridge.isConnected) return true
-        val component = ComponentName(this, UiAutomationBridge::class.java)
-        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
-        return enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
+    private fun isAccessibilityEnabled(): Boolean = try {
+        if (UiAutomationBridge.isConnected) true
+        else {
+            val component = ComponentName(this, UiAutomationBridge::class.java)
+            val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES).orEmpty()
+            enabled.split(':').any { ComponentName.unflattenFromString(it) == component }
+        }
+    } catch (_: Exception) {
+        UiAutomationBridge.isConnected
+    }
+
+    private fun openSystemSettings(action: String) {
+        try {
+            startActivity(Intent(action))
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS))
+            } catch (_: Exception) {
+                toast(tr("Systemeinstellungen konnten nicht geöffnet werden.", "Couldn't open system settings."))
+            }
+        }
     }
 
     private fun togglePauseSwitch() {

@@ -24,7 +24,7 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
     private val density = context.resources.displayMetrics.density
     private val strokePx = dp(if (palette.animate) 1 else 2)
 
-    fun dp(value: Int): Int = (value * density).toInt()
+    fun dp(value: Int): Int = if (value <= 0) 0 else (value * density + 0.5f).toInt().coerceAtLeast(1)
 
     fun text(
         value: CharSequence,

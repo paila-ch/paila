@@ -76,7 +76,8 @@ class PolicyGate(
     private val maxPendingApprovals: Int = 50,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     allowedRecipients: Set<String> = emptySet(),
-    sensitivePackages: Set<String> = DEFAULT_SENSITIVE_PACKAGES
+    sensitivePackages: Set<String> = DEFAULT_SENSITIVE_PACKAGES,
+    private val onApprovalDecided: ((ApprovalRequest) -> Unit)? = null
 ) {
     private val secureRandom = SecureRandom()
     private val approvals = ConcurrentHashMap<String, ApprovalRequest>()
@@ -159,24 +160,33 @@ class PolicyGate(
     fun decide(approvalId: String, approve: Boolean): Pair<ApprovalRequest?, String?> {
         purgeExpired()
         val req = approvals[approvalId] ?: return null to null
-        synchronized(req) {
+        var changed = false
+        val outcome = synchronized(req) {
             if (req.status != ApprovalStatus.PENDING) {
-                return req to null
-            }
-            if (clockMs() > req.expiresAtMs) {
+                req to null
+            } else if (clockMs() > req.expiresAtMs) {
                 req.status = ApprovalStatus.EXPIRED
-                return req to null
-            }
-            return if (approve) {
+                changed = true
+                req to null
+            } else if (approve) {
                 val rawToken = "pat_${randomUrlToken(24)}"
                 req.tokenHash = sha256Bytes(rawToken)
                 req.status = ApprovalStatus.APPROVED
+                changed = true
                 req to rawToken
             } else {
                 req.status = ApprovalStatus.DENIED
+                changed = true
                 req to null
             }
         }
+        if (changed) {
+            try {
+                onApprovalDecided?.invoke(req)
+            } catch (_: Exception) {
+            }
+        }
+        return outcome
     }
 
     fun listApprovals(onlyPending: Boolean = false): List<ApprovalRequest> {

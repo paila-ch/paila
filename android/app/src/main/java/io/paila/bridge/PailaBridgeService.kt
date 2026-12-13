@@ -53,7 +53,10 @@ class PailaBridgeService : Service() {
         mediaProvider = MediaProvider(this).apply { initTts() }
         activeMediaProvider = mediaProvider
 
-        val gate = PolicyGate(allowedRecipients = allowlist).apply {
+        val gate = PolicyGate(
+            allowedRecipients = allowlist,
+            onApprovalDecided = { notifyStateChanged() }
+        ).apply {
             paused = prefs.getBoolean(KEY_PAUSED, false)
         }
         kioskModeRequested = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, false)
