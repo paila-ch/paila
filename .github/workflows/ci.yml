@@ -23,10 +23,12 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
       - name: Run bridge-core JVM tests and build paila-bridge debug APK
         working-directory: android
-        run: ./gradlew :bridge-core:test :app:assembleDebug --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :bridge-core:test :app:assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: paila-bridge-debug-apk
