@@ -103,6 +103,46 @@ class DeviceOwnerController(private val context: Context) {
             .put("stayAwakeWhileDocked", stayAwakeConfigured)
     }
 
+    /**
+     * Cleanly clears PAILA's managed policies and releases Android Device Owner so the device
+     * can be handed back or switched to another DPC/signing key without a factory reset.
+     */
+    @Suppress("DEPRECATION")
+    fun clearDeviceOwner(): JSONObject {
+        val manager = dpm ?: return JSONObject().put("ok", false).put("error", "DevicePolicyManager unavailable")
+        if (!isDeviceOwner()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("isDeviceOwner", false)
+                .put("error", "App is not currently Device Owner")
+        }
+        try {
+            manager.setLockTaskPackages(adminComponent, emptyArray())
+        } catch (_: Exception) {
+        }
+        try {
+            manager.setGlobalSetting(adminComponent, Settings.Global.STAY_ON_WHILE_PLUGGED_IN, null)
+        } catch (_: Exception) {
+        }
+        context.getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_KIOSK_REQUESTED, false)
+            .apply()
+
+        return try {
+            manager.clearDeviceOwnerApp(context.packageName)
+            JSONObject()
+                .put("ok", true)
+                .put("isDeviceOwner", isDeviceOwner())
+                .put("note", "Device Owner cleared cleanly.")
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("isDeviceOwner", isDeviceOwner())
+                .put("error", e.message ?: "Failed to clear Device Owner")
+        }
+    }
+
     fun getStatus(policyGatePaused: Boolean, kioskRequested: Boolean): JSONObject {
         val prefs = context.getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
         val applicablePerms = applicableRuntimePermissions()

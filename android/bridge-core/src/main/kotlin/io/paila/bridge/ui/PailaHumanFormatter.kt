@@ -80,7 +80,8 @@ object PailaHumanFormatter {
         "phone.audio_speak" to ActivityCopy("Etwas laut gesagt", "Etwas laut sagen", "Said something out loud", "say something out loud"),
         "phone.approvals_list" to ActivityCopy("Freigaben angeschaut", "Freigaben anschauen", "Checked approvals", "check approvals"),
         "phone.device_owner_status" to ActivityCopy("Einrichtung geprüft", "Einrichtung prüfen", "Checked setup", "check setup"),
-        "phone.kiosk_mode" to ActivityCopy("Vollbild-Modus umgeschaltet", "Vollbild-Modus umschalten", "Switched kiosk mode", "switch kiosk mode")
+        "phone.kiosk_mode" to ActivityCopy("Vollbild-Modus umgeschaltet", "Vollbild-Modus umschalten", "Switched kiosk mode", "switch kiosk mode"),
+        "phone.device_owner_clear" to ActivityCopy("Device Owner freigegeben", "Device Owner freigeben", "Released Device Owner", "release Device Owner")
     )
 
     fun untrustedCautionNote(locale: UiLocale): String = pick(
@@ -136,6 +137,9 @@ object PailaHumanFormatter {
                 }
                 pick(locale, de = "Vollbild-Status-Modus umschalten?", en = "Switch Live-Face kiosk mode?") to detail
             }
+            "phone.device_owner_clear" ->
+                pick(locale, de = "Device-Owner-Verwaltung auf diesem Gerät beenden?", en = "Release Device Owner on this device?") to
+                    pick(locale, de = "Entfernt Richtlinien und Lock-Task ohne Zurücksetzen.", en = "Clears policies and Lock-Task without a factory reset.")
             "phone.audio_speak" ->
                 pick(locale, de = "Darf ich etwas laut sagen?", en = "May I say something out loud?") to
                     messagePreview(args.preview("text"), locale)

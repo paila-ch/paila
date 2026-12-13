@@ -3,16 +3,28 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Counted so each CI build has a strictly higher versionCode for in-place upgrades.
+fun gitCommitCount(): Int = try {
+    val process = ProcessBuilder("git", "rev-list", "--count", "HEAD").directory(rootDir).start()
+    val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+    if (process.waitFor() == 0) (output.toIntOrNull() ?: 1).coerceAtLeast(1) else 1
+} catch (_: Exception) {
+    1
+}
+
+val appVersionCode = gitCommitCount()
+
 android {
     namespace = "io.paila.bridge"
     compileSdk = 36
 
     defaultConfig {
         applicationId = "io.paila.bridge"
-        minSdk = 29
+        // API 26 (Android 8.0 Oreo) unlocks older spare devices such as Samsung Galaxy Tab S3 (Android 9 / API 28).
+        minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = "0.1.$appVersionCode"
     }
 
     // Stable signing key so CI builds update an installed (Device-Owner) PAILA in place.

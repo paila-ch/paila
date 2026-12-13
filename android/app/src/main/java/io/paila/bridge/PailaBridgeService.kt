@@ -373,6 +373,22 @@ class PailaBridgeService : Service() {
                 }
             )
         )
+        registry.register(
+            ToolDefinition(
+                name = "phone.device_owner_clear",
+                description = "Release Android Device Owner and clear managed policies (Tier 2: always requires explicit owner approval).",
+                tier = CapabilityTier.TIER_2_APPROVAL,
+                inputSchema = emptySchema(),
+                handler = {
+                    val res = deviceOwner.clearDeviceOwner()
+                    if (res.optBoolean("ok")) {
+                        kioskModeRequested = false
+                        notifyStateChanged()
+                    }
+                    res
+                }
+            )
+        )
     }
 
     private fun emptySchema(): JSONObject = JSONObject()

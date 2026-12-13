@@ -37,3 +37,4 @@ Enforced in native Kotlin code, never in prompts:
 16. `phone.approvals_list` (T0) — List pending/recent Tier-2 approval requests.
 17. `phone.device_owner_status` (T0) — Inspect Android Enterprise Device Owner provisioning, lock-task readiness, runtime permission grants, and physical `PolicyGate.paused` state.
 18. `phone.kiosk_mode` (T2) — Enable/disable Live-Face Lock-Task mode on a Device-Owner provisioned phone (requires explicit owner approval).
+19. `phone.device_owner_clear` (T2) — Release Android Device Owner and clear managed policies without a factory reset (requires explicit owner approval).

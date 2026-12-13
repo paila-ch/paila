@@ -376,4 +376,14 @@ class PailaHumanFormatterTest {
         assertEquals(UiLocale.EN, UiLocale.fromLanguage("fr"))
         assertEquals(UiLocale.EN, UiLocale.fromLanguage(null))
     }
+
+    @Test
+    fun deviceOwnerClearApprovalAndActivityLabels() {
+        val de = PailaHumanFormatter.formatApprovalPrompt("phone.device_owner_clear", "{}", "trusted", UiLocale.DE)
+        assertTrue(de.title.contains("Device-Owner"))
+        val en = PailaHumanFormatter.formatApprovalPrompt("phone.device_owner_clear", "{}", "trusted", UiLocale.EN)
+        assertTrue(en.title.contains("Release Device Owner"))
+        assertEquals("Device Owner freigegeben", PailaHumanFormatter.formatActivityLabel("phone.device_owner_clear", true, UiLocale.DE))
+        assertEquals("Released Device Owner", PailaHumanFormatter.formatActivityLabel("phone.device_owner_clear", true, UiLocale.EN))
+    }
 }

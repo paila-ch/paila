@@ -15,9 +15,10 @@ Phase 3 turns any dedicated Android smartphone into a turnkey PAILA device **wit
    - Calm Live Companion Face with breathing halo, human headline and mode/battery chip (see [COMPANION_UI.md](COMPANION_UI.md)).
    - One-tap **Pause / Resume PAILA** switch directly on the dedicated phone that deterministically blocks all Tier-1 and Tier-2 actions in `PolicyGate` while keeping Tier-0 health/status readable.
    - Optional Lock-Task kiosk toggle (`phone.kiosk_mode`, Tier 2 owner-approved) and boot auto-restart (`PailaBootReceiver`).
-3. **2 New MCP Tools (18 total):**
+3. **3 New MCP Tools (19 total):**
    - `phone.device_owner_status` (**Tier 0**): Reports `isDeviceOwner`, `provisioningMode`, `lockTaskPermitted`, `kioskModeRequested`, `paused`, `runtimePermissionsGranted/Total`, and `ownerDisplayName`.
    - `phone.kiosk_mode` (**Tier 2**): Toggles Live-Face Lock-Task mode on a Device-Owner phone (requires explicit owner approval).
+   - `phone.device_owner_clear` (**Tier 2**): Cleanly releases Device Owner without a factory reset (also available via a two-tap confirmation in Settings -> Device Owner).
 
 ## Generating a Provisioning QR Payload
 For end users (100% browser-local, zero backend): use **[`https://paila.io/setup/`](https://paila.io/setup/)**.
@@ -34,7 +35,7 @@ PAILA_WIFI_PW='...' node provisioning/src/qr-generator.mjs \
 
 `--redact` masks the Wi-Fi password on stdout, so that output can't be encoded as a scannable QR. Drop `--redact` (or pass `--include-secrets-in-html`) only on a trusted machine when you need the real payload. The HTML sheet is written with mode `0600`.
 
-For development testing on a clean dedicated phone without factory-resetting:
+For development testing on a clean dedicated phone or tablet (Android 8.0+ / API 26+, e.g. Samsung Galaxy Tab S3 on Android 9; note Tab S2 stock Android 7.0 lacks Termux Node 22 support unless flashed with LineageOS 18.1+) without factory-resetting:
 ```bash
 adb shell dpm set-device-owner io.paila.bridge/io.paila.bridge.admin.PailaDeviceAdminReceiver
 ```

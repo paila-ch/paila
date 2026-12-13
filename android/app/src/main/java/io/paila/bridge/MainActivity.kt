@@ -93,6 +93,7 @@ class MainActivity : Activity() {
     private var screen = Screen.FACE
     private var wizardStep = 1
     private var wizardOpenedFromSettings = false
+    private var releaseArmed = false
 
     /** Updates the dynamic parts of the current screen in place; rebuilt by [render]. */
     private var refreshCurrentScreen: () -> Unit = {}
@@ -785,11 +786,16 @@ class MainActivity : Activity() {
         val policyButton = ui.pill(tr("Device-Owner-Richtlinien anwenden", "Apply Device-Owner policies"), PillStyle.SECONDARY) {
             applyDeviceOwnerPolicies()
         }
+        lateinit var releaseButton: Button
+        releaseButton = ui.pill(tr("Device Owner freigeben", "Release Device Owner"), PillStyle.SECONDARY) {
+            handleReleaseDeviceOwner(releaseButton)
+        }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel("Device Owner"))
             addView(ownerStatus, ui.blockParams(bottomMarginDp = 12))
             addView(kioskButton, ui.blockParams(bottomMarginDp = 10))
-            addView(policyButton)
+            addView(policyButton, ui.blockParams(bottomMarginDp = 10))
+            addView(releaseButton)
         })
 
         val senseStatus = ui.text("", 15f, palette.textMuted)
@@ -832,6 +838,11 @@ class MainActivity : Activity() {
             )
             ui.setPillEnabled(kioskButton, snap.isDeviceOwner)
             ui.setPillEnabled(policyButton, snap.isDeviceOwner)
+            ui.setPillEnabled(releaseButton, snap.isDeviceOwner)
+            if (!snap.isDeviceOwner) {
+                releaseArmed = false
+                releaseButton.update(tr("Device Owner freigeben", "Release Device Owner"))
+            }
 
             val on = tr("verbunden", "connected")
             val off = tr("nicht aktiv", "not enabled")
@@ -939,6 +950,31 @@ class MainActivity : Activity() {
                 res.optString("error", "Not a Device Owner")
             }
         )
+        refreshCurrentScreen()
+    }
+
+    private fun handleReleaseDeviceOwner(button: Button) {
+        if (!deviceOwnerController.isDeviceOwner()) {
+            releaseArmed = false
+            refreshCurrentScreen()
+            return
+        }
+        if (!releaseArmed) {
+            releaseArmed = true
+            button.update(tr("Nochmal tippen zum Freigeben", "Tap again to release"))
+            toast(tr("Tippe nochmal, um Device Owner auf diesem Gerät zu entfernen.",
+                "Tap again to remove Device Owner on this device."))
+            return
+        }
+        releaseArmed = false
+        val res = deviceOwnerController.clearDeviceOwner()
+        if (res.optBoolean("ok")) {
+            PailaBridgeService.kioskModeRequested = false
+            syncLockTaskIfRequested()
+            toast(tr("Device Owner freigegeben.", "Device Owner released."))
+        } else {
+            toast(res.optString("error", tr("Freigabe fehlgeschlagen.", "Release failed.")))
+        }
         refreshCurrentScreen()
     }
 
