@@ -15,9 +15,29 @@ android {
         versionName = "0.1.0"
     }
 
+    // Stable signing key so CI builds update an installed (Device-Owner) PAILA in place.
+    // Set PAILA_SIGNING_KEYSTORE + PAILA_SIGNING_PASSWORD (CI: GitHub secrets); otherwise the
+    // local default debug key is used.
+    val signingKeystore = System.getenv("PAILA_SIGNING_KEYSTORE")?.takeIf { it.isNotBlank() }?.let(::file)
+    val signingPassword = System.getenv("PAILA_SIGNING_PASSWORD")?.takeIf { it.isNotBlank() }
+    val pailaSigning = if (signingKeystore != null && signingKeystore.exists() && signingPassword != null) {
+        signingConfigs.create("paila") {
+            storeFile = signingKeystore
+            storePassword = signingPassword
+            keyAlias = System.getenv("PAILA_SIGNING_ALIAS")?.takeIf { it.isNotBlank() } ?: "paila"
+            keyPassword = signingPassword
+        }
+    } else {
+        null
+    }
+
     buildTypes {
+        debug {
+            if (pailaSigning != null) signingConfig = pailaSigning
+        }
         release {
             isMinifyEnabled = false
+            if (pailaSigning != null) signingConfig = pailaSigning
         }
     }
 

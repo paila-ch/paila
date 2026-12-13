@@ -36,3 +36,6 @@ npm run android:build
 ./brain/scripts/run-brain.sh --status
 ./brain/scripts/run-brain.sh --once
 ```
+
+### APK signing
+CI signs the APK with one stable key so new builds update an installed (Device-Owner) PAILA in place. Android refuses an update signed with another key, and a Device Owner can't simply be uninstalled. The keystore lives in the GitHub secrets `PAILA_SIGNING_KEYSTORE_B64` (base64 PKCS12, alias `paila`) and `PAILA_SIGNING_PASSWORD`. For a local build, set `PAILA_SIGNING_KEYSTORE=<path>` and `PAILA_SIGNING_PASSWORD=<password>`. Without them, Gradle uses the default debug key.

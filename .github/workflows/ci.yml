@@ -24,8 +24,19 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
+      - name: Restore PAILA signing keystore
+        if: github.event_name == 'push'
+        env:
+          KEYSTORE_B64: ${{ secrets.PAILA_SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paila-signing.jks"
+            echo "PAILA_SIGNING_KEYSTORE=$RUNNER_TEMP/paila-signing.jks" >> "$GITHUB_ENV"
+          fi
       - name: Run bridge-core JVM tests and build paila-bridge debug APK
         working-directory: android
+        env:
+          PAILA_SIGNING_PASSWORD: ${{ secrets.PAILA_SIGNING_PASSWORD }}
         run: |
           chmod +x gradlew
           ./gradlew :bridge-core:test :app:assembleDebug --no-daemon
