@@ -34,10 +34,13 @@
     <uses-feature android:name="android.hardware.nfc" android:required="false" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
 
-    <!-- Required on API 30+ (targetSdk 36) so DeviceOwnerController can detect optional Lock-Task companions -->
+    <!-- Required on API 30+ (targetSdk 36) so DeviceOwnerController can detect optional Lock-Task companions and TextToSpeech can bind to TTS engines -->
     <queries>
         <package android:name="com.termux" />
         <package android:name="ch.heuscher.adbtunnel" />
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
     </queries>
 
     <application
