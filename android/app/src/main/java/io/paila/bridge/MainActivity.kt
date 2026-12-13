@@ -537,15 +537,22 @@ class MainActivity : Activity() {
     }
 
     private fun progressBar(): LinearLayout {
+        val barHeight = ui.dp(6)
         val segments = (1..WIZARD_STEPS).map { step ->
             View(this).apply {
                 val color = if (step <= wizardStep) palette.accent else palette.cardBorder
                 background = PailaTheme.roundedBox(color, color, 0, ui.dp(3).toFloat())
-                minimumHeight = ui.dp(6)
+                minimumHeight = barHeight
             }
         }
         return ui.row(*segments.toTypedArray(), gapDp = 6).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(20)
+            (layoutParams as LinearLayout.LayoutParams).apply {
+                height = barHeight
+                bottomMargin = ui.dp(20)
+            }
+            for (i in 0 until childCount) {
+                (getChildAt(i).layoutParams as LinearLayout.LayoutParams).height = barHeight
+            }
         }
     }
 
