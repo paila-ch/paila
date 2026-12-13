@@ -373,7 +373,7 @@ class MainActivity : Activity() {
 
         val pauseButton = ui.pill("", PillStyle.SECONDARY) { togglePauseSwitch() }
         val helloButton = ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.PRIMARY) { sayHello() }
-        column.addView(ui.row(pauseButton, helloButton).apply {
+        column.addView(ui.row(helloButton, pauseButton).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(16)
         })
 
