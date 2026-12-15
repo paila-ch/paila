@@ -332,7 +332,11 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       assert.equal(hubCalls.length, 1);
       assert.equal(hubCalls[0].method, 'POST');
       assert.equal(hubCalls[0].headers.Authorization, 'Bearer support_secret_tok');
-      assert.deepEqual(JSON.parse(hubCalls[0].body), { note: 'slow phone', channel: 'telegram' });
+      const hubBody = JSON.parse(hubCalls[0].body);
+      assert.equal(hubBody.note, 'slow phone');
+      assert.equal(hubBody.channel, 'telegram');
+      assert.equal(hubBody.localSnapshot.brainOk, true);
+      assert.equal(hubBody.localSnapshot.telegramPaired, true);
       assert.ok(hubCalls[0].signal instanceof AbortSignal);
       assert.equal(sent.at(-1).text, 'Device looks healthy.');
     } finally {

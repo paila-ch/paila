@@ -65,6 +65,7 @@ import io.paila.bridge.ui.PillStyle
 import io.paila.bridge.ui.QrView
 import io.paila.bridge.ui.SetupCompanionHelper
 import io.paila.bridge.ui.UiLocale
+import org.json.JSONObject
 import java.text.DateFormat
 import java.time.Instant
 import java.time.LocalDate
@@ -139,6 +140,7 @@ class MainActivity : Activity() {
     private var whisperMessage: String = ""
     private var pendingSubmittedOrderId: String? = null
     private var supportCheckBusy = false
+    private var supportTunnelConnected = false
     private val supportThread = mutableListOf<Pair<String, String>>()
     private var isActivityStarted = false
     private var orderPollInFlight = false
@@ -724,9 +726,15 @@ class MainActivity : Activity() {
             noteInput.setText("")
             startHubSupport(text)
         }
+        val tempTunnelBtn = ui.pill(tr("Temporären Fernzugriff erlauben", "Allow temporary remote access"), PillStyle.SECONDARY) {
+            if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
+                toast(tr("Support-Tunnel ist nicht installiert.", "Support tunnel is not installed."))
+            }
+        }.apply { visibility = View.GONE }
         column.addView(ui.card().apply {
             addView(noteInput, ui.blockParams(bottomMarginDp = 12))
-            addView(sendBtn)
+            addView(sendBtn, ui.blockParams(bottomMarginDp = 8))
+            addView(tempTunnelBtn)
         })
 
         // Automatically run the initial Hub check when entering Support with an empty thread
@@ -741,6 +749,12 @@ class MainActivity : Activity() {
                 else if (supportThread.isEmpty()) tr("Gerät prüfen", "Check device")
                 else tr("An Support senden", "Send to Support")
             )
+            // Show temporary remote-access button ONLY when no tunnel is open and a reply exists
+            tempTunnelBtn.visibility = if (!supportTunnelConnected && supportThread.isNotEmpty() && !supportCheckBusy) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
             if (supportCheckBusy) {
                 statusLine.visibility = View.VISIBLE
                 statusLine.update(tr("⏳  Support-Hub prüft dieses Gerät…", "⏳  Support Hub is checking this device…"))
@@ -808,6 +822,19 @@ class MainActivity : Activity() {
             return
         }
         val historySnapshot = supportThread.toList()
+        val setup = cachedSetupStatus
+        val localSnapshot = JSONObject()
+            .put("model", Build.MODEL ?: "Android")
+            .put("appVersion", appVersionString())
+            .put("isDeviceOwner", deviceOwnerController.isDeviceOwner())
+            .put("bridgeOk", PailaBridgeService.runningPort > 0)
+            .put("brainOk", setup?.reachable ?: (brainReachable == true))
+            .put("agyInstalled", setup?.agyInstalled == true)
+            .put("agyLoggedIn", setup?.agyLoggedIn == true)
+            .put("llmConfigured", setup?.llmConfigured == true)
+            .put("telegramPaired", setup?.telegramPaired == true)
+            .put("hasTermux", SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX))
+            .put("hasTermuxBoot", SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX_BOOT))
         supportCheckBusy = true
         refreshCurrentScreen()
         orderApiClient.requestHubSupportAsync(
@@ -816,10 +843,12 @@ class MainActivity : Activity() {
             deviceModel = Build.MODEL ?: "Android",
             appVersion = appVersionString(),
             note = cleanNote,
-            history = historySnapshot
+            history = historySnapshot,
+            localSnapshot = localSnapshot
         ) { res ->
             supportCheckBusy = false
             if (isFinishing || isDestroyed) return@requestHubSupportAsync
+            supportTunnelConnected = res.tunnelConnected
             val reply = if (res.ok && res.summary.isNotBlank()) {
                 res.summary
             } else {

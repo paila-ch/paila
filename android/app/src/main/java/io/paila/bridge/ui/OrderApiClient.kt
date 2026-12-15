@@ -48,6 +48,7 @@ data class HubSupportResponse(
     val ok: Boolean,
     val summary: String,
     val model: String = "",
+    val tunnelConnected: Boolean = false,
     val error: String = ""
 )
 
@@ -191,7 +192,8 @@ class OrderApiClient(
         deviceModel: String,
         appVersion: String,
         note: String,
-        history: List<Pair<String, String>> = emptyList()
+        history: List<Pair<String, String>> = emptyList(),
+        localSnapshot: JSONObject? = null
     ): HubSupportResponse {
         val cleanBase = hubUrl.trim().trimEnd('/')
         if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) {
@@ -211,6 +213,9 @@ class OrderApiClient(
             .put("appVersion", appVersion)
             .put("note", note)
             .put("history", historyArr)
+        if (localSnapshot != null) {
+            body.put("localSnapshot", localSnapshot)
+        }
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("$cleanBase/api/paila/support")
@@ -233,7 +238,8 @@ class OrderApiClient(
                 HubSupportResponse(
                     ok = true,
                     summary = optCleanString(root, "summary"),
-                    model = optCleanString(root, "model")
+                    model = optCleanString(root, "model"),
+                    tunnelConnected = root.optBoolean("tunnelConnected", root.optInt("tunnelPort", 0) > 0)
                 )
             } else {
                 HubSupportResponse(
@@ -256,9 +262,10 @@ class OrderApiClient(
         appVersion: String,
         note: String,
         history: List<Pair<String, String>> = emptyList(),
+        localSnapshot: JSONObject? = null,
         callback: (HubSupportResponse) -> Unit
     ) {
-        runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note, history) }, callback, supportExecutor)
+        runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note, history, localSnapshot) }, callback, supportExecutor)
     }
 
     fun shutdown() {
