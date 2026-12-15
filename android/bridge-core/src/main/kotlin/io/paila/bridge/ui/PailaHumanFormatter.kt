@@ -17,8 +17,10 @@ enum class UiLocale {
 /** Visual and emotional state of the companion face (halo + headline). */
 enum class CompanionState {
     LIVE,
+    WORKING,
     WAITING_APPROVAL,
-    PAUSED
+    PAUSED,
+    OFFLINE
 }
 
 data class FormattedApproval(
@@ -199,14 +201,36 @@ object PailaHumanFormatter {
         return if (EINK_MARKERS.any { fingerprint.contains(it) }) THEME_PAPER else THEME_NIGHT
     }
 
+    private val BOTFATHER_TOKEN_RE = Regex("^\\d{6,15}:[A-Za-z0-9_-]{30,64}$")
+
+    /** Returns a trimmed Telegram @BotFather token if [raw] looks like one, else null. */
+    fun extractBotFatherToken(raw: String?): String? {
+        val trimmed = raw?.trim().orEmpty()
+        return if (BOTFATHER_TOKEN_RE.matches(trimmed)) trimmed else null
+    }
+
     /** A paused bridge always wins: pending approvals cannot execute until the owner resumes. */
-    fun resolveCompanionState(paused: Boolean, pendingApprovals: Int): CompanionState = when {
+    fun resolveCompanionState(paused: Boolean, pendingApprovals: Int): CompanionState =
+        resolveCompanionState(paused, pendingApprovals, runningOrderTitle = null, brainReachable = true)
+
+    fun resolveCompanionState(
+        paused: Boolean,
+        pendingApprovals: Int,
+        runningOrderTitle: String? = null,
+        brainReachable: Boolean = true
+    ): CompanionState = when {
         paused -> CompanionState.PAUSED
         pendingApprovals > 0 -> CompanionState.WAITING_APPROVAL
+        !brainReachable -> CompanionState.OFFLINE
+        !runningOrderTitle.isNullOrBlank() -> CompanionState.WORKING
         else -> CompanionState.LIVE
     }
 
-    fun formatHeadline(state: CompanionState, locale: UiLocale): CompanionHeadline = when (state) {
+    fun formatHeadline(
+        state: CompanionState,
+        locale: UiLocale,
+        runningOrderTitle: String? = null
+    ): CompanionHeadline = when (state) {
         CompanionState.LIVE -> CompanionHeadline(
             pick(locale, de = "Ich bin wach und für dich da.", en = "I'm awake and here for you."),
             pick(
@@ -215,6 +239,22 @@ object PailaHumanFormatter {
                 en = "I'm quietly taking care of things. I'll ask before anything sensitive."
             )
         )
+        CompanionState.WORKING -> {
+            val cleanTitle = runningOrderTitle?.let { sanitize(it, 44) }.orEmpty()
+            val head = if (cleanTitle.isNotBlank()) {
+                pick(locale, de = "Ich arbeite an „$cleanTitle“…", en = "Working on “$cleanTitle”…")
+            } else {
+                pick(locale, de = "Ich bin gerade dran…", en = "I'm working on it…")
+            }
+            CompanionHeadline(
+                head,
+                pick(
+                    locale,
+                    de = "Sobald ich fertig bin, melde ich mich.",
+                    en = "I'll let you know as soon as it's done."
+                )
+            )
+        }
         CompanionState.WAITING_APPROVAL -> CompanionHeadline(
             pick(locale, de = "Ich brauche kurz dein OK.", en = "I need your OK for a moment."),
             pick(
@@ -229,6 +269,14 @@ object PailaHumanFormatter {
                 locale,
                 de = "Ich führe nichts aus, bis du auf „Weiter“ tippst.",
                 en = "I won't act on anything until you tap “Resume”."
+            )
+        )
+        CompanionState.OFFLINE -> CompanionHeadline(
+            pick(locale, de = "Mein Gehirn schläft gerade.", en = "My brain is asleep."),
+            pick(
+                locale,
+                de = "Tippe auf „Aufwecken“, damit ich wieder antworten kann.",
+                en = "Tap “Wake up” so I can answer again."
             )
         )
     }

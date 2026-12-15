@@ -28,12 +28,12 @@ data class PailaPalette(
     val isDark: Boolean get() = mode == PailaHumanFormatter.THEME_NIGHT
 
     companion object {
-        /** OLED / LCD phones. */
+        /** OLED / LCD phones: true-black canvas prevents OLED glow and desk burn-in. */
         val NIGHT = PailaPalette(
             mode = PailaHumanFormatter.THEME_NIGHT,
-            bg = Color.parseColor("#08111F"),
-            card = Color.parseColor("#111D31"),
-            cardBorder = Color.parseColor("#233554"),
+            bg = Color.parseColor("#000000"),
+            card = Color.parseColor("#0D1524"),
+            cardBorder = Color.parseColor("#24344D"),
             textPrimary = Color.parseColor("#F8FAFC"),
             textMuted = Color.parseColor("#CBD5E1"),
             live = Color.parseColor("#34D399"),
@@ -69,6 +69,7 @@ object PailaTheme {
     const val KEY_THEME = "ui_theme"
     const val KEY_LANG = "ui_lang"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+    const val KEY_DEV_UNLOCKED = "dev_unlocked"
 
     const val THEME_AUTO = "auto"
     const val THEME_PAPER = PailaHumanFormatter.THEME_PAPER
@@ -120,6 +121,13 @@ object PailaTheme {
 
     fun setOnboardingCompleted(context: Context) {
         prefs(context).edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).apply()
+    }
+
+    fun isDeveloperUnlocked(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DEV_UNLOCKED, false)
+
+    fun setDeveloperUnlocked(context: Context, unlocked: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DEV_UNLOCKED, unlocked).apply()
     }
 
     fun roundedBox(fillColor: Int, strokeColor: Int, strokeWidthPx: Int, radiusPx: Float): GradientDrawable =

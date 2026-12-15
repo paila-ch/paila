@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.nfc.NfcAdapter
 import android.nfc.Tag
@@ -56,6 +57,7 @@ import io.paila.bridge.ui.PailaPalette
 import io.paila.bridge.ui.PailaTheme
 import io.paila.bridge.ui.PailaWidgets
 import io.paila.bridge.ui.PillStyle
+import io.paila.bridge.ui.QrView
 import io.paila.bridge.ui.SetupCompanionHelper
 import io.paila.bridge.ui.UiLocale
 import java.text.DateFormat
@@ -66,16 +68,16 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * PAILA's on-phone companion, in three calm modes:
- * 1. First-run 3-step Welcome Wizard (language & look, connect senses, say hello).
- * 2. Live Companion Face: breathing halo, human headline, owner approval cards, pause / say-hi
- *    controls and today's moments.
- * 3. Tucked-away Settings & Developer sheet: look, language, Device-Owner Lock-Task, permission
- *    shortcuts, raw endpoint and sensitive token copy.
+ * PAILA's calm, dependency-free on-phone companion organized into three zones:
+ * 1. Everyday Face (home) + paged Today list + Order detail: halo, human headline,
+ *    full-screen approval takeover, voice-first input, E-Ink-safe whisper status line.
+ * 2. 4-step Onboarding Wizard (Hello, My senses, My brain, Connect with your phone via QR).
+ * 3. Everyday Settings (look, language, phone pairing, senses, get help) + hidden Developer
+ *    Drawer unlocked by 7 taps on the version line.
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { WIZARD, FACE, SETTINGS, ORDER_DETAIL }
+    private enum class Screen { WIZARD, FACE, ALL_TODAY, SETTINGS, DEVELOPER, ORDER_DETAIL }
 
     private data class LiveSnapshot(
         val paused: Boolean,
@@ -98,6 +100,11 @@ class MainActivity : Activity() {
         val action: (() -> Unit)?
     )
 
+    private sealed class TodayRow(val timestampMs: Long) {
+        class OrderRow(val order: PailaOrder) : TodayRow(order.updatedAt)
+        class MomentRow(val time: String, val label: String, val ok: Boolean, ts: Long) : TodayRow(ts)
+    }
+
     private lateinit var prefs: SharedPreferences
     private lateinit var deviceOwnerController: DeviceOwnerController
     private lateinit var localDeviceStatusProvider: DeviceStatusProvider
@@ -111,19 +118,34 @@ class MainActivity : Activity() {
     private var wizardOpenedFromSettings = false
     private var releaseArmed = false
     private var selectedOrderId: String? = null
-    private var showAllOrders = false
+    private var todayPage = 0
+    private var typeBoxExpanded = false
+    private var wizardKeyInputVisible = false
+    private var versionTapCount = 0
+    private var lastVersionTapMs = 0L
+    private var detectedClipboardBotToken: String? = null
+    private var dismissedClipboardBotToken: String? = null
+
     private var cachedOrders: List<PailaOrder> = emptyList()
     private var selectedOrderDetail: PailaOrder? = null
     private var cachedSetupStatus: CompanionSetupStatus? = null
+    private var brainReachable: Boolean? = null
+    private var whisperMessage: String = ""
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var setupPollInFlight = false
 
     private val pollHandler = Handler(Looper.getMainLooper())
+    private val whisperClearRunnable = Runnable {
+        if (!isFinishing && !isDestroyed && ::palette.isInitialized && palette.animate) {
+            whisperMessage = ""
+            if (screen == Screen.FACE) refreshCurrentScreen()
+        }
+    }
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isActivityStarted || isFinishing || isDestroyed) return
-            if (screen == Screen.FACE || screen == Screen.ORDER_DETAIL) {
+            if (shouldPollCurrentScreen()) {
                 refreshRemoteDataForScreen()
                 pollHandler.postDelayed(this, ORDER_POLL_INTERVAL_MS)
             }
@@ -155,13 +177,16 @@ class MainActivity : Activity() {
             prefs.getString(PailaBridgeService.KEY_BRIDGE_TOKEN, "") ?: ""
         }
 
-        val restored = savedInstanceState?.getString(STATE_SCREEN)?.let { name -> Screen.entries.firstOrNull { it.name == name } }
+        val restored = savedInstanceState?.getString(STATE_SCREEN)?.let { name ->
+            Screen.entries.firstOrNull { it.name == name }
+        }
         if (restored != null) {
             screen = restored
             wizardStep = savedInstanceState.getInt(STATE_WIZARD_STEP, 1).coerceIn(1, WIZARD_STEPS)
             wizardOpenedFromSettings = savedInstanceState.getBoolean(STATE_WIZARD_FROM_SETTINGS, false)
             selectedOrderId = savedInstanceState.getString(STATE_SELECTED_ORDER_ID)
-            showAllOrders = savedInstanceState.getBoolean(STATE_SHOW_ALL_ORDERS, false)
+            todayPage = savedInstanceState.getInt(STATE_TODAY_PAGE, 0).coerceAtLeast(0)
+            typeBoxExpanded = savedInstanceState.getBoolean(STATE_TYPE_EXPANDED, false)
             if (screen == Screen.ORDER_DETAIL && selectedOrderId.isNullOrBlank()) {
                 screen = Screen.FACE
             }
@@ -181,7 +206,8 @@ class MainActivity : Activity() {
         outState.putInt(STATE_WIZARD_STEP, wizardStep)
         outState.putBoolean(STATE_WIZARD_FROM_SETTINGS, wizardOpenedFromSettings)
         outState.putString(STATE_SELECTED_ORDER_ID, selectedOrderId)
-        outState.putBoolean(STATE_SHOW_ALL_ORDERS, showAllOrders)
+        outState.putInt(STATE_TODAY_PAGE, todayPage)
+        outState.putBoolean(STATE_TYPE_EXPANDED, typeBoxExpanded)
     }
 
     override fun onStart() {
@@ -200,6 +226,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         stopPolling()
+        pollHandler.removeCallbacks(whisperClearRunnable)
         orderApiClient.shutdown()
         super.onDestroy()
     }
@@ -212,9 +239,19 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         syncLockTaskIfRequested()
+        checkClipboardForBotToken()
         refreshCurrentScreen()
         refreshRemoteDataForScreen()
         startPolling()
+    }
+
+    /** Android 10+ only exposes the clipboard once the window has focus, which follows onResume. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) return
+        val before = detectedClipboardBotToken
+        checkClipboardForBotToken()
+        if (detectedClipboardBotToken != before) refreshCurrentScreen()
     }
 
     @Deprecated("Using Activity.onActivityResult to keep zero AndroidX dependencies")
@@ -260,13 +297,13 @@ class MainActivity : Activity() {
             }
             if (tag != null) {
                 SensorRadioProvider.recordNfcTag(tag)
-                toast(tr("NFC-Tag erkannt.", "NFC tag captured."))
+                showWhisper(tr("NFC-Tag erkannt.", "NFC tag captured."))
             }
         }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Rendering
+    // Rendering & Navigation
     // ---------------------------------------------------------------------------------------
 
     private fun tr(de: String, en: String): String = if (locale == UiLocale.DE) de else en
@@ -282,12 +319,14 @@ class MainActivity : Activity() {
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(32))
+            setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(28))
         }
         refreshCurrentScreen = when (screen) {
             Screen.WIZARD -> buildWizard(column)
             Screen.FACE -> buildFace(column)
+            Screen.ALL_TODAY -> buildAllToday(column)
             Screen.SETTINGS -> buildSettings(column)
+            Screen.DEVELOPER -> buildDeveloper(column)
             Screen.ORDER_DETAIL -> buildOrderDetail(column)
         }
 
@@ -297,7 +336,6 @@ class MainActivity : Activity() {
             addView(column)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            // targetSdk 35+ is always edge-to-edge on Android 15+: keep content clear of the bars.
             scroll.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
@@ -346,8 +384,8 @@ class MainActivity : Activity() {
         refreshRemoteDataForScreen()
     }
 
-    private fun openWizard(fromSettings: Boolean) {
-        wizardStep = 1
+    private fun openWizard(fromSettings: Boolean, step: Int = 1) {
+        wizardStep = step.coerceIn(1, WIZARD_STEPS)
         wizardOpenedFromSettings = fromSettings
         showScreen(Screen.WIZARD)
     }
@@ -360,13 +398,20 @@ class MainActivity : Activity() {
             showScreen(Screen.FACE)
             true
         }
+        screen == Screen.ALL_TODAY -> {
+            showScreen(Screen.FACE)
+            true
+        }
+        screen == Screen.DEVELOPER -> {
+            showScreen(Screen.SETTINGS)
+            true
+        }
         screen == Screen.SETTINGS -> {
             showScreen(Screen.FACE)
             true
         }
         screen == Screen.WIZARD && wizardStep > 1 -> {
-            wizardStep -= 1
-            render()
+            goToWizardStep(wizardStep - 1)
             true
         }
         screen == Screen.WIZARD && wizardOpenedFromSettings -> {
@@ -379,6 +424,8 @@ class MainActivity : Activity() {
     private fun updateBackHandling() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val consumesBack = screen == Screen.SETTINGS ||
+            screen == Screen.DEVELOPER ||
+            screen == Screen.ALL_TODAY ||
             screen == Screen.ORDER_DETAIL ||
             (screen == Screen.WIZARD && (wizardStep > 1 || wizardOpenedFromSettings))
         val registered = backCallback as OnBackInvokedCallback?
@@ -392,37 +439,49 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Sets [value] only when it changed, avoiding needless relayouts and E-Ink refreshes. */
     private fun TextView.update(value: CharSequence) {
         if (text.toString() != value.toString()) text = value
     }
 
-    /** Runs [block] only when [signature] differs from what [key] last rendered. */
     private inline fun renderIfChanged(key: String, signature: String, block: () -> Unit) {
         if (renderedSignatures[key] == signature) return
         renderedSignatures[key] = signature
         block()
     }
 
+    /** Shows a calm inline whisper on the Face (zero E-Ink toast ghosting); falls back to toast elsewhere. */
+    private fun showWhisper(message: String) {
+        if (screen == Screen.FACE) {
+            whisperMessage = message
+            pollHandler.removeCallbacks(whisperClearRunnable)
+            if (::palette.isInitialized && palette.animate) {
+                pollHandler.postDelayed(whisperClearRunnable, WHISPER_FADE_MS)
+            }
+            refreshCurrentScreen()
+        } else {
+            toast(message)
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
-    // Mode 2 — Live Companion Face
+    // Zone 1 — Everyday Live Companion Face (one screen, zero jargon)
     // ---------------------------------------------------------------------------------------
 
     private fun buildFace(column: LinearLayout): () -> Unit {
         val modeChip = ui.chip("")
         val settingsButton = ui.pill("⚙", PillStyle.QUIET) { showScreen(Screen.SETTINGS) }.apply {
-            contentDescription = tr("Einstellungen & Technik", "Settings & tech")
-            minWidth = ui.dp(52)
-            minimumWidth = ui.dp(52)
+            contentDescription = tr("Einstellungen", "Settings")
+            minWidth = ui.dp(48)
+            minimumWidth = ui.dp(48)
             setPadding(ui.dp(8), 0, ui.dp(8), 0)
-            textSize = 22f
+            textSize = 20f
         }
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 16)
+            layoutParams = ui.blockParams(bottomMarginDp = 14)
             addView(
-                ui.text("PAILA", 26f, bold = true).apply { letterSpacing = 0.14f },
+                ui.text("PAILA", 24f, bold = true).apply { letterSpacing = 0.14f },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             )
             addView(modeChip)
@@ -430,35 +489,64 @@ class MainActivity : Activity() {
         }
         column.addView(topBar)
 
+        // Full-screen Approval Takeover container (replaces hero + controls when approvals are pending)
+        val approvalsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 14)
+            visibility = View.GONE
+        }
+        column.addView(approvalsContainer)
+
+        // Hero card
         val halo = PailaHaloView(this).apply { palette = this@MainActivity.palette }
         val headline = ui.text("", 22f, bold = true).apply { gravity = Gravity.CENTER_HORIZONTAL }
         val subtext = ui.text("", 15f, palette.textMuted).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val whisperView = ui.text("", 14f, palette.accent).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+        }
+        val wakeButton = ui.pill(tr("Aufwecken", "Wake up"), PillStyle.ACCENT) {
+            showWhisper(tr("Ich wecke mein Gehirn auf…", "Waking up my brain…"))
+            if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
+                fetchSetupStatus()
+                fetchOrders(force = true)
+            }
+        }.apply { visibility = View.GONE }
+
         val hero = ui.card().apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(ui.dp(20), ui.dp(24), ui.dp(20), ui.dp(24))
+            setPadding(ui.dp(20), ui.dp(24), ui.dp(20), ui.dp(20))
             addView(halo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = ui.dp(16)
+                bottomMargin = ui.dp(14)
             })
             addView(headline, ui.blockParams(bottomMarginDp = 6))
-            addView(subtext, ui.blockParams())
+            addView(subtext, ui.blockParams(bottomMarginDp = 8))
+            addView(whisperView, ui.blockParams(bottomMarginDp = 6))
+            addView(wakeButton, ui.blockParams(topMarginDp = 8, bottomMarginDp = 0))
         }
         column.addView(hero)
 
-        val approvals = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = ui.blockParams()
+        // Everyday controls: Voice-first primary button + compact Type toggle + Pause
+        val talkButton = ui.pill(tr("🎤  Sprich mit mir", "🎤  Talk to me"), PillStyle.PRIMARY) {
+            launchVoiceOrder()
         }
-        column.addView(approvals)
-
-        val pauseButton = ui.pill("", PillStyle.SECONDARY) { togglePauseSwitch() }
-        val helloButton = ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.PRIMARY) { sayHello() }
-        column.addView(ui.row(helloButton, pauseButton).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(16)
-        })
+        val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
+            typeBoxExpanded = !typeBoxExpanded
+            refreshCurrentScreen()
+        }
+        val pauseButton = ui.pill("", PillStyle.QUIET) { togglePauseSwitch() }
+        val controlsRow = ui.row(talkButton, typeToggleButton).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(10)
+        }
+        val everydayControls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+            addView(controlsRow)
+        }
 
         val orderInput = styledInput(
-            tr("Neuer Auftrag oder Frage an PAILA…", "New order or question for PAILA…"),
+            tr("Was soll ich für dich tun?", "What can I do for you?"),
             minLinesCount = 2,
             maxLinesCount = 4
         )
@@ -466,80 +554,232 @@ class MainActivity : Activity() {
         sendOrderButton = ui.pill(tr("Senden", "Send"), PillStyle.PRIMARY) {
             submitOrder(orderInput.text.toString(), source = "app", inputToClear = orderInput, sendButton = sendOrderButton)
         }
-        val micButton = ui.pill(tr("🎤 Sprache", "🎤 Voice"), PillStyle.SECONDARY) { launchVoiceOrder() }
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Neuer Auftrag / Frag PAILA…", "New order / Ask PAILA…")))
-            addView(orderInput, ui.blockParams(bottomMarginDp = 12))
-            addView(ui.row(sendOrderButton, micButton).apply {
-                (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-            })
+        val typeCard = ui.card().apply {
+            visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
+            addView(orderInput, ui.blockParams(bottomMarginDp = 10))
+            addView(sendOrderButton)
+        }
+        everydayControls.addView(typeCard)
+        everydayControls.addView(ui.row(ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.QUIET) { sayHello() }, pauseButton).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         })
+        column.addView(everydayControls)
 
-        val toggleOrdersLabel = ui.text(tr("Alle anzeigen", "Show all"), 13f, palette.accent, bold = true).apply {
-            setPadding(ui.dp(8), ui.dp(4), ui.dp(4), ui.dp(8))
+        // Merged Today list (max 4 rows) + "All" paged screen
+        val allLink = ui.text(tr("Alle →", "All →"), 14f, palette.accent, bold = true).apply {
+            setPadding(ui.dp(10), ui.dp(4), ui.dp(4), ui.dp(6))
             setOnClickListener {
-                showAllOrders = !showAllOrders
-                refreshCurrentScreen()
-                fetchOrders(force = true)
+                todayPage = 0
+                showScreen(Screen.ALL_TODAY)
             }
         }
-        val ordersHeader = LinearLayout(this).apply {
+        val todayHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 4)
+            layoutParams = ui.blockParams(bottomMarginDp = 6)
             addView(
-                ui.sectionLabel(tr("Deine Aufträge", "Your orders")),
+                ui.sectionLabel(tr("Heute", "Today")),
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             )
-            addView(toggleOrdersLabel)
+            addView(allLink)
         }
-        val ordersList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(ui.card().apply {
-            addView(ordersHeader)
-            addView(ordersList)
-        })
-
-        val activityList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Heute erledigt", "Today's moments")))
-            addView(activityList)
-        })
+        val todayList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val todayCard = ui.card().apply {
+            addView(todayHeader)
+            addView(todayList)
+        }
+        column.addView(todayCard)
 
         return {
             val snap = readSnapshot()
-            val state = PailaHumanFormatter.resolveCompanionState(snap.paused, snap.pending.size)
-            val copy = PailaHumanFormatter.formatHeadline(state, locale)
+            val runningOrder = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }
+            val effectiveReachable = brainReachable != false
+            val state = PailaHumanFormatter.resolveCompanionState(
+                paused = snap.paused,
+                pendingApprovals = snap.pending.size,
+                runningOrderTitle = runningOrder?.title,
+                brainReachable = effectiveReachable
+            )
+            val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title)
             val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
             val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
 
             modeChip.update("$mode · $battery")
-            halo.state = state
-            halo.contentDescription = copy.headline
-            headline.update(copy.headline)
-            headline.setTextColor(if (state == CompanionState.LIVE) palette.textPrimary else stateColor(state))
-            subtext.update(
-                if (snap.port <= 0 && !snap.paused) tr("Ich starte gerade meine Verbindung …", "I'm just starting my connection …")
-                else copy.subtext
-            )
-            pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
-            renderIfChanged("pauseStyle", snap.paused.toString()) {
-                ui.stylePill(pauseButton, if (snap.paused) PillStyle.ACCENT else PillStyle.SECONDARY)
-            }
-            ui.setPillEnabled(helloButton, !snap.paused)
 
-            renderIfChanged("approvals", snap.pending.joinToString(",") { it.id }) {
-                approvals.removeAllViews()
-                snap.pending.forEach { approvals.addView(buildApprovalCard(it)) }
+            val approvalTakeover = !snap.paused && snap.pending.isNotEmpty()
+            approvalsContainer.visibility = if (approvalTakeover) View.VISIBLE else View.GONE
+            hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            todayCard.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+
+            if (approvalTakeover) {
+                renderIfChanged("approvals_takeover", locale.name + "|" + snap.pending.joinToString(",") { it.id }) {
+                    approvalsContainer.removeAllViews()
+                    approvalsContainer.addView(
+                        ui.text(copy.headline, 22f, palette.amber, bold = true).apply {
+                            gravity = Gravity.CENTER_HORIZONTAL
+                        },
+                        ui.blockParams(bottomMarginDp = 12)
+                    )
+                    snap.pending.forEach { approvalsContainer.addView(buildApprovalCard(it)) }
+                }
+            } else {
+                halo.state = state
+                halo.contentDescription = copy.headline
+                headline.update(copy.headline)
+                headline.setTextColor(if (state == CompanionState.LIVE) palette.textPrimary else stateColor(state))
+                subtext.update(
+                    if (snap.port <= 0 && !snap.paused) tr("Ich wache gerade auf…", "Just waking up…")
+                    else copy.subtext
+                )
+                wakeButton.visibility = if (state == CompanionState.OFFLINE) View.VISIBLE else View.GONE
+
+                val unpairedHint = if (cachedSetupStatus?.reachable == true && cachedSetupStatus?.telegramPaired == false) {
+                    tr("Noch nicht mit deinem Handy verbunden.", "Not connected to your phone yet.")
+                } else {
+                    ""
+                }
+                val activeWhisper = whisperMessage.ifBlank { unpairedHint }
+                if (activeWhisper.isNotBlank()) {
+                    whisperView.visibility = View.VISIBLE
+                    whisperView.update(activeWhisper)
+                } else {
+                    whisperView.visibility = View.GONE
+                }
+
+                typeCard.visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
+                typeToggleButton.update(if (typeBoxExpanded) tr("⌨  Schliessen", "⌨  Close") else tr("⌨  Tippen", "⌨  Type"))
+                pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
+                ui.setPillEnabled(talkButton, !snap.paused && state != CompanionState.OFFLINE)
+
+                renderToday(todayList, allLink)
             }
-            renderOrdersSummary(ordersList, toggleOrdersLabel)
-            renderActivity(activityList)
+        }
+    }
+
+    private fun buildAllToday(column: LinearLayout): () -> Unit {
+        val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
+        val pageChip = ui.chip("")
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 16)
+            addView(back)
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
+            addView(pageChip)
+        }
+        column.addView(topBar)
+        column.addView(ui.text(tr("Heute — Alles", "Today — All"), 22f, bold = true), ui.blockParams(bottomMarginDp = 12))
+
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        column.addView(ui.card().apply { addView(listContainer) })
+
+        val prevBtn = ui.pill(tr("← Zurück", "← Previous"), PillStyle.SECONDARY) {
+            if (todayPage > 0) {
+                todayPage -= 1
+                refreshCurrentScreen()
+            }
+        }
+        val nextBtn = ui.pill(tr("Weiter →", "Next →"), PillStyle.SECONDARY) {
+            todayPage += 1
+            refreshCurrentScreen()
+        }
+        column.addView(ui.row(prevBtn, nextBtn))
+
+        return {
+            val allRows = buildMergedTodayRows()
+            val totalPages = ((allRows.size + ALL_TODAY_PAGE_SIZE - 1) / ALL_TODAY_PAGE_SIZE).coerceAtLeast(1)
+            todayPage = todayPage.coerceIn(0, totalPages - 1)
+            val slice = allRows.drop(todayPage * ALL_TODAY_PAGE_SIZE).take(ALL_TODAY_PAGE_SIZE)
+
+            pageChip.update(tr("Seite ${todayPage + 1} / $totalPages", "Page ${todayPage + 1} / $totalPages"))
+            ui.setPillEnabled(prevBtn, todayPage > 0)
+            ui.setPillEnabled(nextBtn, todayPage < totalPages - 1)
+
+            val sig = buildTodaySignature(slice) + "|p=$todayPage"
+            renderIfChanged("all_today", sig) {
+                renderTodayRows(listContainer, slice)
+            }
+        }
+    }
+
+    private fun buildMergedTodayRows(): List<TodayRow> {
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
+        val orderRows = cachedOrders.map { TodayRow.OrderRow(it) }
+        val momentRows = PailaBridgeService.recentActivity()
+            .filter { Instant.ofEpochMilli(it.timestampMs).atZone(zone).toLocalDate() == today }
+            .map { e ->
+                TodayRow.MomentRow(
+                    time = timeFormat.format(Date(e.timestampMs)),
+                    label = PailaHumanFormatter.formatActivityLabel(e.toolName, e.ok, locale),
+                    ok = e.ok,
+                    ts = e.timestampMs
+                )
+            }
+        return (orderRows + momentRows).sortedByDescending { it.timestampMs }
+    }
+
+    private fun buildTodaySignature(rows: List<TodayRow>): String = buildString {
+        append(locale.name).append('|')
+        rows.forEach { r ->
+            when (r) {
+                is TodayRow.OrderRow -> append("O:").append(r.order.id).append(':').append(r.order.status)
+                    .append(':').append(r.order.updatedAt).append(':').append(r.order.title).append('|')
+                is TodayRow.MomentRow -> append("M:").append(r.time).append(':').append(r.ok).append(':').append(r.label).append('|')
+            }
+        }
+    }
+
+    private fun renderToday(container: LinearLayout, allLink: TextView) {
+        val allRows = buildMergedTodayRows()
+        val visible = allRows.take(MAX_FACE_TODAY_ROWS)
+        allLink.visibility = if (allRows.size > MAX_FACE_TODAY_ROWS) View.VISIBLE else View.GONE
+        renderIfChanged("face_today", buildTodaySignature(visible)) {
+            renderTodayRows(container, visible)
+        }
+    }
+
+    private fun renderTodayRows(container: LinearLayout, rows: List<TodayRow>) {
+        container.removeAllViews()
+        if (rows.isEmpty()) {
+            container.addView(ui.text(tr("Heute noch alles ruhig.", "All calm so far today."), 15f, palette.textMuted))
+            return
+        }
+        rows.forEachIndexed { idx, row ->
+            val gap = if (idx == rows.lastIndex) 0 else 8
+            when (row) {
+                is TodayRow.OrderRow -> container.addView(buildOrderSummaryRow(row.order, gap))
+                is TodayRow.MomentRow -> {
+                    val line = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        layoutParams = ui.blockParams(bottomMarginDp = gap)
+                    }
+                    line.addView(ui.text(row.time, 14f, palette.textMuted).apply {
+                        minWidth = ui.dp(56)
+                        setPadding(0, 0, ui.dp(10), 0)
+                    })
+                    line.addView(
+                        ui.text(
+                            (if (row.ok) "✓  " else "!  ") + row.label,
+                            15f,
+                            if (row.ok) palette.textPrimary else palette.amber
+                        ),
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    )
+                    container.addView(line)
+                }
+            }
         }
     }
 
     private fun stateColor(state: CompanionState): Int = when (state) {
         CompanionState.LIVE -> palette.live
+        CompanionState.WORKING -> palette.accent
         CompanionState.WAITING_APPROVAL -> palette.amber
         CompanionState.PAUSED -> palette.paused
+        CompanionState.OFFLINE -> palette.paused
     }
 
     private fun buildApprovalCard(req: ApprovalRequest): LinearLayout {
@@ -551,12 +791,18 @@ class MainActivity : Activity() {
             card.addView(ui.banner("⚠  $caution"))
             detail = detail.removePrefix(caution).trim()
         }
-        card.addView(ui.text(formatted.title, 19f, bold = true), ui.blockParams(bottomMarginDp = 6))
+        card.addView(ui.text(formatted.title, 20f, bold = true), ui.blockParams(bottomMarginDp = 8))
         if (detail.isNotBlank()) {
-            card.addView(ui.text(detail, 15f, palette.textMuted), ui.blockParams(bottomMarginDp = 14))
+            card.addView(ui.text(detail, 16f, palette.textMuted), ui.blockParams(bottomMarginDp = 16))
         }
-        val approve = ui.pill(formatted.approveLabel, PillStyle.PRIMARY) { decideApproval(req.id, approve = true) }
-        val deny = ui.pill(formatted.denyLabel, PillStyle.SECONDARY) { decideApproval(req.id, approve = false) }
+        val approve = ui.pill(formatted.approveLabel, PillStyle.PRIMARY) { decideApproval(req.id, approve = true) }.apply {
+            minHeight = ui.dp(64)
+            minimumHeight = ui.dp(64)
+        }
+        val deny = ui.pill(formatted.denyLabel, PillStyle.SECONDARY) { decideApproval(req.id, approve = false) }.apply {
+            minHeight = ui.dp(64)
+            minimumHeight = ui.dp(64)
+        }
         card.addView(ui.row(approve, deny).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         })
@@ -566,66 +812,26 @@ class MainActivity : Activity() {
     private fun decideApproval(approvalId: String, approve: Boolean) {
         val gate = PailaBridgeService.activePolicyGate
         if (gate == null) {
-            toast(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
+            showWhisper(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
             return
         }
         val (_, token) = gate.decide(approvalId, approve)
         when {
-            approve && token != null -> {
-                copySensitiveClip("PAILA Approval Token", token)
-                toast(tr("Freigegeben — Freigabe-Code kopiert.", "Approved — approval code copied."))
-            }
-            approve -> toast(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
-            else -> toast(tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it."))
+            approve && token != null -> showWhisper(tr("Erledigt — ich mache das jetzt.", "Approved — going ahead now."))
+            approve -> showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
+            else -> showWhisper(tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it."))
         }
         refreshCurrentScreen()
     }
 
-    private fun renderActivity(container: LinearLayout) {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        val entries = PailaBridgeService.recentActivity()
-            .filter { Instant.ofEpochMilli(it.timestampMs).atZone(zone).toLocalDate() == today }
-            .take(MAX_ACTIVITY_LINES)
-        val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
-        val formatted = entries.map { entry -> timeFormat.format(Date(entry.timestampMs)) to entry }
-        val signature = locale.name + formatted.joinToString("|") { (time, e) -> "$time:${e.toolName}:${e.ok}" }
-        renderIfChanged("activity", signature) {
-            container.removeAllViews()
-            if (formatted.isEmpty()) {
-                container.addView(ui.text(tr("Noch keine Aktionen — alles ruhig.", "Nothing yet — all calm."), 15f, palette.textMuted))
-                return@renderIfChanged
-            }
-            formatted.forEach { (time, entry) ->
-                val line = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = ui.blockParams(bottomMarginDp = 8)
-                }
-                line.addView(ui.text(time, 14f, palette.textMuted).apply {
-                    minWidth = ui.dp(56)
-                    setPadding(0, 0, ui.dp(10), 0)
-                })
-                line.addView(
-                    ui.text(
-                        (if (entry.ok) "✓  " else "!  ") + PailaHumanFormatter.formatActivityLabel(entry.toolName, entry.ok, locale),
-                        15f,
-                        if (entry.ok) palette.textPrimary else palette.amber
-                    ),
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                )
-                container.addView(line)
-            }
-        }
-    }
-
     private fun sayHello() {
         if (isPaused()) {
-            toast(tr("Ich bin pausiert — tippe zuerst auf „Weiter“.", "I'm paused — tap “Resume” first."))
+            showWhisper(tr("Ich bin pausiert — tippe zuerst auf „Weiter“.", "I'm paused — tap “Resume” first."))
             return
         }
         val media = PailaBridgeService.activeMediaProvider
         if (media == null) {
-            toast(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
+            showWhisper(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
             return
         }
         val greeting = tr(
@@ -634,14 +840,14 @@ class MainActivity : Activity() {
         )
         val result = media.speak(greeting, javaLocale())
         if (result.optBoolean("ok")) {
-            toast(tr("PAILA sagt Hallo 👋", "PAILA says hi 👋"))
+            showWhisper(tr("PAILA sagt Hallo 👋", "PAILA says hi 👋"))
         } else {
-            toast(tr("Meine Stimme ist noch nicht bereit — versuch es gleich nochmal.", "My voice isn't ready yet — try again in a moment."))
+            showWhisper(tr("Meine Stimme ist noch nicht bereit — versuch es gleich nochmal.", "My voice isn't ready yet — try again in a moment."))
         }
     }
 
     // ---------------------------------------------------------------------------------------
-    // Mode 1 — 3-step Welcome Wizard
+    // Zone 2 — 4-Step Onboarding Wizard (in PAILA's voice)
     // ---------------------------------------------------------------------------------------
 
     private fun buildWizard(column: LinearLayout): () -> Unit {
@@ -653,9 +859,10 @@ class MainActivity : Activity() {
         column.addView(progressBar())
 
         return when (wizardStep) {
-            1 -> buildWizardWelcome(column)
+            1 -> buildWizardHello(column)
             2 -> buildWizardSenses(column)
-            else -> buildWizardHello(column)
+            3 -> buildWizardBrain(column)
+            else -> buildWizardPairPhone(column)
         }
     }
 
@@ -671,7 +878,7 @@ class MainActivity : Activity() {
         return ui.row(*segments.toTypedArray(), gapDp = 6).apply {
             (layoutParams as LinearLayout.LayoutParams).apply {
                 height = barHeight
-                bottomMargin = ui.dp(20)
+                bottomMargin = ui.dp(18)
             }
             for (i in 0 until childCount) {
                 (getChildAt(i).layoutParams as LinearLayout.LayoutParams).height = barHeight
@@ -680,8 +887,8 @@ class MainActivity : Activity() {
     }
 
     private fun wizardHeader(column: LinearLayout, title: String, body: String) {
-        column.addView(ui.text(title, 26f, bold = true), ui.blockParams(bottomMarginDp = 10))
-        column.addView(ui.text(body, 16f, palette.textMuted), ui.blockParams(bottomMarginDp = 20))
+        column.addView(ui.text(title, 25f, bold = true), ui.blockParams(bottomMarginDp = 8))
+        column.addView(ui.text(body, 16f, palette.textMuted), ui.blockParams(bottomMarginDp = 18))
     }
 
     private fun wizardNav(column: LinearLayout, next: Button) {
@@ -696,24 +903,29 @@ class MainActivity : Activity() {
     private fun goToWizardStep(step: Int) {
         wizardStep = step.coerceIn(1, WIZARD_STEPS)
         render()
+        startPolling()
+        refreshRemoteDataForScreen()
     }
 
-    private fun buildWizardWelcome(column: LinearLayout): () -> Unit {
+    private fun finishOnboarding() {
+        PailaTheme.setOnboardingCompleted(this)
+        wizardOpenedFromSettings = false
+        showScreen(Screen.FACE)
+    }
+
+    private fun buildWizardHello(column: LinearLayout): () -> Unit {
         column.addView(PailaHaloView(this).apply { palette = this@MainActivity.palette }, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = ui.dp(20)
+            bottomMargin = ui.dp(16)
         })
         wizardHeader(
             column,
-            tr("Willkommen bei PAILA", "Welcome to PAILA"),
+            tr("Hallo, ich bin PAILA", "Hello, I'm PAILA"),
             tr(
-                "Schön, dass du da bist! Ich bin PAILA, deine persönliche Assistentin. Ich wohne auf diesem " +
-                    "eigenen Telefon, das nur für mich da ist — dein privates Handy bleibt unberührt. " +
-                    "Heikle Schritte mache ich nie ohne dein OK.",
-                "Lovely to meet you! I'm PAILA, your personal assistant. I live on this dedicated phone " +
-                    "that's just for me — your own phone stays untouched. I never take sensitive steps without your OK."
+                "Ich wohne auf diesem eigenen Gerät, das nur für mich da ist — dein persönliches Handy bleibt unberührt. Heikles mache ich nie ohne dein OK.",
+                "I live on this dedicated device that's just for me — your own phone stays untouched. I never do anything sensitive without your OK."
             )
         )
 
@@ -726,33 +938,22 @@ class MainActivity : Activity() {
         })
         card.addView(ui.sectionLabel(tr("Aussehen", "Look")))
         card.addView(themeChoiceRow(longLabels = true))
-        card.addView(ui.text(
-            tr(
-                "Papier-Modus ist ruhig und kontrastreich — ideal für E-Ink-Geräte wie Boox und für Tageslicht.",
-                "Paper mode is calm and high-contrast — ideal for E-Ink devices like Boox and for daylight."
-            ),
-            14f,
-            palette.textMuted
-        ))
         column.addView(card)
 
-        wizardNav(column, ui.pill(tr("Weiter →", "Next →"), PillStyle.PRIMARY) { goToWizardStep(2) })
+        wizardNav(column, ui.pill(tr("Passt so →", "Looks good →"), PillStyle.PRIMARY) { goToWizardStep(2) })
         return {}
     }
 
     private fun buildWizardSenses(column: LinearLayout): () -> Unit {
         wizardHeader(
             column,
-            tr("Sinne verbinden", "Connect my senses"),
+            tr("Meine Sinne", "My senses"),
             tr(
-                "Damit ich dir wirklich helfen kann, brauche ich ein paar Zugänge. Alles bleibt auf diesem " +
-                    "Telefon, und für Heikles frage ich dich immer zuerst.",
-                "To truly help you I need a few kinds of access. Everything stays on this phone, " +
-                    "and I always ask you first before anything sensitive."
+                "Damit ich dir helfen kann, brauche ich ein paar Zugänge. Alles bleibt hier auf meinem Gerät.",
+                "To help you I need a few kinds of access. Everything stays right here on my device."
             )
         )
         if (deviceOwnerController.isDeviceOwner() && deviceOwnerController.missingRuntimePermissions().isNotEmpty()) {
-            // Device Owner can grant runtime permissions itself; idempotent with the provisioning-time apply.
             deviceOwnerController.applyManagedPolicies()
         }
         val checklist = LinearLayout(this).apply {
@@ -771,6 +972,237 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildWizardBrain(column: LinearLayout): () -> Unit {
+        wizardHeader(
+            column,
+            tr("Mein Gehirn", "My brain"),
+            tr(
+                "Ich prüfe kurz, ob mein Gehirn wach und bereit ist.",
+                "I'm checking if my brain is awake and ready."
+            )
+        )
+
+        val statusView = ui.text("", 17f, bold = true)
+        val detailView = ui.text("", 14f, palette.textMuted)
+        val installBtn = ui.pill(tr("Gehirn einrichten", "Install brain"), PillStyle.PRIMARY) {
+            copyBootstrapCommand()
+            SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)
+        }
+        val keyToggle = ui.text(tr("Ich habe einen Gemini-Schlüssel", "I have a Gemini key"), 14f, palette.accent, bold = true).apply {
+            setPadding(0, ui.dp(8), 0, ui.dp(6))
+            setOnClickListener {
+                wizardKeyInputVisible = !wizardKeyInputVisible
+                refreshCurrentScreen()
+            }
+        }
+        val keyInput = styledInput(tr("Gemini-Schlüssel einfügen…", "Paste Gemini key…"), singleLine = true)
+        lateinit var keySaveBtn: Button
+        keySaveBtn = ui.pill(tr("Schlüssel speichern", "Save key"), PillStyle.SECONDARY) {
+            saveGeminiApiKey(keyInput, keySaveBtn)
+        }
+        val keyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(keyInput, ui.blockParams(bottomMarginDp = 8))
+            addView(keySaveBtn)
+        }
+
+        column.addView(ui.card().apply {
+            addView(statusView, ui.blockParams(bottomMarginDp = 6))
+            addView(detailView, ui.blockParams(bottomMarginDp = 12))
+            addView(installBtn, ui.blockParams(bottomMarginDp = 8))
+            addView(keyToggle)
+            addView(keyBox)
+        })
+
+        val nextBtn = ui.pill(tr("Weiter →", "Next →"), PillStyle.PRIMARY) { goToWizardStep(4) }
+        wizardNav(column, nextBtn)
+
+        return {
+            val setup = cachedSetupStatus
+            val ready = setup?.reachable == true && (setup.agyLoggedIn || setup.llmConfigured)
+            val reachableOnly = setup?.reachable == true && !ready
+            when {
+                setup == null -> {
+                    statusView.update(tr("⏳  Prüfe Verbindung…", "⏳  Checking…"))
+                    statusView.setTextColor(palette.textPrimary)
+                    detailView.update(tr("Einen kurzen Moment.", "Just a moment."))
+                    installBtn.visibility = View.GONE
+                }
+                ready -> {
+                    statusView.update(tr("✓  Mein Gehirn ist wach und bereit.", "✓  My brain is awake and ready."))
+                    statusView.setTextColor(palette.live)
+                    detailView.update(tr("Du kannst direkt weitermachen.", "You're all set to continue."))
+                    installBtn.visibility = View.GONE
+                }
+                reachableOnly -> {
+                    statusView.update(tr("•  Fast fertig — noch anmelden.", "•  Almost ready — sign in once."))
+                    statusView.setTextColor(palette.amber)
+                    detailView.update(tr("Melde dich kurz an oder nutze deinen Gemini-Schlüssel.", "Sign in once or add your Gemini key below."))
+                    installBtn.visibility = View.VISIBLE
+                    installBtn.update(tr("Anmeldung öffnen", "Open sign-in"))
+                }
+                else -> {
+                    statusView.update(tr("•  Mein Gehirn schläft noch.", "•  My brain is still asleep."))
+                    statusView.setTextColor(palette.amber)
+                    detailView.update(tr("Tippe auf „Gehirn einrichten“ — ich kopiere alles Nötige und öffne die Einrichtung.", "Tap “Install brain” — I'll copy the setup command and open the installer."))
+                    installBtn.visibility = View.VISIBLE
+                    installBtn.update(tr("Gehirn einrichten", "Install brain"))
+                }
+            }
+            keyBox.visibility = if (wizardKeyInputVisible) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun buildWizardPairPhone(column: LinearLayout): () -> Unit {
+        wizardHeader(
+            column,
+            tr("Mit deinem Handy verbinden", "Connect with your phone"),
+            tr(
+                "Scanne den QR-Code mit deinem privaten Handy und tippe in Telegram auf „Starten“.",
+                "Scan the QR code with your personal phone and tap “Start” in Telegram."
+            )
+        )
+
+        val statusView = ui.text("", 17f, bold = true).apply { gravity = Gravity.CENTER_HORIZONTAL }
+        val qrView = QrView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ui.dp(220), ui.dp(220)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = ui.dp(10)
+                bottomMargin = ui.dp(12)
+            }
+        }
+        val codeView = ui.text("", 36f, palette.textPrimary, bold = true).apply {
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.CENTER_HORIZONTAL
+            letterSpacing = 0.18f
+            visibility = View.GONE
+        }
+        val copyLinkBtn = ui.pill(tr("Link kopieren", "Copy link"), PillStyle.SECONDARY) {
+            val link = cachedSetupStatus?.telegramPairingUrl.orEmpty()
+            if (link.isNotBlank()) {
+                copySensitiveClip("PAILA Telegram link", link)
+                toast(tr("Link kopiert.", "Link copied."))
+            }
+        }.apply { visibility = View.GONE }
+
+        // Clipboard auto-detection banner for @BotFather token
+        val clipboardPromptView = ui.text(
+            tr("Ich habe einen Bot-Schlüssel in deiner Zwischenablage gefunden — verwenden?", "I found a bot key in your clipboard — use it?"),
+            15f,
+            palette.textPrimary,
+            bold = true
+        )
+        lateinit var useClipboardBtn: Button
+        useClipboardBtn = ui.pill(tr("Ja, verwenden", "Yes, use it"), PillStyle.PRIMARY) {
+            val tok = detectedClipboardBotToken ?: return@pill
+            applyBotToken(tok, useClipboardBtn)
+        }
+        val dismissClipboardBtn = ui.pill(tr("Ignorieren", "Ignore"), PillStyle.QUIET) {
+            dismissedClipboardBotToken = detectedClipboardBotToken
+            detectedClipboardBotToken = null
+            refreshCurrentScreen()
+        }
+        val clipboardCard = ui.card(borderColor = palette.accent).apply {
+            visibility = View.GONE
+            addView(clipboardPromptView, ui.blockParams(bottomMarginDp = 10))
+            addView(ui.row(useClipboardBtn, dismissClipboardBtn).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
+            })
+        }
+
+        val createBotBtn = ui.pill(tr("Telegram-Bot erstellen", "Create Telegram bot"), PillStyle.PRIMARY) {
+            SetupCompanionHelper.openUrl(this@MainActivity, "https://t.me/BotFather")
+        }
+        val manualTokenInput = styledInput(tr("Oder Bot-Schlüssel hier einfügen…", "Or paste bot key here…"), singleLine = true)
+        lateinit var manualSaveBtn: Button
+        manualSaveBtn = ui.pill(tr("Speichern", "Save"), PillStyle.SECONDARY) {
+            saveTelegramToken(manualTokenInput, manualSaveBtn)
+        }
+        val botSetupBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(createBotBtn, ui.blockParams(bottomMarginDp = 12))
+            addView(manualTokenInput, ui.blockParams(bottomMarginDp = 8))
+            addView(manualSaveBtn)
+        }
+
+        column.addView(clipboardCard)
+        column.addView(ui.card().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(statusView, ui.blockParams(bottomMarginDp = 8))
+            addView(qrView)
+            addView(codeView, ui.blockParams(bottomMarginDp = 10))
+            addView(copyLinkBtn, ui.blockParams(bottomMarginDp = 8))
+            addView(botSetupBox)
+        })
+
+        val doneBtn = ui.pill(tr("Fertig — Live-Ansicht öffnen", "Done — open live view"), PillStyle.PRIMARY) {
+            finishOnboarding()
+        }
+        val laterBtn = ui.pill(tr("Später verbinden", "Connect later"), PillStyle.QUIET) {
+            finishOnboarding()
+        }
+        wizardNav(column, doneBtn)
+        column.addView(laterBtn, ui.blockParams(topMarginDp = 6))
+
+        return {
+            val setup = cachedSetupStatus
+            val clipToken = detectedClipboardBotToken
+            clipboardCard.visibility = if (clipToken != null && setup?.telegramPaired != true) View.VISIBLE else View.GONE
+
+            when {
+                setup == null -> {
+                    statusView.update(tr("⏳  Prüfe Verbindung…", "⏳  Checking…"))
+                    statusView.setTextColor(palette.textPrimary)
+                    qrView.data = ""
+                    codeView.visibility = View.GONE
+                    copyLinkBtn.visibility = View.GONE
+                    botSetupBox.visibility = View.GONE
+                }
+                !setup.reachable -> {
+                    statusView.update(tr("Mein Gehirn schläft gerade.", "My brain is asleep right now."))
+                    statusView.setTextColor(palette.amber)
+                    qrView.data = ""
+                    codeView.visibility = View.GONE
+                    copyLinkBtn.visibility = View.GONE
+                    botSetupBox.visibility = View.GONE
+                }
+                setup.telegramPaired -> {
+                    statusView.update(tr("✓  Wir sind verbunden!", "✓  We're connected!"))
+                    statusView.setTextColor(palette.live)
+                    qrView.data = ""
+                    codeView.visibility = View.GONE
+                    copyLinkBtn.visibility = View.GONE
+                    botSetupBox.visibility = View.GONE
+                    laterBtn.visibility = View.GONE
+                }
+                setup.telegramConfigured -> {
+                    statusView.update(tr("Mit deinem Handy scannen:", "Scan with your phone:"))
+                    statusView.setTextColor(palette.textPrimary)
+                    qrView.data = setup.telegramPairingUrl
+                    if (setup.telegramPairingCode.isNotBlank()) {
+                        codeView.visibility = View.VISIBLE
+                        codeView.update(setup.telegramPairingCode)
+                    } else {
+                        codeView.visibility = View.GONE
+                    }
+                    copyLinkBtn.visibility = if (setup.telegramPairingUrl.isNotBlank()) View.VISIBLE else View.GONE
+                    botSetupBox.visibility = View.GONE
+                    laterBtn.visibility = View.VISIBLE
+                }
+                else -> {
+                    statusView.update(tr("Erstelle kurz einen eigenen Bot für PAILA.", "Create a quick private bot for PAILA."))
+                    statusView.setTextColor(palette.textPrimary)
+                    qrView.data = ""
+                    codeView.visibility = View.GONE
+                    copyLinkBtn.visibility = View.GONE
+                    botSetupBox.visibility = View.VISIBLE
+                    laterBtn.visibility = View.VISIBLE
+                }
+            }
+        }
+    }
+
     private fun readinessItems(): List<CheckItem> {
         val isDeviceOwner = deviceOwnerController.isDeviceOwner()
         val total = deviceOwnerController.applicableRuntimePermissions().size
@@ -780,13 +1212,11 @@ class MainActivity : Activity() {
             CheckItem(
                 done = isDeviceOwner,
                 optional = true,
-                title = tr("Eigenes PAILA-Telefon (Device Owner)", "Dedicated PAILA phone (Device Owner)"),
+                title = tr("Eigenes PAILA-Gerät", "Dedicated PAILA device"),
                 explanation = if (isDeviceOwner) {
-                    tr("Perfekt — ich verwalte dieses Telefon selbst und habe mir das Nötige schon eingerichtet.",
-                        "Perfect — I manage this phone myself and already set up what I need.")
+                    tr("Ich verwalte dieses Gerät selbst und habe das Nötige eingerichtet.", "I manage this device myself and set up what I need.")
                 } else {
-                    tr("Optional: Mit der QR-Einrichtung nach dem Zurücksetzen richte ich mich ganz allein ein. Es geht auch ohne.",
-                        "Optional: with QR setup after a factory reset I configure everything myself. It works without, too.")
+                    tr("Optional: Mit der QR-Einrichtung richte ich mich komplett selbst ein.", "Optional: with QR setup I configure everything myself.")
                 },
                 actionLabel = null,
                 action = null
@@ -795,18 +1225,16 @@ class MainActivity : Activity() {
                 done = isNotificationAccessGranted(),
                 optional = false,
                 title = tr("Benachrichtigungen", "Notifications"),
-                explanation = tr("Damit ich Nachrichten sehe und auf deinen Wunsch antworten kann.",
-                    "So I can see messages and reply when you want me to."),
-                actionLabel = tr("Zugriff erlauben", "Allow access"),
+                explanation = tr("Damit ich Nachrichten sehe und auf deinen Wunsch antworten kann.", "So I can see messages and reply when you ask."),
+                actionLabel = tr("Erlauben", "Allow"),
                 action = { openSystemSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) }
             ),
             CheckItem(
                 done = isAccessibilityEnabled(),
                 optional = false,
                 title = tr("Bedienhilfe", "Accessibility helper"),
-                explanation = tr("Damit ich Apps für dich bedienen kann — heikle Apps nur mit deinem OK.",
-                    "So I can operate apps for you — sensitive apps only with your OK."),
-                actionLabel = tr("Bedienhilfe aktivieren", "Turn on helper"),
+                explanation = tr("Damit ich Apps für dich bedienen kann — Heikles nur mit deinem OK.", "So I can use apps for you — sensitive actions only with your OK."),
+                actionLabel = tr("Aktivieren", "Enable"),
                 action = { openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS) }
             ),
             CheckItem(
@@ -814,12 +1242,10 @@ class MainActivity : Activity() {
                 optional = false,
                 title = tr("Telefon, SMS, Standort, Kamera & Mikrofon", "Phone, SMS, location, camera & mic"),
                 explanation = when {
-                    missing.isEmpty() && isDeviceOwner ->
-                        tr("Automatisch erteilt ($granted/$total).", "Granted automatically ($granted/$total).")
                     missing.isEmpty() -> tr("Alles erlaubt ($granted/$total).", "All allowed ($granted/$total).")
                     else -> tr("Noch ${missing.size} von $total offen.", "${missing.size} of $total still open.")
                 },
-                actionLabel = if (isDeviceOwner) tr("Automatisch erteilen", "Grant automatically") else tr("Erlauben", "Allow"),
+                actionLabel = tr("Alle erlauben", "Allow all"),
                 action = {
                     if (isDeviceOwner) {
                         deviceOwnerController.applyManagedPolicies()
@@ -860,43 +1286,18 @@ class MainActivity : Activity() {
         return card
     }
 
-    private fun buildWizardHello(column: LinearLayout): () -> Unit {
-        column.addView(PailaHaloView(this).apply { palette = this@MainActivity.palette }, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            bottomMargin = ui.dp(20)
-        })
-        wizardHeader(
-            column,
-            tr("Sag Hallo & los geht's", "Say hi & let's go"),
-            tr(
-                "Tippe auf „Hallo PAILA testen“ und hör mir kurz zu. Danach zeige ich dir meine ruhige Live-Ansicht — " +
-                    "dort siehst du, was ich tue, und kannst mich jederzeit pausieren.",
-                "Tap “Test hello PAILA” and listen for a moment. Then I'll show you my calm live view — " +
-                    "where you can see what I'm doing and pause me any time."
-            )
-        )
-        column.addView(ui.pill(tr("Hallo PAILA testen", "Test hello PAILA"), PillStyle.SECONDARY) { sayHello() }, ui.blockParams(bottomMarginDp = 12))
-        wizardNav(column, ui.pill(tr("Fertig — Live-Ansicht öffnen", "Done — open live view"), PillStyle.PRIMARY) {
-            PailaTheme.setOnboardingCompleted(this)
-            wizardOpenedFromSettings = false
-            showScreen(Screen.FACE)
-        })
-        return {}
-    }
-
     // ---------------------------------------------------------------------------------------
-    // Mode 3 — Settings & Developer sheet
+    // Zone 3a — Everyday Settings (clean, boss-friendly)
     // ---------------------------------------------------------------------------------------
 
     private fun buildSettings(column: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
         column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = ui.dp(16)
+            bottomMargin = ui.dp(14)
         })
-        column.addView(ui.text(tr("⚙ Einstellungen & Technik", "⚙ Settings & tech"), 24f, bold = true), ui.blockParams(bottomMarginDp = 16))
+        column.addView(ui.text(tr("Einstellungen", "Settings"), 24f, bold = true), ui.blockParams(bottomMarginDp = 14))
 
+        // Look & Language
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Aussehen", "Look")))
             addView(themeChoiceRow(longLabels = false))
@@ -908,10 +1309,170 @@ class MainActivity : Activity() {
                 PailaTheme.setLanguagePreference(this@MainActivity, it)
                 render()
             })
-            addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) { openWizard(fromSettings = true) })
         })
 
-        val ownerStatus = ui.text("", 15f, palette.textMuted)
+        // Personal phone pairing
+        val phonePairStatus = ui.text("", 16f, bold = true)
+        val phonePairBtn = ui.pill(tr("Neu verbinden", "Re-pair phone"), PillStyle.SECONDARY) {
+            openWizard(fromSettings = true, step = 4)
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Dein persönliches Handy", "Your personal phone")))
+            addView(phonePairStatus, ui.blockParams(bottomMarginDp = 12))
+            addView(phonePairBtn)
+        })
+
+        // Senses summary
+        val senseStatus = ui.text("", 15f, palette.textMuted)
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("PAILAs Zugänge", "PAILA's access")))
+            addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) {
+                openWizard(fromSettings = true, step = 1)
+            })
+        })
+
+        // Get help (support tunnel)
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Hilfe holen", "Get help")))
+            addView(ui.text(
+                tr("Startet eine sichere Fernhilfe-Verbindung für Support.", "Starts a secure remote support connection."),
+                14f,
+                palette.textMuted
+            ), ui.blockParams(bottomMarginDp = 10))
+            addView(ui.pill(tr("Fernhilfe starten", "Start remote help"), PillStyle.SECONDARY) {
+                if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
+                    toast(tr("Fernhilfe-App ist nicht installiert.", "Remote help app is not installed."))
+                }
+            })
+        })
+
+        // Optional Developer button when already unlocked + 7-tap version footer
+        val devOpenBtn = ui.pill(tr("Entwickler-Bereich öffnen", "Open Developer drawer"), PillStyle.QUIET) {
+            showScreen(Screen.DEVELOPER)
+        }.apply {
+            visibility = if (PailaTheme.isDeveloperUnlocked(this@MainActivity)) View.VISIBLE else View.GONE
+        }
+        column.addView(devOpenBtn, ui.blockParams(bottomMarginDp = 8))
+
+        val versionLabel = ui.text(appVersionString(), 13f, palette.textMuted).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+            setOnClickListener { handleVersionTap(devOpenBtn) }
+        }
+        column.addView(versionLabel)
+
+        return {
+            val setup = cachedSetupStatus
+            when {
+                setup == null -> {
+                    phonePairStatus.update(tr("⏳  Prüfe Verbindung…", "⏳  Checking…"))
+                    phonePairStatus.setTextColor(palette.textMuted)
+                }
+                setup.telegramPaired -> {
+                    phonePairStatus.update(tr("✓  Mit deinem Handy verbunden", "✓  Connected to your phone"))
+                    phonePairStatus.setTextColor(palette.live)
+                    phonePairBtn.update(tr("Neu verbinden", "Re-pair"))
+                }
+                else -> {
+                    phonePairStatus.update(tr("•  Noch nicht verbunden", "•  Not connected yet"))
+                    phonePairStatus.setTextColor(palette.amber)
+                    phonePairBtn.update(tr("Jetzt verbinden", "Connect now"))
+                }
+            }
+
+            val yes = "✓"
+            val no = "•"
+            val missingPerms = deviceOwnerController.missingRuntimePermissions().size
+            senseStatus.update(
+                listOf(
+                    (if (isNotificationAccessGranted()) yes else no) + "  " + tr("Benachrichtigungen", "Notifications"),
+                    (if (isAccessibilityEnabled()) yes else no) + "  " + tr("Bedienhilfe", "Accessibility helper"),
+                    (if (missingPerms == 0) yes else no) + "  " + tr("Telefon, Kamera & Mikrofon", "Phone, camera & mic"),
+                    (if (SetupCompanionHelper.hasTtsEngine(this)) yes else no) + "  " + tr("Stimme", "Voice")
+                ).joinToString("\n")
+            )
+            devOpenBtn.visibility = if (PailaTheme.isDeveloperUnlocked(this)) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun handleVersionTap(devOpenBtn: Button) {
+        if (PailaTheme.isDeveloperUnlocked(this)) {
+            showScreen(Screen.DEVELOPER)
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastVersionTapMs > 2_500L) versionTapCount = 0
+        lastVersionTapMs = now
+        versionTapCount += 1
+        if (versionTapCount >= DEV_UNLOCK_TAPS) {
+            versionTapCount = 0
+            PailaTheme.setDeveloperUnlocked(this, true)
+            devOpenBtn.visibility = View.VISIBLE
+            toast(tr("Entwickler-Bereich freigeschaltet.", "Developer drawer unlocked."))
+            showScreen(Screen.DEVELOPER)
+        } else if (versionTapCount >= 4) {
+            val left = DEV_UNLOCK_TAPS - versionTapCount
+            toast(tr("Noch ${left}x tippen für Entwickler-Bereich.", "$left more taps for Developer drawer."))
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Zone 3b — Hidden Developer Drawer (concierge / power user)
+    // ---------------------------------------------------------------------------------------
+
+    private fun buildDeveloper(column: LinearLayout): () -> Unit {
+        val back = ui.pill(tr("← Einstellungen", "← Settings"), PillStyle.SECONDARY) { showScreen(Screen.SETTINGS) }
+        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = ui.dp(14)
+        })
+        column.addView(ui.text(tr("Entwickler-Bereich", "Developer drawer"), 24f, bold = true), ui.blockParams(bottomMarginDp = 14))
+
+        val endpoint = ui.text("", 14f, palette.textPrimary).apply { setTextIsSelectable(true) }
+        val assistantStatusView = ui.text("", 14f, palette.textMuted)
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel("Bridge & Brain"))
+            addView(endpoint, ui.blockParams(bottomMarginDp = 8))
+            addView(assistantStatusView, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Bootstrap-Befehl kopieren", "Copy bootstrap command"), PillStyle.SECONDARY) {
+                copyBootstrapCommand()
+            }, ui.blockParams(bottomMarginDp = 8))
+            addView(ui.pill(tr("Termux / agy öffnen", "Open Termux / agy"), PillStyle.SECONDARY) {
+                if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
+                    toast(tr("Termux ist noch nicht installiert.", "Termux is not installed yet."))
+                }
+            }, ui.blockParams(bottomMarginDp = 8))
+            addView(ui.pill(tr("Bridge-Token kopieren", "Copy Bridge Token"), PillStyle.SECONDARY) {
+                copyPrefToken(PailaBridgeService.KEY_BRIDGE_TOKEN, "Bridge token")
+            }, ui.blockParams(bottomMarginDp = 8))
+            addView(ui.pill(tr("Owner-Token kopieren", "Copy Owner Token"), PillStyle.SECONDARY) {
+                copyPrefToken(PailaBridgeService.KEY_OWNER_TOKEN, "Owner token")
+            })
+        })
+
+        // Gemini API Key + Telegram raw token
+        val geminiKeyInput = styledInput(tr("Gemini API-Key…", "Gemini API key…"), singleLine = true)
+        lateinit var geminiSaveButton: Button
+        geminiSaveButton = ui.pill(tr("API-Key speichern", "Save API Key"), PillStyle.SECONDARY) {
+            saveGeminiApiKey(geminiKeyInput, geminiSaveButton)
+        }
+        val telegramStatusView = ui.text("", 14f, palette.textPrimary)
+        val telegramTokenInput = styledInput(tr("@BotFather Token…", "@BotFather token…"), singleLine = true)
+        lateinit var telegramSaveButton: Button
+        telegramSaveButton = ui.pill(tr("Telegram speichern", "Save Telegram"), PillStyle.PRIMARY) {
+            saveTelegramToken(telegramTokenInput, telegramSaveButton)
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel("Gemini API & Telegram"))
+            addView(geminiKeyInput, ui.blockParams(bottomMarginDp = 8))
+            addView(geminiSaveButton, ui.blockParams(bottomMarginDp = 14))
+            addView(telegramStatusView, ui.blockParams(bottomMarginDp = 8))
+            addView(telegramTokenInput, ui.blockParams(bottomMarginDp = 8))
+            addView(telegramSaveButton)
+        })
+
+        // Device Owner & Kiosk controls
+        val ownerStatus = ui.text("", 14f, palette.textMuted)
         val kioskButton = ui.pill("", PillStyle.SECONDARY) { toggleKioskLockTask() }
         val policyButton = ui.pill(tr("Device-Owner-Richtlinien anwenden", "Apply Device-Owner policies"), PillStyle.SECONDARY) {
             applyDeviceOwnerPolicies()
@@ -922,112 +1483,44 @@ class MainActivity : Activity() {
         }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel("Device Owner"))
-            addView(ownerStatus, ui.blockParams(bottomMarginDp = 12))
-            addView(kioskButton, ui.blockParams(bottomMarginDp = 10))
-            addView(policyButton, ui.blockParams(bottomMarginDp = 10))
-            addView(releaseButton)
-        })
-
-        val senseStatus = ui.text("", 15f, palette.textMuted)
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Sinne & Berechtigungen", "Senses & permissions")))
-            addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
-            addView(ui.pill(tr("Benachrichtigungszugriff", "Notification access"), PillStyle.SECONDARY) {
-                openSystemSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-            }, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.pill(tr("Bedienungshilfen", "Accessibility settings"), PillStyle.SECONDARY) {
-                openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
-            })
-        })
-
-        val endpoint = ui.text("", 15f, palette.textPrimary).apply { setTextIsSelectable(true) }
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Technik", "Developer")))
-            addView(endpoint, ui.blockParams(bottomMarginDp = 12))
-            addView(ui.pill(tr("Bridge-Token kopieren", "Copy Bridge Token"), PillStyle.SECONDARY) {
-                copyPrefToken(PailaBridgeService.KEY_BRIDGE_TOKEN, "Bridge token")
-            }, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.pill(tr("Owner-Token kopieren", "Copy Owner Token"), PillStyle.SECONDARY) {
-                copyPrefToken(PailaBridgeService.KEY_OWNER_TOKEN, "Owner token")
-            })
-        })
-
-        val assistantStatusView = ui.text("", 15f, palette.textMuted)
-        val telegramStatusView = ui.text("", 15f, palette.textPrimary)
-        val telegramTokenInput = styledInput(
-            tr("@BotFather Token einfügen…", "Paste @BotFather token…"),
-            minLinesCount = 1,
-            maxLinesCount = 1,
-            singleLine = true
-        )
-        lateinit var telegramSaveButton: Button
-        telegramSaveButton = ui.pill(tr("Telegram speichern", "Save Telegram"), PillStyle.PRIMARY) {
-            saveTelegramToken(telegramTokenInput, telegramSaveButton)
-        }
-        val telegramCopyLinkButton = ui.pill(tr("Kopplungs-Link kopieren", "Copy pairing link"), PillStyle.SECONDARY) {
-            val link = cachedSetupStatus?.telegramPairingUrl.orEmpty()
-            if (link.isNotBlank()) {
-                copySensitiveClip("PAILA Telegram link", link)
-                toast(tr("Kopplungs-Link kopiert.", "Pairing link copied."))
-            }
-        }
-        val geminiKeyInput = styledInput(
-            tr("Gemini API-Key (optional, ohne agy)…", "Gemini API key (optional, no agy)…"),
-            minLinesCount = 1,
-            maxLinesCount = 1,
-            singleLine = true
-        )
-        lateinit var geminiSaveButton: Button
-        geminiSaveButton = ui.pill(tr("API-Key speichern", "Save API Key"), PillStyle.SECONDARY) {
-            saveGeminiApiKey(geminiKeyInput, geminiSaveButton)
-        }
-        val supportStatusView = ui.text("", 14f, palette.textMuted)
-
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Assistent, Telegram & Support", "Assistant, Telegram & support")))
-            addView(assistantStatusView, ui.blockParams(bottomMarginDp = 12))
-            addView(ui.pill(tr("Bootstrap-Befehl kopieren", "Copy bootstrap command"), PillStyle.SECONDARY) {
-                copyBootstrapCommand()
-            }, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.pill(tr("Termux / agy öffnen", "Open Termux / agy"), PillStyle.SECONDARY) {
-                if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
-                    toast(tr("Termux ist noch nicht installiert.", "Termux is not installed yet."))
-                }
-            }, ui.blockParams(bottomMarginDp = 14))
-
-            addView(ui.sectionLabel(tr("KI-Backend (ohne agy)", "AI backend (no agy)")))
-            addView(geminiKeyInput, ui.blockParams(bottomMarginDp = 10))
-            addView(geminiSaveButton, ui.blockParams(bottomMarginDp = 14))
-
-            addView(ui.sectionLabel("Telegram Bot"))
-            addView(telegramStatusView, ui.blockParams(bottomMarginDp = 10))
-            addView(telegramCopyLinkButton, ui.blockParams(bottomMarginDp = 10))
-            addView(telegramTokenInput, ui.blockParams(bottomMarginDp = 10))
-            addView(telegramSaveButton, ui.blockParams(bottomMarginDp = 14))
-
-            addView(ui.sectionLabel(tr("Fernwartung (Support-Tunnel)", "Remote support (Support tunnel)")))
-            addView(supportStatusView, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.pill(tr("Support-Tunnel starten", "Start support tunnel"), PillStyle.SECONDARY) {
-                if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
-                    toast(tr("Support-Tunnel (ch.heuscher.adbtunnel) ist nicht installiert.", "Support tunnel (ch.heuscher.adbtunnel) is not installed."))
-                }
+            addView(ownerStatus, ui.blockParams(bottomMarginDp = 10))
+            addView(kioskButton, ui.blockParams(bottomMarginDp = 8))
+            addView(policyButton, ui.blockParams(bottomMarginDp = 8))
+            addView(releaseButton, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Entwickler-Bereich wieder ausblenden", "Hide Developer drawer"), PillStyle.QUIET) {
+                PailaTheme.setDeveloperUnlocked(this@MainActivity, false)
+                showScreen(Screen.SETTINGS)
             })
         })
 
         return {
             val snap = readSnapshot()
-            ownerStatus.update(
-                if (snap.isDeviceOwner) {
-                    tr("Aktiv — PAILA verwaltet dieses Telefon.", "Active — PAILA manages this phone.")
-                } else {
-                    tr("Nicht eingerichtet. Lock-Task und Richtlinien brauchen die QR-Einrichtung.",
-                        "Not provisioned. Lock-Task and policies need QR setup.")
+            val setup = cachedSetupStatus
+            endpoint.update("MCP: " + if (snap.port > 0) "http://127.0.0.1:${snap.port}/mcp" else "starting…")
+            val yes = "✓"
+            val no = "✗"
+            assistantStatusView.update(
+                listOf(
+                    "Termux: " + (if (SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX)) yes else no) +
+                        "  ·  Boot: " + (if (SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX_BOOT)) yes else no),
+                    "Brain (127.0.0.1:8780): " + (if (setup?.reachable == true) yes else no),
+                    "agy CLI: " + (if (setup?.agyInstalled == true) yes else no) +
+                        "  ·  Login: " + (if (setup?.agyLoggedIn == true) yes else no),
+                    "Gemini API: " + (if (setup?.llmConfigured == true) yes else no) +
+                        if (!setup?.runnerActive.isNullOrBlank()) "  ·  Active: ${setup?.runnerActive}" else ""
+                ).joinToString("\n")
+            )
+            telegramStatusView.update(
+                when {
+                    setup == null -> "Telegram: checking…"
+                    !setup.reachable -> "Telegram: brain unreachable"
+                    setup.telegramPaired -> "Telegram: paired ✓"
+                    setup.telegramConfigured -> "Telegram: configured (code ${setup.telegramPairingCode})"
+                    else -> "Telegram: not configured"
                 }
             )
-            kioskButton.update(
-                if (snap.kioskRequested) tr("Live-Vollbild (Lock-Task) beenden", "Exit Live-Face Lock-Task")
-                else tr("Live-Vollbild (Lock-Task) starten", "Enter Live-Face Lock-Task")
-            )
+            ownerStatus.update(if (snap.isDeviceOwner) "Device Owner: active ✓" else "Device Owner: not provisioned")
+            kioskButton.update(if (snap.kioskRequested) tr("Lock-Task beenden", "Exit Lock-Task") else tr("Lock-Task starten", "Enter Lock-Task"))
             ui.setPillEnabled(kioskButton, snap.isDeviceOwner)
             ui.setPillEnabled(policyButton, snap.isDeviceOwner)
             ui.setPillEnabled(releaseButton, snap.isDeviceOwner)
@@ -1035,67 +1528,6 @@ class MainActivity : Activity() {
                 releaseArmed = false
                 releaseButton.update(tr("Device Owner freigeben", "Release Device Owner"))
             }
-
-            val on = tr("verbunden", "connected")
-            val off = tr("nicht aktiv", "not enabled")
-            senseStatus.update(
-                tr("Benachrichtigungen: ", "Notifications: ") + (if (isNotificationAccessGranted()) on else off) + "\n" +
-                    tr("Bedienhilfe: ", "Accessibility: ") + (if (isAccessibilityEnabled()) on else off)
-            )
-            endpoint.update(
-                "Endpoint: " + if (snap.port > 0) "http://127.0.0.1:${snap.port}/mcp" else tr("startet …", "starting …")
-            )
-
-            val hasTts = SetupCompanionHelper.hasTtsEngine(this)
-            val hasTermux = SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX)
-            val hasTermuxBoot = SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX_BOOT)
-            val hasSupportTunnel = SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_ADB_TUNNEL)
-            val setup = cachedSetupStatus
-            val yes = "✓"
-            val no = "✗"
-            val brainOk = setup?.reachable == true
-            assistantStatusView.update(
-                listOf(
-                    tr("Offline-Stimme (TTS): ", "Offline voice (TTS): ") + (if (hasTts) yes else no),
-                    "Termux: " + (if (hasTermux) yes else no) + "  ·  Termux:Boot: " + (if (hasTermuxBoot) yes else no),
-                    tr("Brain-API (127.0.0.1:8780): ", "Brain API (127.0.0.1:8780): ") + when {
-                        setup == null -> tr("prüfe …", "checking …")
-                        brainOk -> yes
-                        else -> no
-                    },
-                    "agy CLI: " + (if (setup?.agyInstalled == true) yes else no) +
-                        "  ·  Login: " + (if (setup?.agyLoggedIn == true) yes else no),
-                    tr("API-Fallback (Gemini): ", "API fallback (Gemini): ") +
-                        (if (setup?.llmConfigured == true) yes else no) +
-                        if (!setup?.runnerActive.isNullOrBlank()) tr("  ·  Aktiv: ", "  ·  Active: ") + setup?.runnerActive else ""
-                ).joinToString("\n")
-            )
-            val pairingUrl = setup?.telegramPairingUrl.orEmpty()
-            telegramCopyLinkButton.visibility = if (pairingUrl.isNotBlank() && setup?.telegramPaired != true) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
-            telegramStatusView.update(
-                when {
-                    setup == null -> tr("Status wird geprüft…", "Checking status…")
-                    !setup.reachable -> tr("Nicht erreichbar (Brain-API starten).", "Unreachable (start Brain API).")
-                    setup.telegramPaired -> tr("Verbunden ✓", "Connected ✓")
-                    setup.telegramConfigured && pairingUrl.isNotBlank() ->
-                        tr("Link: $pairingUrl\nCode: ${setup.telegramPairingCode}", "Link: $pairingUrl\nCode: ${setup.telegramPairingCode}")
-                    setup.telegramConfigured && setup.telegramPairingCode.isNotBlank() ->
-                        tr("Kopplungscode: ${setup.telegramPairingCode}", "Pairing code: ${setup.telegramPairingCode}")
-                    setup.telegramConfigured -> tr("Eingerichtet (warte auf Kopplung).", "Configured (waiting for pairing).")
-                    else -> tr("Nicht eingerichtet.", "Not configured.")
-                }
-            )
-            supportStatusView.update(
-                if (hasSupportTunnel) {
-                    tr("Support-Tunnel installiert ✓ (ch.heuscher.adbtunnel)", "Support tunnel installed ✓ (ch.heuscher.adbtunnel)")
-                } else {
-                    tr("Nicht installiert (optional: ch.heuscher.adbtunnel).", "Not installed (optional: ch.heuscher.adbtunnel).")
-                }
-            )
         }
     }
 
@@ -1112,11 +1544,39 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------------------------------
-    // State & actions
+    // State & System Actions
     // ---------------------------------------------------------------------------------------
+
+    private fun appVersionString(): String = try {
+        val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        "PAILA ${pi.versionName ?: "0.1"}"
+    } catch (_: Exception) {
+        "PAILA"
+    }
+
+    private fun checkClipboardForBotToken() {
+        if (screen != Screen.WIZARD || wizardStep != 4) return
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+            val token = PailaHumanFormatter.extractBotFatherToken(raw)
+            if (token != null && token != dismissedClipboardBotToken) {
+                detectedClipboardBotToken = token
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private fun isPaused(): Boolean =
         PailaBridgeService.activePolicyGate?.paused ?: prefs.getBoolean(PailaBridgeService.KEY_PAUSED, false)
+
+    private fun isRunningOrderStatus(status: String): Boolean =
+        status.trim().lowercase() in setOf("running", "in_progress", "processing", "pending", "queued")
 
     private fun readSnapshot(): LiveSnapshot {
         val kioskRequested = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, PailaBridgeService.kioskModeRequested)
@@ -1176,19 +1636,17 @@ class MainActivity : Activity() {
         val nextPaused = !isPaused()
         gate?.paused = nextPaused
         prefs.edit().putBoolean(PailaBridgeService.KEY_PAUSED, nextPaused).apply()
-        toast(
+        showWhisper(
             if (nextPaused) tr("Pausiert — ich führe nichts aus.", "Paused — I won't act on anything.")
             else tr("Ich bin wieder für dich da.", "I'm back for you.")
         )
-        refreshCurrentScreen()
     }
 
     private fun applyDeviceOwnerPolicies() {
         val res = deviceOwnerController.applyManagedPolicies()
         toast(
             if (res.optBoolean("ok")) {
-                tr("Richtlinien angewendet (${res.optInt("grantedPermissionsCount")} Berechtigungen).",
-                    "Policies applied (${res.optInt("grantedPermissionsCount")} permissions granted).")
+                tr("Richtlinien angewendet (${res.optInt("grantedPermissionsCount")}).", "Policies applied (${res.optInt("grantedPermissionsCount")}).")
             } else {
                 res.optString("error", "Not a Device Owner")
             }
@@ -1205,8 +1663,7 @@ class MainActivity : Activity() {
         if (!releaseArmed) {
             releaseArmed = true
             button.update(tr("Nochmal tippen zum Freigeben", "Tap again to release"))
-            toast(tr("Tippe nochmal, um Device Owner auf diesem Gerät zu entfernen.",
-                "Tap again to remove Device Owner on this device."))
+            toast(tr("Nochmal tippen, um Device Owner zu entfernen.", "Tap again to remove Device Owner."))
             return
         }
         releaseArmed = false
@@ -1226,14 +1683,12 @@ class MainActivity : Activity() {
             deviceOwnerController.applyManagedPolicies()
         }
         if (!deviceOwnerController.isDeviceOwner() || !deviceOwnerController.isLockTaskPermitted()) {
-            toast(tr("Lock-Task braucht die Device-Owner-QR-Einrichtung.", "Lock-Task requires Device-Owner QR setup."))
+            toast(tr("Lock-Task braucht die QR-Einrichtung.", "Lock-Task requires QR setup."))
             return
         }
         val current = prefs.getBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, PailaBridgeService.kioskModeRequested)
         val next = !current
-        if (next) {
-            deviceOwnerController.applyManagedPolicies()
-        }
+        if (next) deviceOwnerController.applyManagedPolicies()
         PailaBridgeService.kioskModeRequested = next
         prefs.edit().putBoolean(DeviceOwnerController.KEY_KIOSK_REQUESTED, next).apply()
         syncLockTaskIfRequested()
@@ -1247,11 +1702,8 @@ class MainActivity : Activity() {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val inLockTask = am != null && am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
         try {
-            if (requested && !inLockTask) {
-                startLockTask()
-            } else if (!requested && inLockTask) {
-                stopLockTask()
-            }
+            if (requested && !inLockTask) startLockTask()
+            else if (!requested && inLockTask) stopLockTask()
         } catch (_: Exception) {
         }
     }
@@ -1259,7 +1711,7 @@ class MainActivity : Activity() {
     private fun copyPrefToken(key: String, label: String) {
         val token = PailaBridgeService.getOrCreateToken(prefs, key)
         copySensitiveClip(label, token)
-        toast(tr("$label kopiert.", "$label copied to clipboard."))
+        toast(tr("$label kopiert.", "$label copied."))
     }
 
     private fun copySensitiveClip(label: String, secret: String) {
@@ -1278,7 +1730,7 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------------------------------
-    // Mode 4 — Order Detail & Companion Orders / Setup helpers
+    // Order Detail & Companion API Helpers
     // ---------------------------------------------------------------------------------------
 
     private fun buildOrderDetail(column: LinearLayout): () -> Unit {
@@ -1311,11 +1763,7 @@ class MainActivity : Activity() {
         })
 
         val messagesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val replyInput = styledInput(
-            tr("Rückfrage oder Ergänzung…", "Follow-up question or note…"),
-            minLinesCount = 2,
-            maxLinesCount = 4
-        )
+        val replyInput = styledInput(tr("Rückfrage oder Ergänzung…", "Follow-up question or note…"), minLinesCount = 2, maxLinesCount = 4)
         lateinit var replyButton: Button
         replyButton = ui.pill(tr("Nachfragen", "Send follow-up"), PillStyle.PRIMARY) {
             submitOrderReply(replyInput, replyButton)
@@ -1333,7 +1781,7 @@ class MainActivity : Activity() {
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
-                summaryView.update(tr("Verbinde mit PAILA Brain…", "Connecting to PAILA Brain…"))
+                summaryView.update(tr("Einen kurzen Moment…", "Just a moment…"))
                 promptView.visibility = View.GONE
             } else {
                 val (statusLabel, statusColor) = formatOrderStatus(order.status)
@@ -1341,9 +1789,7 @@ class MainActivity : Activity() {
                 headerChip.update("$sourceLabel · $statusLabel")
                 headerChip.setTextColor(statusColor)
                 titleView.update(order.title.ifBlank { tr("Auftrag", "Order") })
-                summaryView.update(
-                    order.summary.ifBlank { tr("Wird bearbeitet…", "In progress…") }
-                )
+                summaryView.update(order.summary.ifBlank { tr("Wird bearbeitet…", "In progress…") })
                 if (order.prompt.isNotBlank() && order.prompt != order.summary) {
                     promptView.visibility = View.VISIBLE
                     promptView.update("${tr("Auftrag", "Request")}: ${order.prompt}")
@@ -1356,46 +1802,12 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderOrdersSummary(container: LinearLayout, toggleLabel: TextView) {
-        val visibleOrders = if (showAllOrders) cachedOrders else cachedOrders.take(MAX_VISIBLE_ORDERS)
-        val toggleText = when {
-            cachedOrders.size <= MAX_VISIBLE_ORDERS && !showAllOrders -> tr("Alle anzeigen", "Show all")
-            showAllOrders -> tr("Nur 3 zeigen", "Show 3")
-            else -> tr("Alle anzeigen (${cachedOrders.size})", "Show all (${cachedOrders.size})")
-        }
-        toggleLabel.update(toggleText)
-        val signature = buildString {
-            append(locale.name).append('|').append(showAllOrders).append('|')
-            visibleOrders.forEach { o ->
-                append(o.id).append(':').append(o.status).append(':').append(o.updatedAt)
-                    .append(':').append(o.title).append(':').append(o.summary).append(':').append(o.source).append('|')
-            }
-        }
-        renderIfChanged("orders", signature) {
-            container.removeAllViews()
-            if (visibleOrders.isEmpty()) {
-                container.addView(
-                    ui.text(
-                        tr("Noch keine Aufträge — schreib PAILA oben etwas.", "No orders yet — write something to PAILA above."),
-                        15f,
-                        palette.textMuted
-                    )
-                )
-                return@renderIfChanged
-            }
-            visibleOrders.forEachIndexed { index, order ->
-                val bottomGap = if (index == visibleOrders.lastIndex) 0 else 10
-                container.addView(buildOrderSummaryRow(order, bottomGap))
-            }
-        }
-    }
-
     private fun buildOrderSummaryRow(order: PailaOrder, bottomMarginDp: Int): LinearLayout {
         val strokePx = ui.dp(if (palette.animate) 1 else 2)
         val rowCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = PailaTheme.roundedBox(palette.bg, palette.cardBorder, strokePx, ui.dp(14).toFloat())
-            setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12))
+            setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10))
             layoutParams = ui.blockParams(bottomMarginDp = bottomMarginDp)
             isClickable = true
             isFocusable = true
@@ -1411,7 +1823,7 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
         }
-        val titleView = ui.text(order.title.ifBlank { tr("Auftrag", "Order") }, 16f, bold = true).apply {
+        val titleView = ui.text(order.title.ifBlank { tr("Auftrag", "Order") }, 15f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, 0, ui.dp(8), 0)
@@ -1425,14 +1837,10 @@ class MainActivity : Activity() {
         }
         rowCard.addView(header)
 
-        val sourceLabel = formatOrderSource(order.source)
-        val timeText = if (order.updatedAt > 0L) " · ${formatShortTime(order.updatedAt)}" else ""
-        rowCard.addView(ui.text("$sourceLabel$timeText", 12f, palette.textMuted), ui.blockParams(bottomMarginDp = 4))
-
         val preview = order.summary.ifBlank { order.prompt }
         if (preview.isNotBlank()) {
-            rowCard.addView(ui.text(preview, 14f, palette.textMuted).apply {
-                maxLines = 2
+            rowCard.addView(ui.text(preview, 13f, palette.textMuted).apply {
+                maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
         }
@@ -1455,7 +1863,7 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.HORIZONTAL
                     layoutParams = ui.blockParams(bottomMarginDp = if (index == steps.lastIndex) 0 else 8)
                 }
-                val icon = if (step.ok) "✓" else "✗"
+                val icon = if (step.ok) "✓" else "!"
                 val iconColor = if (step.ok) palette.live else coralColor()
                 val timeStr = if (step.ts > 0L) formatShortTime(step.ts) else "—"
                 line.addView(ui.text(icon, 15f, iconColor, bold = true).apply { minWidth = ui.dp(24) })
@@ -1463,10 +1871,7 @@ class MainActivity : Activity() {
                     minWidth = ui.dp(54)
                     setPadding(0, 0, ui.dp(8), 0)
                 })
-                line.addView(
-                    ui.text(step.label, 14f, palette.textPrimary),
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                )
+                line.addView(ui.text(step.label, 14f, palette.textPrimary), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 container.addView(line)
             }
         }
@@ -1529,7 +1934,7 @@ class MainActivity : Activity() {
     private fun submitOrder(rawText: String, source: String, inputToClear: EditText?, sendButton: Button?) {
         val text = rawText.trim()
         if (text.isEmpty()) {
-            toast(tr("Bitte zuerst etwas eingeben.", "Please enter a request first."))
+            showWhisper(tr("Bitte zuerst etwas eingeben.", "Please enter a request first."))
             return
         }
         sendButton?.let { ui.setPillEnabled(it, false) }
@@ -1537,13 +1942,15 @@ class MainActivity : Activity() {
             sendButton?.let { ui.setPillEnabled(it, true) }
             if (isFinishing || isDestroyed) return@createOrderAsync
             if (created != null) {
+                brainReachable = true
                 inputToClear?.setText("")
+                typeBoxExpanded = false
                 upsertCachedOrder(created)
-                toast(tr("Auftrag an PAILA gesendet.", "Order sent to PAILA."))
-                refreshCurrentScreen()
+                showWhisper(tr("Ich bin dran.", "I'm on it."))
                 fetchOrders(force = true)
             } else {
-                toast(tr("PAILA Brain nicht erreichbar (127.0.0.1:8780).", "PAILA Brain not reachable (127.0.0.1:8780)."))
+                brainReachable = false
+                showWhisper(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
             }
         }
     }
@@ -1566,7 +1973,7 @@ class MainActivity : Activity() {
                 toast(tr("Nachfrage gesendet.", "Follow-up sent."))
                 refreshCurrentScreen()
             } else {
-                toast(tr("Antwort konnte nicht gesendet werden.", "Couldn't send follow-up."))
+                toast(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
             }
         }
     }
@@ -1581,28 +1988,35 @@ class MainActivity : Activity() {
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_RECOGNITION)
         } catch (_: ActivityNotFoundException) {
-            toast(tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition is not available on this device."))
+            showWhisper(tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device."))
         } catch (_: Exception) {
-            toast(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
+            showWhisper(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
         }
     }
 
     private fun saveTelegramToken(input: EditText, saveButton: Button) {
         val token = input.text.toString().trim()
         if (token.isEmpty()) {
-            toast(tr("Bitte zuerst einen BotFather-Token eingeben.", "Please enter a BotFather token first."))
+            toast(tr("Bitte zuerst einen Bot-Schlüssel eingeben.", "Please enter a bot key first."))
             return
         }
-        ui.setPillEnabled(saveButton, false)
+        applyBotToken(token, saveButton) { input.setText("") }
+    }
+
+    private fun applyBotToken(token: String, button: Button, onSuccess: (() -> Unit)? = null) {
+        ui.setPillEnabled(button, false)
         orderApiClient.configureTelegramAsync(token) { status ->
-            ui.setPillEnabled(saveButton, true)
+            ui.setPillEnabled(button, true)
             if (isFinishing || isDestroyed) return@configureTelegramAsync
             if (status != null) {
-                input.setText("")
-                toast(tr("Telegram-Konfiguration gespeichert.", "Telegram configuration saved."))
+                detectedClipboardBotToken = null
+                // Never re-offer a token that is already applied when the clipboard is re-read.
+                dismissedClipboardBotToken = token
+                onSuccess?.invoke()
+                toast(tr("Bot verbunden — jetzt QR-Code scannen.", "Bot connected — scan the QR code now."))
                 fetchSetupStatus()
             } else {
-                toast(tr("Telegram konnte nicht gespeichert werden (Brain-API prüfen).", "Couldn't save Telegram (check Brain API)."))
+                toast(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
             }
         }
     }
@@ -1610,7 +2024,7 @@ class MainActivity : Activity() {
     private fun saveGeminiApiKey(input: EditText, saveButton: Button) {
         val key = input.text.toString().trim()
         if (key.isEmpty()) {
-            toast(tr("Bitte zuerst einen Gemini API-Key eingeben.", "Please enter a Gemini API key first."))
+            toast(tr("Bitte zuerst einen Gemini-Schlüssel eingeben.", "Please enter a Gemini key first."))
             return
         }
         ui.setPillEnabled(saveButton, false)
@@ -1619,32 +2033,36 @@ class MainActivity : Activity() {
             if (isFinishing || isDestroyed) return@configureLlmAsync
             if (status != null) {
                 input.setText("")
-                toast(tr("API-Key gespeichert.", "API key saved."))
+                wizardKeyInputVisible = false
+                toast(tr("Schlüssel gespeichert.", "Key saved."))
                 fetchSetupStatus()
             } else {
-                toast(tr("API-Key konnte nicht gespeichert werden (Brain-API prüfen).", "Couldn't save API key (check Brain API)."))
+                toast(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
             }
         }
     }
 
     private fun copyBootstrapCommand() {
-        val token = getSharedPreferences(PailaBridgeService.PREFS_NAME, MODE_PRIVATE)
-            .getString(PailaBridgeService.KEY_BRIDGE_TOKEN, "")
-            .orEmpty()
-            .trim()
+        val token = PailaBridgeService.getOrCreateToken(prefs, PailaBridgeService.KEY_BRIDGE_TOKEN).trim()
         if (token.isEmpty()) {
-            toast(tr("Bridge-Token ist noch nicht bereit.", "Bridge token is not ready yet."))
+            toast(tr("Verbindung startet noch — gleich nochmal tippen.", "Still starting — tap again in a moment."))
             return
         }
         val escaped = token.replace("'", "'\\''")
         val cmd = "curl -fsSL https://raw.githubusercontent.com/paila-ch/paila/main/brain/scripts/bootstrap.sh | bash -s -- --bridge-token '$escaped' --start"
         copySensitiveClip("PAILA bootstrap", cmd)
-        toast(tr("Bootstrap-Befehl kopiert — in Termux einfügen.", "Bootstrap command copied — paste in Termux."))
+        toast(tr("Einrichtungsbefehl kopiert.", "Setup command copied."))
+    }
+
+    private fun shouldPollCurrentScreen(): Boolean = when (screen) {
+        Screen.FACE, Screen.ORDER_DETAIL, Screen.ALL_TODAY -> true
+        Screen.WIZARD -> wizardStep >= 3
+        Screen.SETTINGS, Screen.DEVELOPER -> true
     }
 
     private fun startPolling() {
         pollHandler.removeCallbacks(pollRunnable)
-        if (isActivityStarted && (screen == Screen.FACE || screen == Screen.ORDER_DETAIL)) {
+        if (isActivityStarted && shouldPollCurrentScreen()) {
             pollHandler.postDelayed(pollRunnable, ORDER_POLL_INTERVAL_MS)
         }
     }
@@ -1655,10 +2073,14 @@ class MainActivity : Activity() {
 
     private fun refreshRemoteDataForScreen() {
         when (screen) {
-            Screen.FACE -> fetchOrders(force = false)
+            Screen.FACE, Screen.ALL_TODAY -> {
+                fetchOrders(force = false)
+                // Keep polling until paired so the "not connected yet" hint clears on its own.
+                if (cachedSetupStatus?.telegramPaired != true) fetchSetupStatus()
+            }
             Screen.ORDER_DETAIL -> fetchSelectedOrderDetail()
-            Screen.SETTINGS -> fetchSetupStatus()
-            Screen.WIZARD -> {}
+            Screen.SETTINGS, Screen.DEVELOPER -> fetchSetupStatus()
+            Screen.WIZARD -> if (wizardStep >= 3) fetchSetupStatus()
         }
     }
 
@@ -1669,10 +2091,13 @@ class MainActivity : Activity() {
             orderPollInFlight = false
             if (isFinishing || isDestroyed) return@listOrdersAsync
             if (orders != null) {
+                brainReachable = true
                 cachedOrders = orders
-                if (screen == Screen.FACE) {
-                    refreshCurrentScreen()
-                }
+            } else {
+                brainReachable = false
+            }
+            if (screen == Screen.FACE || screen == Screen.ALL_TODAY) {
+                refreshCurrentScreen()
             }
         }
     }
@@ -1685,13 +2110,10 @@ class MainActivity : Activity() {
             orderPollInFlight = false
             if (isFinishing || isDestroyed) return@getOrderAsync
             if (order != null) {
+                brainReachable = true
                 upsertCachedOrder(order)
-                if (order.id == selectedOrderId) {
-                    selectedOrderDetail = order
-                }
-                if (screen == Screen.ORDER_DETAIL) {
-                    refreshCurrentScreen()
-                }
+                if (order.id == selectedOrderId) selectedOrderDetail = order
+                if (screen == Screen.ORDER_DETAIL) refreshCurrentScreen()
             }
         }
     }
@@ -1702,8 +2124,16 @@ class MainActivity : Activity() {
         orderApiClient.getSetupStatusAsync { status ->
             setupPollInFlight = false
             if (isFinishing || isDestroyed) return@getSetupStatusAsync
+            val wasPaired = cachedSetupStatus?.telegramPaired == true
             cachedSetupStatus = status
-            if (screen == Screen.SETTINGS) {
+            brainReachable = status.reachable
+            if (!wasPaired && status.telegramPaired && screen == Screen.WIZARD && wizardStep == 4) {
+                PailaBridgeService.activeMediaProvider?.speak(
+                    tr("Wir sind verbunden!", "We're connected!"),
+                    javaLocale()
+                )
+            }
+            if (screen == Screen.SETTINGS || screen == Screen.DEVELOPER || screen == Screen.WIZARD || screen == Screen.FACE) {
                 refreshCurrentScreen()
             }
         }
@@ -1712,11 +2142,7 @@ class MainActivity : Activity() {
     private fun upsertCachedOrder(order: PailaOrder) {
         val next = cachedOrders.toMutableList()
         val idx = next.indexOfFirst { it.id == order.id }
-        if (idx >= 0) {
-            next[idx] = order
-        } else {
-            next.add(0, order)
-        }
+        if (idx >= 0) next[idx] = order else next.add(0, order)
         cachedOrders = next
     }
 
@@ -1724,14 +2150,10 @@ class MainActivity : Activity() {
         if (palette.isDark) Color.parseColor("#F87171") else Color.parseColor("#DC2626")
 
     private fun formatOrderStatus(status: String): Pair<String, Int> = when (status.trim().lowercase()) {
-        "done", "completed", "ok", "success" ->
-            tr("Erledigt ✓", "Done ✓") to palette.live
-        "running", "in_progress", "processing", "pending", "queued" ->
-            tr("Läuft…", "Running…") to palette.accent
-        "waiting_approval", "awaiting_approval", "waiting", "needs_input" ->
-            tr("Wartet auf OK ⏳", "Waiting for OK ⏳") to palette.amber
-        "error", "failed", "denied", "cancelled" ->
-            tr("Fehler", "Error") to coralColor()
+        "done", "completed", "ok", "success" -> tr("Erledigt ✓", "Done ✓") to palette.live
+        "running", "in_progress", "processing", "pending", "queued" -> tr("Läuft ⏳", "Working ⏳") to palette.accent
+        "waiting_approval", "awaiting_approval", "waiting", "needs_input" -> tr("Wartet ⏳", "Waiting ⏳") to palette.amber
+        "error", "failed", "denied", "cancelled" -> tr("Fehler !", "Error !") to coralColor()
         else -> status.ifBlank { tr("Offen", "Open") } to palette.textMuted
     }
 
@@ -1745,9 +2167,11 @@ class MainActivity : Activity() {
         DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(Date(tsMs))
 
     private companion object {
-        const val WIZARD_STEPS = 3
-        const val MAX_ACTIVITY_LINES = 5
-        const val MAX_VISIBLE_ORDERS = 3
+        const val WIZARD_STEPS = 4
+        const val MAX_FACE_TODAY_ROWS = 4
+        const val ALL_TODAY_PAGE_SIZE = 8
+        const val DEV_UNLOCK_TAPS = 7
+        const val WHISPER_FADE_MS = 4000L
         const val ORDER_POLL_INTERVAL_MS = 4000L
         const val REQUEST_RUNTIME_PERMISSIONS = 4201
         const val REQUEST_SPEECH_RECOGNITION = 4202
@@ -1755,6 +2179,7 @@ class MainActivity : Activity() {
         const val STATE_WIZARD_STEP = "paila_wizard_step"
         const val STATE_WIZARD_FROM_SETTINGS = "paila_wizard_from_settings"
         const val STATE_SELECTED_ORDER_ID = "paila_selected_order_id"
-        const val STATE_SHOW_ALL_ORDERS = "paila_show_all_orders"
+        const val STATE_TODAY_PAGE = "paila_today_page"
+        const val STATE_TYPE_EXPANDED = "paila_type_expanded"
     }
 }

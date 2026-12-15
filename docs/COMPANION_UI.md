@@ -1,14 +1,25 @@
-# PAILA Companion UI — Live Face, Welcome Wizard & Settings
+# PAILA Companion UI — Three Zones, 4-Step Wizard & E-Ink/OLED Polish
 
-`MainActivity` is a calm, dependency-free companion (plain `android.view` + `Canvas`, no AndroidX/Compose) with three modes.
+`MainActivity` is a calm, zero-dependency companion (plain `android.view` + `Canvas`, no AndroidX/Compose) organized into three clear zones.
 
-## Modes
-1. **Welcome Wizard (first run, or "Einrichtung erneut öffnen")** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
-   - Step 1 *Willkommen*: what PAILA is (its own dedicated phone), language (`Deutsch / English`) and look (`Auto / Papier-Modus / Nacht-Modus`).
-   - Step 2 *Sinne verbinden*: live readiness checklist — Device Owner, notification access, accessibility helper, runtime permissions. On a Device-Owner phone missing runtime permissions are granted automatically (`applyManagedPolicies`, idempotent) and items turn green.
-   - Step 3 *Sag Hallo & los geht's*: TTS test (`Hallo PAILA testen`) and `Fertig — Live-Ansicht öffnen`, which sets `onboarding_completed`.
-2. **Live Companion Face (home)** — `PAILA` wordmark, mode chip (`Auf dem Pult` / `Unterwegs` / `Sparmodus` · battery), `⚙` settings, `PailaHaloView` + headline, pending owner-approval cards (`Ja, ausführen` / `Ablehnen`, amber caution banner for untrusted sources), `Pause / Weiter` and `Sag Hallo` pills, and `Heute erledigt` (up to 5 of today's moments).
-3. **Settings & Developer sheet** — theme (`Auto / Papier / Nacht`), language (`Auto / DE / EN`), reopen setup, Device-Owner Lock-Task toggle and policy apply, notification/accessibility shortcuts, raw endpoint (`http://127.0.0.1:8765/mcp`), and `Copy Bridge Token` / `Copy Owner Token` (clipboard marked `EXTRA_IS_SENSITIVE`).
+## Three Zones
+1. **Everyday Face (home) + Paged Today + Order Detail**
+   - Top bar: `PAILA` wordmark, `mode · battery` chip, quiet `⚙` icon.
+   - Center hero: `PailaHaloView` + human headline in five states — `LIVE`, `WORKING` (shows running order title, orbiting dot on Night / 3-segment arc on Paper), `WAITING_APPROVAL` (full-screen approval takeover with 64 dp Yes/No buttons), `PAUSED`, and `OFFLINE` (dashed ring + *"Wake up"* button).
+   - E-Ink-safe inline **whisper status line** replaces toasts on the Face (fades after 4 s on OLED Night; stays quietly until the next event on Paper E-Ink).
+   - Voice-first bottom bar (**🎤 Talk to me** primary button + collapsible **⌨ Type** box) and a merged **Today** list (up to 4 rows) with a paged **All** screen (`Screen.ALL_TODAY`, no E-Ink scrolling).
+2. **4-Step Onboarding Wizard (in PAILA's voice)** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
+   - Step 1 *Hello*: pre-filled language & theme, one *"Looks good →"* tap.
+   - Step 2 *My senses*: auto-grants runtime permissions on Device Owner; otherwise walks through each permission.
+   - Step 3 *My brain*: live-polled readiness check; one *"Install brain"* button copies the bootstrap command and opens Termux, with an optional *"I have a Gemini key"* fold-out.
+   - Step 4 *Connect with your phone*: renders a crisp black-on-white QR code (`QrView` + pure-Kotlin `SimpleQrEncoder`) of `https://t.me/<bot>?start=<code>` plus the 6-digit code in 36 sp monospace, polls live, speaks *"We're connected!"* on pairing, and auto-detects `@BotFather` tokens on clipboard when returning from Telegram.
+3. **Everyday Settings + Hidden Developer Drawer**
+   - **Settings**: Look, language, *"Connected to your phone ✓ / Re-pair"*, green checklist of PAILA's access, *"Get help"* (support tunnel), and version footer.
+   - **Developer Drawer** (`Screen.DEVELOPER`, unlocked by tapping the version footer 7 times, persisted in `dev_unlocked`): MCP endpoint, Bridge/Owner tokens, bootstrap command, Termux launcher, Gemini API key, `agy` status, Device-Owner Lock-Task, policy apply, and two-tap Device-Owner release.
+
+## Themes
+- **Night (OLED/LCD):** True-black `#000000` canvas, slow breathing halo (`ValueAnimator`, stopped when detached, hidden, paused or offline), plus a subtle ±2.5 dp 1-minute pixel shift against burn-in.
+- **Paper (E-Ink/daylight):** Pure `#FFFFFF` canvas, `#000000` ink, crisp 2 dp borders, zero animation/translucency, shape + glyph (`✓ ⏳ !`) state encoding, and signature-gated redraws.
 
 ## Preferences (`paila_bridge_prefs`)
 | Key | Values | Default |
@@ -16,16 +27,13 @@
 | `ui_theme` | `auto`, `paper`, `night` | `auto` → `paper` on Onyx/Boox/Kobo/reMarkable/PocketBook, else `night` |
 | `ui_lang` | `auto`, `de`, `en` | `auto` → `de` if `Locale.getDefault().language` is German, else `en` |
 | `onboarding_completed` | boolean | `false` |
-
-## Themes
-- **Night** (OLED/LCD): dark navy palette, slow breathing halo (`ValueAnimator`, stopped when detached, hidden or paused), ripples.
-- **Paper** (E-Ink/daylight): warm white, high-contrast opaque rings, thicker strokes, no animation/ripples/translucency. Lists are only redrawn when their content changes to avoid E-Ink flashes.
+| `dev_unlocked` | boolean | `false` (7 taps on the Settings version line; "Hide Developer drawer" resets it) |
 
 ## Code map
-- `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines, mode/battery chip, E-Ink theme detection. All argument values are flattened to one line, stripped of control/bidi-override characters and length-capped before display, because they can come from untrusted content.
-- `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; repeats of the same tool and outcome such as cyclic heartbeat polls are coalesced).
-- `ToolRegistry(onToolExecuted = …)`: observer called after every evaluated call of a registered tool. `PailaBridgeService` records non-approval outcomes into the activity log and calls `notifyStateChanged()` so the face refreshes live; `PailaBridgeService.recentActivity()` and `activeMediaProvider` back the timeline and `Sag Hallo`.
-- `PolicyGate` approval `argsSummary` shortens long string values before the 200-char cap, so short identifying fields (e.g. an SMS recipient) stay visible on the approval card. Approval binding still uses the full-argument `argsHash`.
-- `app/.../ui/PailaTheme.kt`, `PailaHaloView.kt`, `PailaWidgets.kt`: palettes and prefs, the halo emblem (ring = live, dot = waiting for OK, bars = paused), and shared cards/pills/chips.
+- `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines (incl. `WORKING` / `OFFLINE`), mode/battery chip, E-Ink theme detection and `extractBotFatherToken`. Untrusted values (e.g. order titles in the `WORKING` headline) are flattened to one line, stripped of control/bidi-override characters and length-capped before display.
+- `bridge-core/.../ui/SimpleQrEncoder.kt` (pure JVM, unit-tested): byte-mode QR, ECC level M, versions 1–6 (≤ 106 UTF-8 bytes); `encode` returns `null` when the payload is empty or too long, and `QrView` then hides itself (the *Copy link* button stays available).
+- `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; repeats of the same tool and outcome are coalesced).
+- `app/.../ui/PailaTheme.kt`, `PailaHaloView.kt`, `PailaWidgets.kt`, `QrView.kt`: palettes and prefs, the halo emblem (ring = live, arc + orbit = working, dot = waiting for OK, bars = paused, dashed rings + dash = offline), shared cards/pills/chips, and the Canvas QR view (4-module quiet zone).
+- The clipboard is only read on wizard step 4, on resume and on window focus (Android 10+ hides the clipboard from unfocused apps); a token that was applied or ignored is not offered again.
 
 `Sag Hallo` respects the physical pause switch: while paused, PAILA stays silent.
