@@ -50,7 +50,9 @@ export class AgyRunner {
     this.#tokenPaths = Array.isArray(tokenPaths) && tokenPaths.length > 0
       ? tokenPaths
       : [
+          path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'),
           path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+          path.join(os.homedir(), '.antigravity-config', 'antigravity-cli', 'antigravity-oauth-token-unified'),
           path.join(os.homedir(), '.antigravity-config', 'antigravity-cli', 'antigravity-oauth-token'),
         ];
   }
