@@ -26,6 +26,31 @@ Usage:
   node brain/src/index.mjs --voice "<transcript>" [--speak]
   node brain/src/index.mjs --sip-call <number> [--approval-id <id>] [--approval-token <tok>]`;
 
+const TICK_LOG_KEEPALIVE_MS = 30 * 60 * 1000;
+
+export function shouldLogTick(summary, prevState = null, { nowMs = Date.now(), verbose = false } = {}) {
+  const alertKey = Array.isArray(summary?.alerts)
+    ? summary.alerts.map((a) => String(a?.code || '')).sort().join(',')
+    : '';
+  const hasActivity = Boolean(
+    (summary?.ingestedNotifications || 0) > 0 ||
+    (summary?.ingestedSms || 0) > 0 ||
+    (summary?.sensorEvents || 0) > 0 ||
+    (Array.isArray(summary?.toolExecutions) && summary.toolExecutions.length > 0) ||
+    (Array.isArray(summary?.relayedApprovals) && summary.relayedApprovals.length > 0) ||
+    (Array.isArray(summary?.ownerAlerts) && summary.ownerAlerts.length > 0) ||
+    (Array.isArray(summary?.errors) && summary.errors.length > 0)
+  );
+  const mode = String(summary?.mode || '');
+  const changed = !prevState || prevState.mode !== mode || prevState.alertKey !== alertKey;
+  const keepaliveDue = !prevState || (nowMs - prevState.lastLoggedAt) >= TICK_LOG_KEEPALIVE_MS;
+  const shouldLog = Boolean(verbose || hasActivity || changed || keepaliveDue);
+  const nextState = shouldLog
+    ? { mode, alertKey, lastLoggedAt: nowMs }
+    : prevState;
+  return { shouldLog, nextState };
+}
+
 export function createHttpLlmClient(llmCfg = {}) {
   const fastEndpoint = String(llmCfg?.fastEndpoint || '');
   const frontierEndpoint = String(llmCfg?.frontierEndpoint || '');
@@ -336,8 +361,16 @@ async function main() {
       });
       console.log('[paila-brain] telegram polling started');
     }
+    const verboseTicks = String(process.env.PAILA_VERBOSE_TICKS || '').trim().toLowerCase() === 'true';
+    let tickLogState = null;
     runtime.heartbeat.start({
-      onTick: (summary) => console.log(`[paila-brain] ${JSON.stringify(summary)}`),
+      onTick: (summary) => {
+        const res = shouldLogTick(summary, tickLogState, { verbose: verboseTicks });
+        tickLogState = res.nextState;
+        if (res.shouldLog) {
+          console.log(`[paila-brain] ${JSON.stringify(summary)}`);
+        }
+      },
       onError: (err) => console.error(`[paila-brain] tick error: ${err.message}`),
     });
     return;

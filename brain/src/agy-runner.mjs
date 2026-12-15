@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 
-const GOOGLE_INIT_NOISE_RE = /^(?:ERROR:\s*logging before google\.Init[^\r\n]*|WARNING:\s*All log messages before absl::InitializeLog\(\)[^\r\n]*)(?:\r?\n|$)/gmi;
+const GOOGLE_INIT_NOISE_RE = /^(?:ERROR:\s*logging before google\.Init[^\r\n]*|WARNING:\s*All log messages before absl::InitializeLog\(\)[^\r\n]*|warning:\s*--mode\s+\S+\s+is not available:[^\r\n]*)(?:\r?\n|$)/gmi;
+const HEADLESS_DENIED_RE = /^jetski:\s*no output produced\b/im;
 
 export function stripAgyStderrNoise(raw) {
   return String(raw || '')
@@ -28,6 +29,7 @@ export function buildConciseSummary(rawText, maxLen = 600) {
 export class AgyRunner {
   #bin;
   #mode;
+  #skipPermissions;
   #timeoutMs;
   #spawnFn;
   #tokenPaths;
@@ -35,12 +37,14 @@ export class AgyRunner {
   constructor({
     bin = 'agy',
     mode = 'auto',
+    skipPermissions = process.platform === 'android',
     timeoutMs = 120_000,
     spawnFn = null,
     tokenPaths = null,
   } = {}) {
     this.#bin = String(bin || 'agy').trim() || 'agy';
     this.#mode = String(mode || 'auto').trim() || 'auto';
+    this.#skipPermissions = Boolean(skipPermissions);
     this.#timeoutMs = Math.max(100, Number(timeoutMs) || 120_000);
     this.#spawnFn = typeof spawnFn === 'function' ? spawnFn : nodeSpawn;
     this.#tokenPaths = Array.isArray(tokenPaths) && tokenPaths.length > 0
@@ -77,7 +81,9 @@ export class AgyRunner {
       };
     }
 
-    const args = [`--print=${cleanPrompt}`, '--mode', this.#mode];
+    const args = this.#skipPermissions
+      ? [`--print=${cleanPrompt}`, '--dangerously-skip-permissions']
+      : [`--print=${cleanPrompt}`, '--mode', this.#mode];
     const cleanConvId = conversationId ? String(conversationId).trim() : '';
     if (cleanConvId) {
       args.push('--conversation', cleanConvId);
@@ -115,6 +121,17 @@ export class AgyRunner {
         ok: false,
         text,
         summary: buildConciseSummary(text || errMsg),
+        conversationId: cleanConvId || null,
+        error: errMsg,
+      };
+    }
+
+    if (HEADLESS_DENIED_RE.test(text) || (!text && HEADLESS_DENIED_RE.test(stderrClean))) {
+      const errMsg = text || stderrClean;
+      return {
+        ok: false,
+        text: '',
+        summary: buildConciseSummary(errMsg),
         conversationId: cleanConvId || null,
         error: errMsg,
       };

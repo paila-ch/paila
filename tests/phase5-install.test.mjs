@@ -6,11 +6,14 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
+import { EventEmitter } from 'node:events';
+
+import { AgyRunner } from '../brain/src/agy-runner.mjs';
 import { HttpAgentRunner } from '../brain/src/http-agent-runner.mjs';
 import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
 import { loadConfig } from '../brain/src/config.mjs';
-import { createBrainRuntime } from '../brain/src/index.mjs';
+import { createBrainRuntime, shouldLogTick } from '../brain/src/index.mjs';
 import {
   parseAdbDevices,
   parseCliArgs,
@@ -378,5 +381,96 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.ok(calls.some((c) => c.includes(PAILA_ADMIN_RECEIVER)));
     assert.ok(calls.some((c) => c.includes(PAILA_MAIN_ACTIVITY)));
     assert.ok(calls.some((c) => c.includes('--remove')));
+  });
+
+  it('AgyRunner supports skipPermissions, strips Android ZeroG warning, and detects headless permission denials', async () => {
+    const seenArgs = [];
+    const spawnFake = (stdout, stderr = '', code = 0) => (_bin, args) => {
+      seenArgs.push(args);
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      setTimeout(() => {
+        if (stdout) child.stdout.emit('data', Buffer.from(stdout, 'utf8'));
+        if (stderr) child.stderr.emit('data', Buffer.from(stderr, 'utf8'));
+        child.emit('close', code);
+      }, 2);
+      return child;
+    };
+
+    const okRunner = new AgyRunner({
+      skipPermissions: true,
+      spawnFn: spawnFake(
+        'warning: --mode auto is not available: android: no ZeroG VM configured; continuing in the default mode.\nBoox Note Air4 C ready.\n'
+      ),
+    });
+    const r1 = await okRunner.runPrompt('check hw');
+    assert.equal(r1.ok, true);
+    assert.equal(r1.text, 'Boox Note Air4 C ready.');
+    assert.ok(seenArgs[0].includes('--dangerously-skip-permissions'));
+    assert.equal(seenArgs[0].includes('--mode'), false);
+
+    const deniedRunner = new AgyRunner({
+      skipPermissions: false,
+      spawnFn: spawnFake(
+        'jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied.\n',
+        '',
+        0
+      ),
+    });
+    const r2 = await deniedRunner.runPrompt('check hw');
+    assert.equal(r2.ok, false);
+    assert.match(r2.error, /jetski: no output produced/i);
+    assert.ok(seenArgs[1].includes('--mode'));
+    assert.equal(seenArgs[1].includes('--dangerously-skip-permissions'), false);
+  });
+
+  it('loadConfig parses PAILA_AGY_SKIP_PERMISSIONS and falls back to platform default', () => {
+    const base = { PAILA_CONFIG_PATH: path.join(os.tmpdir(), 'paila-missing-config.json') };
+    assert.equal(loadConfig({ env: { ...base, PAILA_AGY_SKIP_PERMISSIONS: 'true' } }).agy.skipPermissions, true);
+    assert.equal(loadConfig({ env: { ...base, PAILA_AGY_SKIP_PERMISSIONS: 'false' } }).agy.skipPermissions, false);
+    assert.equal(
+      loadConfig({ env: { ...base, PAILA_AGY_SKIP_PERMISSIONS: '' } }).agy.skipPermissions,
+      process.platform === 'android'
+    );
+  });
+
+  it('shouldLogTick suppresses identical idle charge_cap_warning ticks and logs activity/changes/keepalive', () => {
+    const baseTick = {
+      mode: 'docked',
+      alerts: [{ code: 'charge_cap_warning' }],
+      ingestedNotifications: 0,
+      ingestedSms: 0,
+      sensorEvents: 0,
+      toolExecutions: [],
+      relayedApprovals: [],
+      ownerAlerts: [],
+      errors: [],
+    };
+    const t0 = 1_000_000;
+    const s1 = shouldLogTick(baseTick, null, { nowMs: t0 });
+    assert.equal(s1.shouldLog, true);
+
+    // 15s later, identical tick -> suppressed
+    const s2 = shouldLogTick(baseTick, s1.nextState, { nowMs: t0 + 15_000 });
+    assert.equal(s2.shouldLog, false);
+
+    // Mode change -> logged
+    const s3 = shouldLogTick({ ...baseTick, mode: 'pocket' }, s2.nextState, { nowMs: t0 + 30_000 });
+    assert.equal(s3.shouldLog, true);
+
+    // Error -> logged
+    const s4 = shouldLogTick({ ...baseTick, mode: 'pocket', errors: ['bridge down'] }, s3.nextState, { nowMs: t0 + 45_000 });
+    assert.equal(s4.shouldLog, true);
+
+    // Null mode (e.g. bridge down) repeated -> suppressed after first log
+    const n1 = shouldLogTick({ ...baseTick, mode: null }, null, { nowMs: t0 });
+    const n2 = shouldLogTick({ ...baseTick, mode: null }, n1.nextState, { nowMs: t0 + 15_000 });
+    assert.equal(n2.shouldLog, false);
+
+    // 31 min later, idle keepalive -> logged
+    const s5 = shouldLogTick({ ...baseTick, mode: 'pocket' }, s4.nextState, { nowMs: t0 + 45_000 + 31 * 60 * 1000 });
+    assert.equal(s5.shouldLog, true);
   });
 });

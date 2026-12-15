@@ -35,6 +35,8 @@ Pass `--dry-run` to inspect commands without modifying the device, or `--termux-
 PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
 - **Full `agy` mode (Google AI / Antigravity subscription OAuth):** Run `agy` in on-phone Linux (Pixel AVF or Termux `proot-distro` Debian) or on a remote Linux host (Variant 1).
 - **Zero-`agy` API mode:** Paste a Gemini API key directly in **Settings → AI backend (no agy)** (calls `POST /setup/llm`, stored in `~/.paila/state/llm.json` with mode `0600`) or pass `--gemini-key` to `bootstrap.sh`. Uses a plain Gemini API key (sent as `x-goog-api-key`); OAuth is not supported in this mode. A key saved via the app (`llm.json`) takes precedence over `PAILA_GEMINI_API_KEY` in `paila.env`.
+- **`agy` permissions on Android:** headless `--print` mode cannot prompt for tool permissions and `--mode` is unavailable on Android (no ZeroG VM), so on `process.platform === 'android'` (native Termux Node) the Brain runs `agy --print=<prompt> --dangerously-skip-permissions` instead of `--mode <PAILA_AGY_MODE>`. Orders only reach `agy` from the paired Telegram owner chat or the token-authenticated companion API. Override with `PAILA_AGY_SKIP_PERMISSIONS=true|false` (or `agy.skipPermissions` in the config file). A `jetski: no output produced` reply (tool auto-denied) is reported as a failed order.
+- **Tick logging:** idle heartbeat ticks are only logged when mode/alerts change, on activity or errors, or every 30 minutes. Set `PAILA_VERBOSE_TICKS=true` to log every tick.
 
 ## 4. Telegram Pairing (Boss's Phone)
 1. Paste a `@BotFather` token in **Settings → Telegram Bot** (or pass `--telegram-token` to `bootstrap.sh`).
