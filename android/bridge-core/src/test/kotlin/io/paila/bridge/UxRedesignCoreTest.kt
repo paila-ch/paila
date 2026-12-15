@@ -107,4 +107,15 @@ class UxRedesignCoreTest {
         assertEquals(41, SimpleQrEncoder.encode("a".repeat(106))!!.size)
         assertNull(SimpleQrEncoder.encode("a".repeat(107)))
     }
+
+    @Test
+    fun `isBackgroundPollTool and stripMarkdownForPreview clean up Today list`() {
+        assertTrue(PailaHumanFormatter.isBackgroundPollTool("phone.approvals_list"))
+        assertTrue(PailaHumanFormatter.isBackgroundPollTool("phone.nfc_last"))
+        assertFalse(PailaHumanFormatter.isBackgroundPollTool("phone.audio_speak"))
+        assertFalse(PailaHumanFormatter.isBackgroundPollTool("phone.sms_send"))
+
+        val cleaned = PailaHumanFormatter.stripMarkdownForPreview("### Setup\n- **Color e-ink** via `paila-phone`")
+        assertEquals("Setup • Color e-ink via paila-phone", cleaned)
+    }
 }

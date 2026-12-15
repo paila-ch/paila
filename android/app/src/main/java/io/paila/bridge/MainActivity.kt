@@ -25,7 +25,11 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -33,6 +37,7 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -132,6 +137,7 @@ class MainActivity : Activity() {
     private var cachedSetupStatus: CompanionSetupStatus? = null
     private var brainReachable: Boolean? = null
     private var whisperMessage: String = ""
+    private var pendingSubmittedOrderId: String? = null
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var setupPollInFlight = false
@@ -323,9 +329,12 @@ class MainActivity : Activity() {
         ui = PailaWidgets(this, palette)
         renderedSignatures.clear()
 
+        val screenWidthDp = resources.configuration.screenWidthDp
+        val maxColPx = if (screenWidthDp >= TABLET_MIN_WIDTH_DP) ui.dp(TABLET_MAX_CONTENT_DP) else LinearLayout.LayoutParams.MATCH_PARENT
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(28))
+            layoutParams = FrameLayout.LayoutParams(maxColPx, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
         }
         refreshCurrentScreen = when (screen) {
             Screen.WIZARD -> buildWizard(column)
@@ -336,10 +345,14 @@ class MainActivity : Activity() {
             Screen.ORDER_DETAIL -> buildOrderDetail(column)
         }
 
+        val frame = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            addView(column)
+        }
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             setBackgroundColor(palette.bg)
-            addView(column)
+            addView(frame)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             scroll.setOnApplyWindowInsetsListener { view, insets ->
@@ -479,10 +492,10 @@ class MainActivity : Activity() {
         val modeChip = ui.chip("")
         val settingsButton = ui.pill("⚙", PillStyle.QUIET) { showScreen(Screen.SETTINGS) }.apply {
             contentDescription = tr("Einstellungen", "Settings")
-            minWidth = ui.dp(48)
-            minimumWidth = ui.dp(48)
-            setPadding(ui.dp(8), 0, ui.dp(8), 0)
-            textSize = 20f
+            minWidth = ui.dp(56)
+            minimumWidth = ui.dp(56)
+            setPadding(ui.dp(10), 0, ui.dp(10), 0)
+            textSize = 26f
         }
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -695,7 +708,7 @@ class MainActivity : Activity() {
         column.addView(ui.row(prevBtn, nextBtn))
 
         return {
-            val allRows = buildMergedTodayRows()
+            val allRows = buildMergedTodayRows(includeBackgroundPolls = true)
             val totalPages = ((allRows.size + ALL_TODAY_PAGE_SIZE - 1) / ALL_TODAY_PAGE_SIZE).coerceAtLeast(1)
             todayPage = todayPage.coerceIn(0, totalPages - 1)
             val slice = allRows.drop(todayPage * ALL_TODAY_PAGE_SIZE).take(ALL_TODAY_PAGE_SIZE)
@@ -711,13 +724,14 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildMergedTodayRows(): List<TodayRow> {
+    private fun buildMergedTodayRows(includeBackgroundPolls: Boolean): List<TodayRow> {
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
         val timeFormat = DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault())
-        val orderRows = cachedOrders.map { TodayRow.OrderRow(it) }
+        val orderRows = cachedOrders.sortedByDescending { it.updatedAt }.map { TodayRow.OrderRow(it) }
         val momentRows = PailaBridgeService.recentActivity()
             .filter { Instant.ofEpochMilli(it.timestampMs).atZone(zone).toLocalDate() == today }
+            .filter { includeBackgroundPolls || !PailaHumanFormatter.isBackgroundPollTool(it.toolName) }
             .map { e ->
                 TodayRow.MomentRow(
                     time = timeFormat.format(Date(e.timestampMs)),
@@ -726,7 +740,12 @@ class MainActivity : Activity() {
                     ts = e.timestampMs
                 )
             }
-        return (orderRows + momentRows).sortedByDescending { it.timestampMs }
+        return if (includeBackgroundPolls) {
+            (orderRows + momentRows).sortedByDescending { it.timestampMs }
+        } else {
+            // On the Face, keep real Orders at the top, followed by non-poll moments.
+            orderRows + momentRows.sortedByDescending { it.timestampMs }
+        }
     }
 
     private fun buildTodaySignature(rows: List<TodayRow>): String = buildString {
@@ -734,16 +753,23 @@ class MainActivity : Activity() {
         rows.forEach { r ->
             when (r) {
                 is TodayRow.OrderRow -> append("O:").append(r.order.id).append(':').append(r.order.status)
-                    .append(':').append(r.order.updatedAt).append(':').append(r.order.title).append('|')
+                    .append(':').append(r.order.updatedAt).append(':').append(r.order.title)
+                    .append(':').append(r.order.summary.take(60)).append('|')
                 is TodayRow.MomentRow -> append("M:").append(r.time).append(':').append(r.ok).append(':').append(r.label).append('|')
             }
         }
     }
 
     private fun renderToday(container: LinearLayout, allLink: TextView) {
-        val allRows = buildMergedTodayRows()
-        val visible = allRows.take(MAX_FACE_TODAY_ROWS)
-        allLink.visibility = if (allRows.size > MAX_FACE_TODAY_ROWS) View.VISIBLE else View.GONE
+        val maxRows = if (resources.configuration.screenHeightDp >= TABLET_TALL_HEIGHT_DP) {
+            MAX_FACE_TODAY_ROWS_TABLET
+        } else {
+            MAX_FACE_TODAY_ROWS
+        }
+        val faceRows = buildMergedTodayRows(includeBackgroundPolls = false)
+        val allCount = buildMergedTodayRows(includeBackgroundPolls = true).size
+        val visible = faceRows.take(maxRows)
+        allLink.visibility = if (allCount > visible.size || allCount > 0) View.VISIBLE else View.GONE
         renderIfChanged("face_today", buildTodaySignature(visible)) {
             renderTodayRows(container, visible)
         }
@@ -1831,7 +1857,9 @@ class MainActivity : Activity() {
                 headerChip.update("$sourceLabel · $statusLabel")
                 headerChip.setTextColor(statusColor)
                 titleView.update(order.title.ifBlank { tr("Auftrag", "Order") })
-                summaryView.update(order.summary.ifBlank { tr("Wird bearbeitet…", "In progress…") })
+                summaryView.update(
+                    renderSimpleMarkdown(order.summary.ifBlank { tr("Wird bearbeitet…", "In progress…") })
+                )
                 if (order.prompt.isNotBlank() && order.prompt != order.summary) {
                     promptView.visibility = View.VISIBLE
                     promptView.update("${tr("Auftrag", "Request")}: ${order.prompt}")
@@ -1879,10 +1907,10 @@ class MainActivity : Activity() {
         }
         rowCard.addView(header)
 
-        val preview = order.summary.ifBlank { order.prompt }
+        val preview = PailaHumanFormatter.stripMarkdownForPreview(order.summary.ifBlank { order.prompt })
         if (preview.isNotBlank()) {
             rowCard.addView(ui.text(preview, 13f, palette.textMuted).apply {
-                maxLines = 1
+                maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
             })
         }
@@ -1943,7 +1971,7 @@ class MainActivity : Activity() {
                 val who = if (isUser) tr("Du", "You") else "PAILA"
                 val timeStr = if (msg.ts > 0L) " · ${formatShortTime(msg.ts)}" else ""
                 bubble.addView(ui.text("$who$timeStr", 12f, if (isUser) palette.accent else palette.textMuted, bold = true), ui.blockParams(bottomMarginDp = 4))
-                bubble.addView(ui.text(msg.text, 14f, palette.textPrimary))
+                bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
                 container.addView(bubble)
             }
         }
@@ -1987,6 +2015,7 @@ class MainActivity : Activity() {
                 brainReachable = true
                 inputToClear?.setText("")
                 typeBoxExpanded = false
+                pendingSubmittedOrderId = created.id
                 upsertCachedOrder(created)
                 showWhisper(tr("Ich bin dran.", "I'm on it."))
                 fetchOrders(force = true)
@@ -2135,6 +2164,14 @@ class MainActivity : Activity() {
             if (orders != null) {
                 brainReachable = true
                 cachedOrders = orders
+                val pendingId = pendingSubmittedOrderId
+                if (pendingId != null) {
+                    val tracked = orders.firstOrNull { it.id == pendingId }
+                    if (tracked != null && !isRunningOrderStatus(tracked.status)) {
+                        pendingSubmittedOrderId = null
+                        whisperMessage = ""
+                    }
+                }
             } else {
                 brainReachable = false
             }
@@ -2233,9 +2270,62 @@ class MainActivity : Activity() {
     private fun formatShortTime(tsMs: Long): String =
         DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(Date(tsMs))
 
+    private fun renderSimpleMarkdown(raw: String): CharSequence {
+        if (raw.isBlank()) return ""
+        val out = SpannableStringBuilder()
+        val lines = raw.replace("\r\n", "\n").split("\n")
+        lines.forEachIndexed { idx, rawLine ->
+            if (idx > 0) out.append('\n')
+            val trimmed = rawLine.trimStart()
+            val isHeading = trimmed.startsWith("#") && trimmed.dropWhile { it == '#' }.startsWith(" ")
+            val lineText = when {
+                isHeading -> trimmed.dropWhile { it == '#' }.trimStart()
+                trimmed.startsWith("- ") || trimmed.startsWith("* ") -> "• " + trimmed.drop(2)
+                else -> rawLine
+            }
+            val lineStart = out.length
+            var pos = 0
+            while (pos < lineText.length) {
+                when {
+                    lineText.startsWith("**", pos) -> {
+                        val end = lineText.indexOf("**", pos + 2)
+                        if (end > pos + 2) {
+                            val spanStart = out.length
+                            out.append(lineText.substring(pos + 2, end))
+                            out.setSpan(StyleSpan(Typeface.BOLD), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            pos = end + 2
+                        } else {
+                            out.append(lineText[pos++])
+                        }
+                    }
+                    lineText[pos] == '`' -> {
+                        val end = lineText.indexOf('`', pos + 1)
+                        if (end > pos + 1) {
+                            val spanStart = out.length
+                            out.append(lineText.substring(pos + 1, end))
+                            out.setSpan(TypefaceSpan("monospace"), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            pos = end + 1
+                        } else {
+                            out.append(lineText[pos++])
+                        }
+                    }
+                    else -> out.append(lineText[pos++])
+                }
+            }
+            if (isHeading && out.length > lineStart) {
+                out.setSpan(StyleSpan(Typeface.BOLD), lineStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        return out
+    }
+
     private companion object {
         const val WIZARD_STEPS = 4
         const val MAX_FACE_TODAY_ROWS = 4
+        const val MAX_FACE_TODAY_ROWS_TABLET = 6
+        const val TABLET_MIN_WIDTH_DP = 720
+        const val TABLET_MAX_CONTENT_DP = 640
+        const val TABLET_TALL_HEIGHT_DP = 800
         const val ALL_TODAY_PAGE_SIZE = 8
         const val DEV_UNLOCK_TAPS = 7
         const val WHISPER_FADE_MS = 4000L

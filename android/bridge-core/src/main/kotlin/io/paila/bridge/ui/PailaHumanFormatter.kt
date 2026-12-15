@@ -202,6 +202,28 @@ object PailaHumanFormatter {
     }
 
     private val BOTFATHER_TOKEN_RE = Regex("^\\d{6,15}:[A-Za-z0-9_-]{30,64}$")
+    private val BACKGROUND_POLL_TOOLS = setOf(
+        "phone.approvals_list",
+        "phone.device_status",
+        "phone.notifications_list",
+        "phone.sms_list",
+        "phone.nfc_last",
+        "phone.call_status"
+    )
+    private val MD_HEADING_RE = Regex("(?m)^#{1,6}\\s+")
+    private val MD_BULLET_RE = Regex("(?m)^\\s*[-*]\\s+")
+    private val MD_EMPH_RE = Regex("\\*\\*([^*]+)\\*\\*|`([^`]+)`")
+
+    /** Returns true for periodic read-only heartbeat polls that shouldn't crowd the Face's Today list. */
+    fun isBackgroundPollTool(toolName: String): Boolean = toolName in BACKGROUND_POLL_TOOLS
+
+    /** Flattens basic Markdown (`###`, `**bold**`, `` `code` ``, `- bullets`) for single-line previews. */
+    fun stripMarkdownForPreview(raw: String): String {
+        val noHeadings = MD_HEADING_RE.replace(raw, "")
+        val noBullets = MD_BULLET_RE.replace(noHeadings, "• ")
+        val noEmph = MD_EMPH_RE.replace(noBullets) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+        return WHITESPACE_RUN.replace(noEmph, " ").trim()
+    }
 
     /** Returns a trimmed Telegram @BotFather token if [raw] looks like one, else null. */
     fun extractBotFatherToken(raw: String?): String? {
