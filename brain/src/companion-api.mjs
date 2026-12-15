@@ -60,6 +60,8 @@ export class CompanionApiServer {
   #bridgeToken;
   #orderStore;
   #agyRunner;
+  #httpRunner;
+  #runnerBackend;
   #telegramChannel;
   #onExecuteOrder;
   #onReplyOrder;
@@ -71,6 +73,8 @@ export class CompanionApiServer {
     bridgeToken = '',
     orderStore = null,
     agyRunner = null,
+    httpRunner = null,
+    runnerBackend = 'auto',
     telegramChannel = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -84,6 +88,8 @@ export class CompanionApiServer {
     this.#bridgeToken = String(bridgeToken || '');
     this.#orderStore = orderStore;
     this.#agyRunner = agyRunner;
+    this.#httpRunner = httpRunner;
+    this.#runnerBackend = String(runnerBackend || 'auto').trim().toLowerCase() || 'auto';
     this.#telegramChannel = telegramChannel;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -210,10 +216,32 @@ export class CompanionApiServer {
 
     if (method === 'GET' && pathname === '/setup/status') {
       const agy = this.#agyRunner ? await this.#agyRunner.checkAvailable() : { installed: false, loggedIn: false };
+      const llm = this.#httpRunner
+        ? this.#httpRunner.getStatus()
+        : { configured: false, provider: 'gemini', model: '', endpoint: '' };
+      if (this.#telegramChannel) {
+        const preStatus = this.#telegramChannel.getStatus();
+        if (preStatus.configured && !preStatus.botUsername) {
+          await this.#telegramChannel.resolveBotUsername().catch(() => '');
+        }
+      }
       const telegram = this.#telegramChannel
         ? this.#telegramChannel.getStatus()
-        : { configured: false, paired: false, ownerChatId: '', pairingCode: '' };
-      return sendJson(res, 200, { ok: true, agy, telegram });
+        : { configured: false, paired: false, ownerChatId: '', pairingCode: '', botUsername: '', pairingUrl: '' };
+      const agyReady = Boolean(agy.installed && agy.loggedIn);
+      const httpReady = Boolean(llm.configured);
+      const active = this.#runnerBackend === 'http'
+        ? (httpReady ? 'http' : 'none')
+        : this.#runnerBackend === 'agy'
+          ? (agyReady ? 'agy' : 'none')
+          : (agyReady ? 'agy' : (httpReady ? 'http' : 'none'));
+      return sendJson(res, 200, {
+        ok: true,
+        agy,
+        llm,
+        runner: { backend: this.#runnerBackend, active, ready: active !== 'none' },
+        telegram,
+      });
     }
 
     if (method === 'POST' && pathname === '/setup/telegram') {
@@ -229,11 +257,44 @@ export class CompanionApiServer {
       if (body.ownerChatId !== undefined) {
         patch.ownerChatId = body.ownerChatId;
       }
-      const status = this.#telegramChannel.configure(patch);
+      if (body.botUsername !== undefined) {
+        patch.botUsername = body.botUsername;
+      }
+      let status = this.#telegramChannel.configure(patch);
       if (status.configured) {
+        if (!status.botUsername) {
+          await this.#telegramChannel.resolveBotUsername().catch(() => '');
+          status = this.#telegramChannel.getStatus();
+        }
         this.#telegramChannel.start();
       }
       return sendJson(res, 200, { ok: true, telegram: status });
+    }
+
+    if (method === 'POST' && pathname === '/setup/llm') {
+      const body = await readJsonBody(req);
+      if (!this.#httpRunner) {
+        return sendJson(res, 500, { ok: false, error: 'HTTP LLM runner not available' });
+      }
+      const patch = {};
+      if (body.provider !== undefined) patch.provider = body.provider;
+      if (body.apiKey !== undefined) {
+        if (typeof body.apiKey !== 'string') {
+          return sendJson(res, 400, { ok: false, error: 'apiKey must be a string' });
+        }
+        patch.apiKey = body.apiKey;
+      }
+      if (body.model !== undefined) patch.model = body.model;
+      if (body.endpoint !== undefined) patch.endpoint = body.endpoint;
+      if (Object.keys(patch).length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'At least one of apiKey, provider, model, endpoint is required' });
+      }
+      try {
+        const llm = this.#httpRunner.configure(patch);
+        return sendJson(res, 200, { ok: true, llm });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid LLM configuration' });
+      }
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

@@ -13,6 +13,7 @@ import { ApprovalRelay } from './approval-relay.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
 import { OrderStore } from './order-store.mjs';
 import { AgyRunner } from './agy-runner.mjs';
+import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
 import { CompanionApiServer } from './companion-api.mjs';
 
@@ -63,7 +64,7 @@ export function createHttpLlmClient(llmCfg = {}) {
 
 export function createBrainRuntime(
   cfg = loadConfig(),
-  { llmClient = null, agyRunner = null, fetchFn = fetch } = {}
+  { llmClient = null, agyRunner = null, httpRunner = null, fetchFn = fetch } = {}
 ) {
   const bridgeClient = new PailaMcpClient({
     baseUrl: cfg.bridgeUrl,
@@ -86,6 +87,29 @@ export function createBrainRuntime(
 
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const runner = agyRunner ?? new AgyRunner(cfg.agy);
+  const httpAgent = httpRunner ?? new HttpAgentRunner({
+    stateDir: cfg.stateDir,
+    provider: cfg.llm?.provider || 'gemini',
+    apiKey: cfg.llm?.apiKey || '',
+    model: cfg.llm?.model || '',
+    // Legacy fast/frontier endpoints speak PAILA's own LLM protocol; only reuse them as
+    // the base URL for an explicitly chosen OpenAI-compatible provider, never for Gemini.
+    endpoint: cfg.llm?.provider === 'openai'
+      ? (cfg.llm?.frontierEndpoint || cfg.llm?.fastEndpoint || '')
+      : '',
+    timeoutMs: cfg.llm?.timeoutMs || 30_000,
+    fetchFn,
+  });
+  const runnerBackend = cfg.runner?.backend || 'auto';
+
+  async function selectOrderRunner() {
+    if (runnerBackend === 'http') return httpAgent;
+    if (runnerBackend === 'agy') return runner;
+    const avail = await runner.checkAvailable();
+    if (avail.installed && avail.loggedIn) return runner;
+    if (httpAgent.isConfigured()) return httpAgent;
+    return runner;
+  }
 
   async function runOrderTurn(orderId, promptText, source) {
     const current = orderStore.getOrder(orderId);
@@ -96,7 +120,8 @@ export function createBrainRuntime(
 
     let res;
     try {
-      res = await runner.runPrompt(promptText, { conversationId: current.conversationId });
+      const activeRunner = await selectOrderRunner();
+      res = await activeRunner.runPrompt(promptText, { conversationId: current.conversationId });
     } catch (err) {
       res = {
         ok: false,
@@ -171,6 +196,8 @@ export function createBrainRuntime(
     bridgeToken: cfg.bridgeToken,
     orderStore,
     agyRunner: runner,
+    httpRunner: httpAgent,
+    runnerBackend,
     telegramChannel,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
@@ -188,6 +215,7 @@ export function createBrainRuntime(
     heartbeat,
     orderStore,
     agyRunner: runner,
+    httpRunner: httpAgent,
     telegramChannel,
     companionApi,
     executeOrder,

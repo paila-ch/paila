@@ -29,6 +29,7 @@ function extractPairingCandidate(text) {
 export class TelegramChannel {
   #filePath = '';
   #botToken = '';
+  #botUsername = '';
   #ownerChatId = '';
   #pairingCode = '';
   #onOrder;
@@ -76,17 +77,31 @@ export class TelegramChannel {
   }
 
   getStatus() {
+    const paired = Boolean(this.#ownerChatId);
+    const pairingUrl = !paired && this.#botUsername && this.#pairingCode
+      ? `https://t.me/${this.#botUsername}?start=${this.#pairingCode}`
+      : '';
     return {
       configured: Boolean(this.#botToken),
-      paired: Boolean(this.#ownerChatId),
+      paired,
       ownerChatId: this.#ownerChatId,
       pairingCode: this.#pairingCode,
+      botUsername: this.#botUsername,
+      pairingUrl,
     };
   }
 
-  configure({ botToken, ownerChatId } = {}) {
+  configure({ botToken, ownerChatId, botUsername } = {}) {
     if (botToken !== undefined) {
-      this.#botToken = String(botToken || '').trim();
+      const nextToken = String(botToken || '').trim();
+      if (nextToken !== this.#botToken && botUsername === undefined) {
+        this.#botUsername = '';
+      }
+      this.#botToken = nextToken;
+    }
+    if (botUsername !== undefined) {
+      const cleanUser = String(botUsername || '').trim().replace(/^@+/, '');
+      this.#botUsername = /^[A-Za-z0-9_]{3,64}$/.test(cleanUser) ? cleanUser : '';
     }
     if (ownerChatId !== undefined) {
       this.#ownerChatId = String(ownerChatId || '').trim();
@@ -99,6 +114,26 @@ export class TelegramChannel {
     }
     this.#save();
     return this.getStatus();
+  }
+
+  async resolveBotUsername() {
+    if (!this.#botToken) return '';
+    if (this.#botUsername) return this.#botUsername;
+    const token = this.#botToken;
+    const url = `https://api.telegram.org/bot${token}/getMe`;
+    // Bounded: this runs inline in /setup/status polling and must never hang the request.
+    const res = await this.#fetchFn(url, { method: 'GET', signal: AbortSignal.timeout(5_000) });
+    if (!res.ok) return '';
+    const data = await res.json().catch(() => null);
+    const rawUsername = typeof data?.result?.username === 'string'
+      ? data.result.username.trim().replace(/^@+/, '')
+      : '';
+    if (!/^[A-Za-z0-9_]{3,64}$/.test(rawUsername)) return '';
+    // Token was reconfigured while getMe was in flight: don't attach the old bot's username.
+    if (token !== this.#botToken) return '';
+    this.#botUsername = rawUsername;
+    this.#save();
+    return this.#botUsername;
   }
 
   start({ onError = null } = {}) {
@@ -280,6 +315,8 @@ export class TelegramChannel {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         this.#botToken = typeof parsed.botToken === 'string' ? parsed.botToken.trim() : '';
+        const loadedUser = typeof parsed.botUsername === 'string' ? parsed.botUsername.trim().replace(/^@+/, '') : '';
+        this.#botUsername = /^[A-Za-z0-9_]{3,64}$/.test(loadedUser) ? loadedUser : '';
         this.#ownerChatId = parsed.ownerChatId != null ? String(parsed.ownerChatId).trim() : '';
         this.#pairingCode = typeof parsed.pairingCode === 'string' ? parsed.pairingCode.trim() : '';
       }
@@ -293,6 +330,7 @@ export class TelegramChannel {
     const tmp = `${this.#filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     const payload = {
       botToken: this.#botToken,
+      botUsername: this.#botUsername,
       ownerChatId: this.#ownerChatId,
       pairingCode: this.#pairingCode,
     };

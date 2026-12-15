@@ -35,7 +35,12 @@ data class CompanionSetupStatus(
     val agyLoggedIn: Boolean,
     val telegramConfigured: Boolean,
     val telegramPaired: Boolean,
-    val telegramPairingCode: String
+    val telegramPairingCode: String,
+    val telegramBotUsername: String = "",
+    val telegramPairingUrl: String = "",
+    val llmConfigured: Boolean = false,
+    val llmProvider: String = "",
+    val runnerActive: String = ""
 )
 
 /**
@@ -114,6 +119,15 @@ class OrderApiClient(
         return parseSetupStatus(res.body)
     }
 
+    fun configureLlm(apiKey: String, provider: String = "gemini"): CompanionSetupStatus? {
+        val body = JSONObject()
+            .put("provider", provider)
+            .put("apiKey", apiKey)
+        val res = request("POST", "/setup/llm", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseSetupStatus(res.body)
+    }
+
     fun listOrdersAsync(limit: Int = 20, callback: (List<PailaOrder>?) -> Unit) {
         runAsync({ listOrders(limit) }, callback)
     }
@@ -136,6 +150,10 @@ class OrderApiClient(
 
     fun configureTelegramAsync(botToken: String, callback: (CompanionSetupStatus?) -> Unit) {
         runAsync({ configureTelegram(botToken) }, callback)
+    }
+
+    fun configureLlmAsync(apiKey: String, provider: String = "gemini", callback: (CompanionSetupStatus?) -> Unit) {
+        runAsync({ configureLlm(apiKey, provider) }, callback)
     }
 
     fun shutdown() {
@@ -281,13 +299,47 @@ class OrderApiClient(
             val root = JSONObject(trimmed)
             if (!root.optBoolean("ok", true)) return null
             val obj = root.optJSONObject("status") ?: root
+            val agyObj = obj.optJSONObject("agy")
+            val tgObj = obj.optJSONObject("telegram")
+            val llmObj = obj.optJSONObject("llm")
+            val runnerObj = obj.optJSONObject("runner")
             CompanionSetupStatus(
                 reachable = obj.optBoolean("reachable", true),
-                agyInstalled = obj.optBoolean("agyInstalled", false),
-                agyLoggedIn = obj.optBoolean("agyLoggedIn", false),
-                telegramConfigured = obj.optBoolean("telegramConfigured", false),
-                telegramPaired = obj.optBoolean("telegramPaired", false),
-                telegramPairingCode = optCleanString(obj, "telegramPairingCode")
+                agyInstalled = agyObj?.optBoolean("installed", false)
+                    ?: obj.optBoolean("agyInstalled", false),
+                agyLoggedIn = agyObj?.optBoolean("loggedIn", false)
+                    ?: obj.optBoolean("agyLoggedIn", false),
+                telegramConfigured = tgObj?.optBoolean("configured", false)
+                    ?: obj.optBoolean("telegramConfigured", false),
+                telegramPaired = tgObj?.optBoolean("paired", false)
+                    ?: obj.optBoolean("telegramPaired", false),
+                telegramPairingCode = if (tgObj != null) {
+                    optCleanString(tgObj, "pairingCode")
+                } else {
+                    optCleanString(obj, "telegramPairingCode")
+                },
+                telegramBotUsername = if (tgObj != null) {
+                    optCleanString(tgObj, "botUsername")
+                } else {
+                    optCleanString(obj, "telegramBotUsername")
+                },
+                telegramPairingUrl = if (tgObj != null) {
+                    optCleanString(tgObj, "pairingUrl")
+                } else {
+                    optCleanString(obj, "telegramPairingUrl")
+                },
+                llmConfigured = llmObj?.optBoolean("configured", false)
+                    ?: obj.optBoolean("llmConfigured", false),
+                llmProvider = if (llmObj != null) {
+                    optCleanString(llmObj, "provider")
+                } else {
+                    optCleanString(obj, "llmProvider")
+                },
+                runnerActive = if (runnerObj != null) {
+                    optCleanString(runnerObj, "active")
+                } else {
+                    optCleanString(obj, "runnerActive")
+                }
             )
         } catch (_: Exception) {
             null

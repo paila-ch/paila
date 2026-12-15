@@ -964,19 +964,44 @@ class MainActivity : Activity() {
         telegramSaveButton = ui.pill(tr("Telegram speichern", "Save Telegram"), PillStyle.PRIMARY) {
             saveTelegramToken(telegramTokenInput, telegramSaveButton)
         }
+        val telegramCopyLinkButton = ui.pill(tr("Kopplungs-Link kopieren", "Copy pairing link"), PillStyle.SECONDARY) {
+            val link = cachedSetupStatus?.telegramPairingUrl.orEmpty()
+            if (link.isNotBlank()) {
+                copySensitiveClip("PAILA Telegram link", link)
+                toast(tr("Kopplungs-Link kopiert.", "Pairing link copied."))
+            }
+        }
+        val geminiKeyInput = styledInput(
+            tr("Gemini API-Key (optional, ohne agy)…", "Gemini API key (optional, no agy)…"),
+            minLinesCount = 1,
+            maxLinesCount = 1,
+            singleLine = true
+        )
+        lateinit var geminiSaveButton: Button
+        geminiSaveButton = ui.pill(tr("API-Key speichern", "Save API Key"), PillStyle.SECONDARY) {
+            saveGeminiApiKey(geminiKeyInput, geminiSaveButton)
+        }
         val supportStatusView = ui.text("", 14f, palette.textMuted)
 
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Assistent, Telegram & Support", "Assistant, Telegram & support")))
             addView(assistantStatusView, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("Bootstrap-Befehl kopieren", "Copy bootstrap command"), PillStyle.SECONDARY) {
+                copyBootstrapCommand()
+            }, ui.blockParams(bottomMarginDp = 10))
             addView(ui.pill(tr("Termux / agy öffnen", "Open Termux / agy"), PillStyle.SECONDARY) {
                 if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
                     toast(tr("Termux ist noch nicht installiert.", "Termux is not installed yet."))
                 }
             }, ui.blockParams(bottomMarginDp = 14))
 
+            addView(ui.sectionLabel(tr("KI-Backend (ohne agy)", "AI backend (no agy)")))
+            addView(geminiKeyInput, ui.blockParams(bottomMarginDp = 10))
+            addView(geminiSaveButton, ui.blockParams(bottomMarginDp = 14))
+
             addView(ui.sectionLabel("Telegram Bot"))
             addView(telegramStatusView, ui.blockParams(bottomMarginDp = 10))
+            addView(telegramCopyLinkButton, ui.blockParams(bottomMarginDp = 10))
             addView(telegramTokenInput, ui.blockParams(bottomMarginDp = 10))
             addView(telegramSaveButton, ui.blockParams(bottomMarginDp = 14))
 
@@ -1039,14 +1064,25 @@ class MainActivity : Activity() {
                         else -> no
                     },
                     "agy CLI: " + (if (setup?.agyInstalled == true) yes else no) +
-                        "  ·  Login: " + (if (setup?.agyLoggedIn == true) yes else no)
+                        "  ·  Login: " + (if (setup?.agyLoggedIn == true) yes else no),
+                    tr("API-Fallback (Gemini): ", "API fallback (Gemini): ") +
+                        (if (setup?.llmConfigured == true) yes else no) +
+                        if (!setup?.runnerActive.isNullOrBlank()) tr("  ·  Aktiv: ", "  ·  Active: ") + setup?.runnerActive else ""
                 ).joinToString("\n")
             )
+            val pairingUrl = setup?.telegramPairingUrl.orEmpty()
+            telegramCopyLinkButton.visibility = if (pairingUrl.isNotBlank() && setup?.telegramPaired != true) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
             telegramStatusView.update(
                 when {
                     setup == null -> tr("Status wird geprüft…", "Checking status…")
                     !setup.reachable -> tr("Nicht erreichbar (Brain-API starten).", "Unreachable (start Brain API).")
                     setup.telegramPaired -> tr("Verbunden ✓", "Connected ✓")
+                    setup.telegramConfigured && pairingUrl.isNotBlank() ->
+                        tr("Link: $pairingUrl\nCode: ${setup.telegramPairingCode}", "Link: $pairingUrl\nCode: ${setup.telegramPairingCode}")
                     setup.telegramConfigured && setup.telegramPairingCode.isNotBlank() ->
                         tr("Kopplungscode: ${setup.telegramPairingCode}", "Pairing code: ${setup.telegramPairingCode}")
                     setup.telegramConfigured -> tr("Eingerichtet (warte auf Kopplung).", "Configured (waiting for pairing).")
@@ -1563,13 +1599,47 @@ class MainActivity : Activity() {
             if (isFinishing || isDestroyed) return@configureTelegramAsync
             if (status != null) {
                 input.setText("")
-                cachedSetupStatus = status
                 toast(tr("Telegram-Konfiguration gespeichert.", "Telegram configuration saved."))
-                refreshCurrentScreen()
+                fetchSetupStatus()
             } else {
                 toast(tr("Telegram konnte nicht gespeichert werden (Brain-API prüfen).", "Couldn't save Telegram (check Brain API)."))
             }
         }
+    }
+
+    private fun saveGeminiApiKey(input: EditText, saveButton: Button) {
+        val key = input.text.toString().trim()
+        if (key.isEmpty()) {
+            toast(tr("Bitte zuerst einen Gemini API-Key eingeben.", "Please enter a Gemini API key first."))
+            return
+        }
+        ui.setPillEnabled(saveButton, false)
+        orderApiClient.configureLlmAsync(key, "gemini") { status ->
+            ui.setPillEnabled(saveButton, true)
+            if (isFinishing || isDestroyed) return@configureLlmAsync
+            if (status != null) {
+                input.setText("")
+                toast(tr("API-Key gespeichert.", "API key saved."))
+                fetchSetupStatus()
+            } else {
+                toast(tr("API-Key konnte nicht gespeichert werden (Brain-API prüfen).", "Couldn't save API key (check Brain API)."))
+            }
+        }
+    }
+
+    private fun copyBootstrapCommand() {
+        val token = getSharedPreferences(PailaBridgeService.PREFS_NAME, MODE_PRIVATE)
+            .getString(PailaBridgeService.KEY_BRIDGE_TOKEN, "")
+            .orEmpty()
+            .trim()
+        if (token.isEmpty()) {
+            toast(tr("Bridge-Token ist noch nicht bereit.", "Bridge token is not ready yet."))
+            return
+        }
+        val escaped = token.replace("'", "'\\''")
+        val cmd = "curl -fsSL https://raw.githubusercontent.com/paila-ch/paila/main/brain/scripts/bootstrap.sh | bash -s -- --bridge-token '$escaped' --start"
+        copySensitiveClip("PAILA bootstrap", cmd)
+        toast(tr("Bootstrap-Befehl kopiert — in Termux einfügen.", "Bootstrap command copied — paste in Termux."))
     }
 
     private fun startPolling() {

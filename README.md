@@ -17,7 +17,7 @@ Quick browser-local QR onboarding: **[`https://paila.io/setup/`](https://paila.i
   - `approval-relay.mjs` — Deduplicated Tier-2 owner approval relay to the user's personal phone
   - `heartbeat.mjs` & `index.mjs` — Adaptive heartbeat daemon & CLI
 - `provisioning/` — Phase 3 zero-root Android Enterprise Device-Owner QR provisioning generator (`npm run provision:qr`), plus `PailaDeviceAdminReceiver`, `DeviceOwnerController`, `PailaBootReceiver`, physical Pause kill-switch (`PolicyGate.paused`), and Live Status Face UI in `android/app/`.
-- `docs/MCP_SPEC.md`, `docs/ARCHITECTURE.md`, & `docs/PHASE3_DEVICE_OWNER.md` — Protocol, architecture, and QR provisioning specifications.
+- `docs/MCP_SPEC.md`, `docs/ARCHITECTURE.md`, `docs/PHASE3_DEVICE_OWNER.md`, & `docs/INSTALLATION.md` — Protocol, architecture, QR provisioning, and simplified installation guides.
 
 ## Quick Start
 

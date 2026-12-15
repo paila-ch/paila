@@ -1,0 +1,45 @@
+# PAILA Simplified Installation Guide
+
+PAILA runs on **its own dedicated smartphone** — never on the boss's personal phone. All setup automation targets PAILA's dedicated phone, while the boss's phone only ever scans QR codes / opens deep-links.
+
+## 1. Zero-Root QR Provisioning (Dedicated PAILA Phone)
+1. Factory-reset PAILA's dedicated Android phone (Android 8.0+ / API 26+).
+2. On the Welcome screen, tap **6 times** and scan the QR code from **[`https://paila.io/setup/`](https://paila.io/setup/)** (or generated via `npm run provision:qr`).
+3. PAILA installs `io.paila.bridge` as Device Owner, connects to Wi-Fi, grants runtime permissions automatically, and launches the Live Companion Face.
+
+### Alternative: White-Glove USB/ADB Provisioning
+For development or concierge setup on a clean dedicated phone over USB/ADB:
+```bash
+npm run provision:adb -- \
+  --apk dist/app-debug.apk \
+  --set-device-owner \
+  --launch \
+  --verify
+```
+Pass `--dry-run` to inspect commands without modifying the device, or `--termux-apk` / `--termux-boot-apk` to install Termux in the same pass.
+
+## 2. One-Command Brain Bootstrap (No Manual `paila.env`)
+1. On PAILA's phone, open **Settings → Assistent, Telegram & Support** and tap **Copy bootstrap command** (automatically embeds `PAILA_BRIDGE_TOKEN`).
+2. Paste into Termux (or Pixel Android 15+ AVF Linux Terminal):
+   ```bash
+   ./brain/scripts/bootstrap.sh \
+     --bridge-token '<PAILA_BRIDGE_TOKEN>' \
+     --gemini-key '<OPTIONAL_GEMINI_API_KEY>' \
+     --start
+   ```
+   - Automatically installs Node.js 22+ and git if missing.
+   - Writes mode-`0600` `~/.paila/paila.env`.
+   - Configures `~/.termux/boot/start-paila.sh` on Termux for automatic start on reboot.
+
+## 3. AI Backend (`agy` or Zero-`agy` Gemini API)
+PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
+- **Full `agy` mode (Google AI / Antigravity subscription OAuth):** Run `agy` in on-phone Linux (Pixel AVF or Termux `proot-distro` Debian) or on a remote Linux host (Variant 1).
+- **Zero-`agy` API mode:** Paste a Gemini API key directly in **Settings → AI backend (no agy)** (calls `POST /setup/llm`, stored in `~/.paila/state/llm.json` with mode `0600`) or pass `--gemini-key` to `bootstrap.sh`. Uses a plain Gemini API key (sent as `x-goog-api-key`); OAuth is not supported in this mode. A key saved via the app (`llm.json`) takes precedence over `PAILA_GEMINI_API_KEY` in `paila.env`.
+
+## 4. Telegram Pairing (Boss's Phone)
+1. Paste a `@BotFather` token in **Settings → Telegram Bot** (or pass `--telegram-token` to `bootstrap.sh`).
+2. PAILA resolves the bot username automatically via `getMe` and displays a one-tap deep-link:
+   ```text
+   https://t.me/<your_paila_bot>?start=<6-digit-code>
+   ```
+3. Tap **Copy pairing link** (or open it on the boss's phone) and tap **Start** in Telegram. The 6-digit pairing lock binds exclusively to the boss's chat ID.

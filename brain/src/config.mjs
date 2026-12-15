@@ -35,10 +35,15 @@ export const DEFAULT_CONFIG = Object.freeze({
     timeoutMs: 10_000,
   }),
   llm: Object.freeze({
+    provider: 'gemini',
+    model: 'gemini-2.5-flash',
     fastEndpoint: '',
     frontierEndpoint: '',
     apiKey: '',
     timeoutMs: 20_000,
+  }),
+  runner: Object.freeze({
+    backend: 'auto',
   }),
   companionApi: Object.freeze({
     host: '127.0.0.1',
@@ -215,6 +220,13 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
       ),
     },
     llm: {
+      provider: (() => {
+        const p = String(env.PAILA_LLM_PROVIDER ?? fileCfg.llm?.provider ?? DEFAULT_CONFIG.llm.provider)
+          .trim()
+          .toLowerCase();
+        return p === 'openai' ? 'openai' : 'gemini';
+      })(),
+      model: String(env.PAILA_LLM_MODEL ?? fileCfg.llm?.model ?? DEFAULT_CONFIG.llm.model).trim() || DEFAULT_CONFIG.llm.model,
       fastEndpoint: validateOptionalHttpUrl(
         env.PAILA_LLM_FAST_ENDPOINT ?? fileCfg.llm?.fastEndpoint ?? '',
         'llm.fastEndpoint'
@@ -223,12 +235,21 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         env.PAILA_LLM_FRONTIER_ENDPOINT ?? fileCfg.llm?.frontierEndpoint ?? '',
         'llm.frontierEndpoint'
       ),
-      apiKey: String(env.PAILA_LLM_API_KEY ?? fileCfg.llm?.apiKey ?? ''),
+      apiKey: String(env.PAILA_LLM_API_KEY ?? env.PAILA_GEMINI_API_KEY ?? fileCfg.llm?.apiKey ?? ''),
       timeoutMs: toPositiveInt(
         env.PAILA_LLM_TIMEOUT_MS ?? fileCfg.llm?.timeoutMs,
         DEFAULT_CONFIG.llm.timeoutMs,
         { min: 1_000, max: 120_000 }
       ),
+    },
+    runner: {
+      backend: (() => {
+        const b = String(env.PAILA_RUNNER ?? fileCfg.runner?.backend ?? DEFAULT_CONFIG.runner.backend)
+          .trim()
+          .toLowerCase();
+        if (b === 'agy' || b === 'http' || b === 'auto') return b;
+        throw new TypeError(`runner.backend must be one of auto, agy, http (got "${b}")`);
+      })(),
     },
     companionApi: {
       host: String(fileCfg.companionApi?.host ?? DEFAULT_CONFIG.companionApi.host).trim() || '127.0.0.1',
