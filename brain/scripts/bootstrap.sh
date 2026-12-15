@@ -262,7 +262,7 @@ configure_termux_boot() {
   cat >"$boot_script" <<EOF
 #!/data/data/com.termux/files/usr/bin/sh
 termux-wake-lock >/dev/null 2>&1 || true
-exec "$REPO_ROOT/brain/scripts/run-brain.sh" --daemon >>"$PAILA_HOME/logs/brain.log" 2>&1
+exec /data/data/com.termux/files/usr/bin/bash "$REPO_ROOT/brain/scripts/run-brain.sh" --daemon >>"$PAILA_HOME/logs/brain.log" 2>&1
 EOF
   chmod 700 "$boot_script"
 }
@@ -332,15 +332,15 @@ configure_agy_mcp
 
 if [ "$DRY_RUN" -eq 0 ]; then
   echo "[paila-bootstrap] Running smoke test..."
-  (cd "$REPO_ROOT" && PAILA_ENV_FILE="$ENV_FILE" "$REPO_ROOT/brain/scripts/run-brain.sh" --status </dev/null >/dev/null)
+  (cd "$REPO_ROOT" && PAILA_ENV_FILE="$ENV_FILE" bash "$REPO_ROOT/brain/scripts/run-brain.sh" --status </dev/null >/dev/null)
 fi
 
 if [ "$START_DAEMON" -eq 1 ]; then
   echo "[paila-bootstrap] Starting PAILA Brain daemon in background..."
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] nohup $REPO_ROOT/brain/scripts/run-brain.sh --daemon >>$PAILA_HOME/logs/brain.log 2>&1 &"
+    echo "[dry-run] nohup bash $REPO_ROOT/brain/scripts/run-brain.sh --daemon >>$PAILA_HOME/logs/brain.log 2>&1 &"
   else
-    nohup "$REPO_ROOT/brain/scripts/run-brain.sh" --daemon >>"$PAILA_HOME/logs/brain.log" 2>&1 &
+    nohup bash "$REPO_ROOT/brain/scripts/run-brain.sh" --daemon >>"$PAILA_HOME/logs/brain.log" 2>&1 &
   fi
 fi
 
