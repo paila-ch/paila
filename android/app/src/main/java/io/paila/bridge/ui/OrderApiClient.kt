@@ -44,6 +44,13 @@ data class CompanionSetupStatus(
     val lanSetupUrl: String = ""
 )
 
+data class HubSupportResponse(
+    val ok: Boolean,
+    val summary: String,
+    val model: String = "",
+    val error: String = ""
+)
+
 /**
  * Lightweight dependency-free HTTP client for the local PAILA Brain Companion API (127.0.0.1:8780).
  */
@@ -53,6 +60,10 @@ class OrderApiClient(
 ) {
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "paila-order-api").apply { isDaemon = true }
+    }
+    // Separate lane: a Support Hub check can take up to ~70 s and must not block local order/setup polling.
+    private val supportExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "paila-support-hub").apply { isDaemon = true }
     }
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -174,13 +185,83 @@ class OrderApiClient(
         runAsync({ startLanSetupSession() }, callback)
     }
 
-    fun shutdown() {
-        executor.shutdownNow()
+    fun requestHubSupport(
+        hubUrl: String,
+        supportToken: String,
+        deviceModel: String,
+        appVersion: String,
+        note: String
+    ): HubSupportResponse {
+        val cleanBase = hubUrl.trim().trimEnd('/')
+        if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) {
+            return HubSupportResponse(ok = false, summary = "", error = "Invalid Support Hub URL")
+        }
+        val cleanToken = supportToken.trim()
+        if (cleanToken.isEmpty()) {
+            return HubSupportResponse(ok = false, summary = "", error = "Support token not configured")
+        }
+        val body = JSONObject()
+            .put("channel", "app")
+            .put("deviceModel", deviceModel)
+            .put("appVersion", appVersion)
+            .put("note", note)
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("$cleanBase/api/paila/support")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 8_000
+                readTimeout = 70_000
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                setRequestProperty("Authorization", "Bearer $cleanToken")
+            }
+            val payload = body.toString().toByteArray(StandardCharsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val root = try { JSONObject(text) } catch (_: Exception) { null }
+            if (code in 200..299 && root != null && root.optBoolean("ok", false)) {
+                HubSupportResponse(
+                    ok = true,
+                    summary = optCleanString(root, "summary"),
+                    model = optCleanString(root, "model")
+                )
+            } else {
+                HubSupportResponse(
+                    ok = false,
+                    summary = "",
+                    error = root?.let { optCleanString(it, "error") }.orEmpty().ifBlank { "HTTP $code" }
+                )
+            }
+        } catch (e: Exception) {
+            HubSupportResponse(ok = false, summary = "", error = e.message ?: "Hub unreachable")
+        } finally {
+            conn?.disconnect()
+        }
     }
 
-    private fun <T> runAsync(work: () -> T, callback: (T) -> Unit) {
+    fun requestHubSupportAsync(
+        hubUrl: String,
+        supportToken: String,
+        deviceModel: String,
+        appVersion: String,
+        note: String,
+        callback: (HubSupportResponse) -> Unit
+    ) {
+        runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note) }, callback, supportExecutor)
+    }
+
+    fun shutdown() {
+        executor.shutdownNow()
+        supportExecutor.shutdownNow()
+    }
+
+    private fun <T> runAsync(work: () -> T, callback: (T) -> Unit, on: ExecutorService = executor) {
         try {
-            executor.execute {
+            on.execute {
                 val result = work()
                 mainHandler.post { callback(result) }
             }

@@ -244,6 +244,102 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(ordersReceived.length, 1); // update from chat 9999 rejected in poll
   });
 
+  it('TelegramChannel /support routes inline and follow-up notes to onSupport only for the paired owner', async () => {
+    const stateDir = path.join(tmpDir, 'tg-support-state');
+    const sent = [];
+    const supportCalls = [];
+    const ordersReceived = [];
+    const fakeFetch = async (url, init = {}) => {
+      if (url.includes('/sendMessage')) {
+        sent.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const tg = new TelegramChannel({
+      botToken: '123456:SECRET_TG_TOKEN',
+      ownerChatId: '4242',
+      stateDir,
+      fetchFn: fakeFetch,
+      onOrder: async (payload) => {
+        ordersReceived.push(payload);
+        return { id: 'ord_x', summary: 'order done' };
+      },
+      onSupport: async (payload) => {
+        supportCalls.push(payload);
+        return `hub: ${payload.note || 'checkup'}`;
+      },
+    });
+
+    // Non-owner cannot trigger support
+    const unauth = await tg.handleUpdate({ update_id: 1, message: { chat: { id: 9999 }, text: '/support help' } });
+    assert.equal(unauth.accepted, false);
+    assert.equal(supportCalls.length, 0);
+
+    // Inline note
+    const inline = await tg.handleUpdate({ update_id: 2, message: { chat: { id: 4242 }, text: '/support Wi-Fi drops' } });
+    assert.equal(inline.command, 'support');
+    assert.deepEqual(supportCalls.at(-1), { note: 'Wi-Fi drops', channel: 'telegram' });
+    assert.equal(sent.at(-1).text, 'hub: Wi-Fi drops');
+
+    // Bare /support prompts, next message becomes the note ("check" => empty note)
+    const prompt = await tg.handleUpdate({ update_id: 3, message: { chat: { id: 4242 }, text: '/support@PailaBot' } });
+    assert.equal(prompt.command, 'support_prompt');
+    await tg.handleUpdate({ update_id: 4, message: { chat: { id: 4242 }, text: 'check' } });
+    assert.deepEqual(supportCalls.at(-1), { note: '', channel: 'telegram' });
+    assert.equal(sent.at(-1).text, 'hub: checkup');
+
+    // Awaiting state is cleared: the next message is a normal order again
+    await tg.handleUpdate({ update_id: 5, message: { chat: { id: 4242 }, text: 'Check my inbox' } });
+    assert.equal(supportCalls.length, 2);
+    assert.equal(ordersReceived.length, 1);
+    assert.equal(sent.at(-1).text, 'order done');
+  });
+
+  it('support config is redacted and the runtime posts to the Support Hub with a bounded request', async () => {
+    const stateDir = path.join(tmpDir, 'support-rt-state');
+    const cfg = loadConfig({
+      env: {
+        PAILA_STATE_DIR: stateDir,
+        PAILA_SUPPORT_HUB_URL: 'https://hub.example.test/',
+        PAILA_SUPPORT_TOKEN: 'support_secret_tok',
+      },
+    });
+    assert.equal(cfg.support.hubUrl, 'https://hub.example.test');
+    assert.equal(cfg.support.token, 'support_secret_tok');
+    assert.equal(JSON.stringify(redactConfig(cfg)).includes('support_secret_tok'), false);
+    assert.throws(() => loadConfig({ env: { PAILA_STATE_DIR: stateDir, PAILA_SUPPORT_HUB_URL: 'ftp://x' } }), TypeError);
+
+    const hubCalls = [];
+    const sent = [];
+    const fetchFn = async (url, init = {}) => {
+      if (url.includes('/sendMessage')) {
+        sent.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+      }
+      if (url === 'https://hub.example.test/api/paila/support') {
+        hubCalls.push(init);
+        return { ok: true, status: 200, json: async () => ({ ok: true, summary: 'Device looks healthy.' }) };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '1:TG', ownerChatId: '4242' } },
+      { fetchFn }
+    );
+    try {
+      await rt.telegramChannel.handleUpdate({ update_id: 1, message: { chat: { id: 4242 }, text: '/support slow phone' } });
+      assert.equal(hubCalls.length, 1);
+      assert.equal(hubCalls[0].method, 'POST');
+      assert.equal(hubCalls[0].headers.Authorization, 'Bearer support_secret_tok');
+      assert.deepEqual(JSON.parse(hubCalls[0].body), { note: 'slow phone', channel: 'telegram' });
+      assert.ok(hubCalls[0].signal instanceof AbortSignal);
+      assert.equal(sent.at(-1).text, 'Device looks healthy.');
+    } finally {
+      await rt.telegramChannel.stop();
+    }
+  });
+
   it('CompanionApiServer enforces Bearer auth, handles orders/reply/setup endpoints, and rejects bad payloads', async () => {
     const stateDir = path.join(tmpDir, 'api-state');
     const cfg = loadConfig({

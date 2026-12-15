@@ -70,6 +70,9 @@ object PailaTheme {
     const val KEY_LANG = "ui_lang"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     const val KEY_DEV_UNLOCKED = "dev_unlocked"
+    const val KEY_SUPPORT_HUB_URL = "support_hub_url"
+    const val KEY_SUPPORT_TOKEN = "support_token"
+    const val DEFAULT_SUPPORT_HUB_URL = "https://hub.gentle-te.ch"
 
     const val THEME_AUTO = "auto"
     const val THEME_PAPER = PailaHumanFormatter.THEME_PAPER
@@ -128,6 +131,21 @@ object PailaTheme {
 
     fun setDeveloperUnlocked(context: Context, unlocked: Boolean) {
         prefs(context).edit().putBoolean(KEY_DEV_UNLOCKED, unlocked).apply()
+    }
+
+    fun supportHubUrl(context: Context): String =
+        prefs(context).getString(KEY_SUPPORT_HUB_URL, DEFAULT_SUPPORT_HUB_URL)
+            ?.trim()?.ifBlank { DEFAULT_SUPPORT_HUB_URL } ?: DEFAULT_SUPPORT_HUB_URL
+
+    fun setSupportHubUrl(context: Context, url: String) {
+        prefs(context).edit().putString(KEY_SUPPORT_HUB_URL, url.trim()).apply()
+    }
+
+    fun supportToken(context: Context): String =
+        prefs(context).getString(KEY_SUPPORT_TOKEN, "")?.trim().orEmpty()
+
+    fun setSupportToken(context: Context, token: String) {
+        prefs(context).edit().putString(KEY_SUPPORT_TOKEN, token.trim()).apply()
     }
 
     fun roundedBox(fillColor: Int, strokeColor: Int, strokeWidthPx: Int, radiusPx: Float): GradientDrawable =

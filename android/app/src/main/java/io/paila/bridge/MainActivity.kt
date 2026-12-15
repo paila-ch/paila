@@ -82,7 +82,7 @@ import java.util.Locale
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { WIZARD, FACE, ALL_TODAY, SETTINGS, DEVELOPER, ORDER_DETAIL }
+    private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL }
 
     private data class LiveSnapshot(
         val paused: Boolean,
@@ -138,6 +138,8 @@ class MainActivity : Activity() {
     private var brainReachable: Boolean? = null
     private var whisperMessage: String = ""
     private var pendingSubmittedOrderId: String? = null
+    private var supportCheckBusy = false
+    private var lastSupportResult: String = ""
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var setupPollInFlight = false
@@ -340,6 +342,7 @@ class MainActivity : Activity() {
             Screen.WIZARD -> buildWizard(column)
             Screen.FACE -> buildFace(column)
             Screen.ALL_TODAY -> buildAllToday(column)
+            Screen.SUPPORT -> buildSupport(column)
             Screen.SETTINGS -> buildSettings(column)
             Screen.DEVELOPER -> buildDeveloper(column)
             Screen.ORDER_DETAIL -> buildOrderDetail(column)
@@ -419,7 +422,7 @@ class MainActivity : Activity() {
             showScreen(Screen.FACE)
             true
         }
-        screen == Screen.ALL_TODAY -> {
+        screen == Screen.ALL_TODAY || screen == Screen.SUPPORT -> {
             showScreen(Screen.FACE)
             true
         }
@@ -447,8 +450,9 @@ class MainActivity : Activity() {
         val consumesBack = screen == Screen.SETTINGS ||
             screen == Screen.DEVELOPER ||
             screen == Screen.ALL_TODAY ||
+            screen == Screen.SUPPORT ||
             screen == Screen.ORDER_DETAIL ||
-            (screen == Screen.WIZARD && (wizardStep > 1 || wizardOpenedFromSettings))
+            (screen == Screen.WIZARD && (wizardStep > wizardMinStep || wizardOpenedFromSettings))
         val registered = backCallback as OnBackInvokedCallback?
         if (consumesBack && registered == null) {
             val callback = OnBackInvokedCallback { navigateBack() }
@@ -581,9 +585,14 @@ class MainActivity : Activity() {
             addView(sendOrderButton)
         }
         everydayControls.addView(typeCard)
-        everydayControls.addView(ui.row(ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.QUIET) { sayHello() }, pauseButton).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-        })
+        val supportFrontButton = ui.pill(tr("Support", "Support"), PillStyle.QUIET) {
+            showScreen(Screen.SUPPORT)
+        }
+        everydayControls.addView(
+            ui.row(ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.QUIET) { sayHello() }, pauseButton, supportFrontButton).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
+            }
+        )
         column.addView(everydayControls)
 
         // Merged Today list (max 4 rows) + "All" paged screen
@@ -675,6 +684,112 @@ class MainActivity : Activity() {
 
                 renderToday(todayList, allLink)
             }
+        }
+    }
+
+    private fun buildSupport(column: LinearLayout): () -> Unit {
+        val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
+        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = ui.dp(14)
+        })
+        column.addView(ui.text(tr("Hilfe & Support", "Help & Support"), 24f, bold = true), ui.blockParams(bottomMarginDp = 6))
+        column.addView(
+            ui.text(
+                tr(
+                    "Wobei brauchst du Hilfe? Der Support-Hub prüft dieses Gerät automatisch und antwortet dir direkt hier.",
+                    "What do you need help with? The Support Hub checks this device automatically and replies right here."
+                ),
+                15f,
+                palette.textMuted
+            ),
+            ui.blockParams(bottomMarginDp = 14)
+        )
+
+        val noteInput = styledInput(
+            tr("Wobei brauchst du Hilfe? (optional — leer für schnellen Check)", "What do you need help with? (optional — blank for quick check)"),
+            minLinesCount = 2,
+            maxLinesCount = 4
+        )
+        lateinit var connectBtn: Button
+        connectBtn = ui.pill(tr("Mit Support-Hub verbinden", "Connect to Support Hub"), PillStyle.PRIMARY) {
+            startHubSupport(noteInput.text.toString(), connectBtn)
+        }
+        val tunnelBtn = ui.pill(tr("Support-Tunnel öffnen", "Open support tunnel"), PillStyle.SECONDARY) {
+            if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
+                toast(tr("Support-Tunnel ist nicht installiert.", "Support tunnel is not installed."))
+            }
+        }
+        column.addView(ui.card().apply {
+            addView(noteInput, ui.blockParams(bottomMarginDp = 12))
+            addView(connectBtn, ui.blockParams(bottomMarginDp = 10))
+            addView(tunnelBtn)
+        })
+
+        val resultView = ui.text("", 15f, palette.textPrimary)
+        val resultCard = ui.card().apply {
+            visibility = View.GONE
+            addView(ui.sectionLabel(tr("Antwort vom Support-Hub", "Support Hub reply")))
+            addView(resultView)
+        }
+        column.addView(resultCard)
+
+        return {
+            ui.setPillEnabled(connectBtn, !supportCheckBusy)
+            connectBtn.update(
+                if (supportCheckBusy) tr("⏳  Hub prüft Gerät…", "⏳  Hub checking device…")
+                else tr("Mit Support-Hub verbinden", "Connect to Support Hub")
+            )
+            if (lastSupportResult.isNotBlank()) {
+                resultCard.visibility = View.VISIBLE
+                resultView.update(renderSimpleMarkdown(lastSupportResult))
+            } else {
+                resultCard.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun startHubSupport(rawNote: String, button: Button) {
+        if (supportCheckBusy) return
+        val hubUrl = PailaTheme.supportHubUrl(this)
+        val token = PailaTheme.supportToken(this)
+        if (token.isBlank()) {
+            // Still launch the tunnel so concierge support can connect even before token is set
+            val tunnelStarted = SetupCompanionHelper.startSupportTunnel(this)
+            lastSupportResult = if (tunnelStarted) {
+                tr(
+                    "Support-Tunnel geöffnet. Für die automatische Hub-Prüfung bitte im Entwickler-Bereich den Support-Token hinterlegen.",
+                    "Support tunnel opened. For automatic Hub triage, add the Support token in the Developer drawer."
+                )
+            } else {
+                tr(
+                    "Kein Support-Token hinterlegt und Support-Tunnel ist nicht installiert. Bitte im Entwickler-Bereich den Support-Token hinterlegen.",
+                    "No Support token set and the support tunnel is not installed. Add the Support token in the Developer drawer."
+                )
+            }
+            refreshCurrentScreen()
+            return
+        }
+        supportCheckBusy = true
+        lastSupportResult = tr("⏳  Verbinde mit Support-Hub und prüfe Gerät…", "⏳  Connecting to Support Hub and checking device…")
+        refreshCurrentScreen()
+        orderApiClient.requestHubSupportAsync(
+            hubUrl = hubUrl,
+            supportToken = token,
+            deviceModel = Build.MODEL ?: "Android",
+            appVersion = appVersionString(),
+            note = rawNote.trim()
+        ) { res ->
+            supportCheckBusy = false
+            if (isFinishing || isDestroyed) return@requestHubSupportAsync
+            lastSupportResult = if (res.ok && res.summary.isNotBlank()) {
+                res.summary
+            } else {
+                tr(
+                    "Support-Hub gerade nicht erreichbar (${res.error}). Du kannst den Support-Tunnel trotzdem unten öffnen.",
+                    "Support Hub unreachable right now (${res.error}). You can still open the support tunnel below."
+                )
+            }
+            refreshCurrentScreen()
         }
     }
 
@@ -1539,6 +1654,28 @@ class MainActivity : Activity() {
             addView(telegramSaveButton)
         })
 
+        // Support Hub config (URL + token)
+        val hubUrlInput = styledInput(tr("Support-Hub URL…", "Support Hub URL…"), singleLine = true).apply {
+            setText(PailaTheme.supportHubUrl(this@MainActivity))
+        }
+        val hubTokenInput = styledInput(tr("Support-Token…", "Support token…"), singleLine = true)
+        val hubSaveButton = ui.pill(tr("Support-Hub speichern", "Save Support Hub"), PillStyle.SECONDARY) {
+            val u = hubUrlInput.text.toString().trim()
+            val t = hubTokenInput.text.toString().trim()
+            if (u.isNotBlank()) PailaTheme.setSupportHubUrl(this@MainActivity, u)
+            if (t.isNotBlank()) {
+                PailaTheme.setSupportToken(this@MainActivity, t)
+                hubTokenInput.setText("")
+            }
+            toast(tr("Support-Hub gespeichert.", "Support Hub saved."))
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel("Support Hub"))
+            addView(hubUrlInput, ui.blockParams(bottomMarginDp = 8))
+            addView(hubTokenInput, ui.blockParams(bottomMarginDp = 8))
+            addView(hubSaveButton)
+        })
+
         // Device Owner & Kiosk controls
         val ownerStatus = ui.text("", 14f, palette.textMuted)
         val kioskButton = ui.pill("", PillStyle.SECONDARY) { toggleKioskLockTask() }
@@ -2127,6 +2264,7 @@ class MainActivity : Activity() {
 
     private fun shouldPollCurrentScreen(): Boolean = when (screen) {
         Screen.FACE, Screen.ORDER_DETAIL, Screen.ALL_TODAY -> true
+        Screen.SUPPORT -> false
         Screen.WIZARD -> wizardStep >= 3
         Screen.SETTINGS, Screen.DEVELOPER -> true
     }
@@ -2150,6 +2288,7 @@ class MainActivity : Activity() {
                 if (cachedSetupStatus?.telegramPaired != true) fetchSetupStatus()
             }
             Screen.ORDER_DETAIL -> fetchSelectedOrderDetail()
+            Screen.SUPPORT -> {}
             Screen.SETTINGS, Screen.DEVELOPER -> fetchSetupStatus()
             Screen.WIZARD -> if (wizardStep >= 3) fetchSetupStatus()
         }

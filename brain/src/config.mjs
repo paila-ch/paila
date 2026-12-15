@@ -53,6 +53,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     botToken: '',
     ownerChatId: '',
   }),
+  support: Object.freeze({
+    hubUrl: 'https://hub.gentle-te.ch',
+    token: '',
+  }),
   agy: Object.freeze({
     bin: 'agy',
     mode: 'auto',
@@ -264,6 +268,13 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
       botToken: String(env.PAILA_TELEGRAM_BOT_TOKEN ?? fileCfg.telegram?.botToken ?? '').trim(),
       ownerChatId: String(env.PAILA_TELEGRAM_OWNER_CHAT_ID ?? fileCfg.telegram?.ownerChatId ?? '').trim(),
     },
+    support: {
+      hubUrl: validateOptionalHttpUrl(
+        env.PAILA_SUPPORT_HUB_URL ?? fileCfg.support?.hubUrl ?? DEFAULT_CONFIG.support.hubUrl,
+        'support.hubUrl'
+      ) || DEFAULT_CONFIG.support.hubUrl,
+      token: String(env.PAILA_SUPPORT_TOKEN ?? fileCfg.support?.token ?? '').trim(),
+    },
     agy: {
       bin: String(env.PAILA_AGY_BIN ?? fileCfg.agy?.bin ?? DEFAULT_CONFIG.agy.bin).trim() || 'agy',
       mode: String(env.PAILA_AGY_MODE ?? fileCfg.agy?.mode ?? DEFAULT_CONFIG.agy.mode).trim() || 'auto',
@@ -314,6 +325,11 @@ export function redactConfig(cfg) {
     telegram: {
       ...cfg.telegram,
       botToken: mask(cfg.telegram?.botToken),
+    },
+    support: {
+      ...cfg.support,
+      hubUrl: redactUrlCredentials(cfg.support?.hubUrl),
+      token: mask(cfg.support?.token),
     },
   };
 }

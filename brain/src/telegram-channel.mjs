@@ -33,6 +33,8 @@ export class TelegramChannel {
   #ownerChatId = '';
   #pairingCode = '';
   #onOrder;
+  #onSupport;
+  #awaitingSupportNote = false;
   #fetchFn;
   #running = false;
   #offset = 0;
@@ -46,11 +48,13 @@ export class TelegramChannel {
     ownerChatId = '',
     stateDir = '',
     onOrder = null,
+    onSupport = null,
     fetchFn = fetch,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#filePath = path.join(stateDir, 'telegram.json');
     this.#onOrder = onOrder;
+    this.#onSupport = onSupport;
     this.#fetchFn = fetchFn;
 
     this.#load();
@@ -237,6 +241,35 @@ export class TelegramChannel {
     if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
       await this.sendMessage(chatId, 'PAILA is already paired with this chat.');
       return { accepted: true, command: 'start' };
+    }
+
+    const supportMatch = text.match(/^\/support(?:@\S+)?(?:\s+([\s\S]+))?$/i);
+    if (supportMatch) {
+      const inlineNote = (supportMatch[1] || '').trim();
+      if (!inlineNote) {
+        this.#awaitingSupportNote = true;
+        await this.sendMessage(
+          chatId,
+          'What do you need help with? Reply with a short note (or send "check" for an automatic Hub checkup).'
+        );
+        return { accepted: true, command: 'support_prompt' };
+      }
+      this.#awaitingSupportNote = false;
+      const summary = this.#onSupport
+        ? await this.#onSupport({ note: inlineNote, channel: 'telegram' })
+        : 'Support Hub is not configured yet.';
+      await this.sendMessage(chatId, String(summary || 'Support check finished.'));
+      return { accepted: true, command: 'support' };
+    }
+
+    if (this.#awaitingSupportNote) {
+      this.#awaitingSupportNote = false;
+      const note = /^check$/i.test(text) ? '' : text;
+      const summary = this.#onSupport
+        ? await this.#onSupport({ note, channel: 'telegram' })
+        : 'Support Hub is not configured yet.';
+      await this.sendMessage(chatId, String(summary || 'Support check finished.'));
+      return { accepted: true, command: 'support' };
     }
 
     if (!this.#onOrder) {

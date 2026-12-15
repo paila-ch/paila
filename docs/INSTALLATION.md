@@ -46,3 +46,7 @@ PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
    https://t.me/<your_paila_bot>?start=<6-digit-code>
    ```
 3. Tap **Copy pairing link** (or open it on the boss's phone) and tap **Start** in Telegram. The 6-digit pairing lock binds exclusively to the boss's chat ID.
+
+## 5. Support Hub
+- **Telegram:** the paired owner chat can send `/support <note>` (or `/support`, then reply with a note or `check` for an automatic checkup). The Brain posts `{note, channel}` to `<PAILA_SUPPORT_HUB_URL>/api/paila/support` with `Authorization: Bearer <PAILA_SUPPORT_TOKEN>` (75 s timeout) and replies with the Hub's `summary`. Configure via `PAILA_SUPPORT_HUB_URL` (default `https://hub.gentle-te.ch`, must be http/https) and `PAILA_SUPPORT_TOKEN`, or `support.hubUrl` / `support.token` in the config file; without a token the command answers that the Hub is not configured. `--status` masks the token.
+- **App:** the Face's **Support** pill opens `Screen.SUPPORT` (optional note, **Connect to Support Hub**, **Open support tunnel**). The app calls the same endpoint directly with device model and app version; Hub URL and token are set in the Developer drawer (*Support Hub* card).

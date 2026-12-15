@@ -8,6 +8,7 @@
    - Center hero: `PailaHaloView` + human headline in five states — `LIVE`, `WORKING` (shows running order title, orbiting dot on Night / 3-segment arc on Paper), `WAITING_APPROVAL` (full-screen approval takeover with 64 dp Yes/No buttons), `PAUSED`, and `OFFLINE` (dashed ring + *"Wake up"* button).
    - E-Ink-safe inline **whisper status line** replaces toasts on the Face (fades after 4 s on OLED Night; stays quietly until the next event on Paper E-Ink).
    - Voice-first bottom bar (**🎤 Talk to me** primary button + collapsible **⌨ Type** box) and a merged **Today** list (up to 4 rows) with a paged **All** screen (`Screen.ALL_TODAY`, no E-Ink scrolling).
+   - **Support** pill next to *Say Hi* / pause opens `Screen.SUPPORT`: optional note, **Connect to Support Hub** (`POST <hub>/api/paila/support`, Markdown reply rendered inline) and **Open support tunnel**. Without a token it only opens the tunnel.
 2. **4-Step Onboarding Wizard (in PAILA's voice)** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
    - Step 1 *Hello*: pre-filled language & theme, one *"Looks good →"* tap.
    - Step 2 *My senses*: auto-grants runtime permissions on Device Owner; otherwise walks through each permission.
@@ -16,7 +17,7 @@
      - *LAN quick setup* (before a bot exists): the app calls `POST /setup/lan-session` on the Companion API, which starts `brain/src/lan-setup-server.mjs` on `0.0.0.0:8781` for 10 minutes behind a 192-bit `?t=` token. The QR then encodes `http://<lan-ip>:8781/setup?t=<token>`, so the bot token is pasted on the personal phone instead of typed on PAILA. `/setup/status` reports the live session as `lanSetup {active,url,expiresAt}`; once Telegram is paired the LAN form refuses to replace the bot (409). Falls back to the plain `@BotFather` QR when no LAN IPv4 is found (the app retries at most every 30 s).
 3. **Everyday Settings + Hidden Developer Drawer**
    - **Settings**: Look, language, *"Connected to your phone ✓ / Re-pair"*, green checklist of PAILA's access, *"Get help"* (support tunnel), and version footer.
-   - **Developer Drawer** (`Screen.DEVELOPER`, unlocked by tapping the version footer 7 times, persisted in `dev_unlocked`): MCP endpoint, Bridge/Owner tokens, bootstrap command, Termux launcher, Gemini API key, `agy` status, Device-Owner Lock-Task, policy apply, and two-tap Device-Owner release.
+   - **Developer Drawer** (`Screen.DEVELOPER`, unlocked by tapping the version footer 7 times, persisted in `dev_unlocked`): MCP endpoint, Bridge/Owner tokens, bootstrap command, Termux launcher, Gemini API key, Support Hub URL + token, `agy` status, Device-Owner Lock-Task, policy apply, and two-tap Device-Owner release.
 
 ## Themes
 - **Night (OLED/LCD):** True-black `#000000` canvas, slow breathing halo (`ValueAnimator`, stopped when detached, hidden, paused or offline), plus a subtle ±2.5 dp 1-minute pixel shift against burn-in.
@@ -29,6 +30,8 @@
 | `ui_lang` | `auto`, `de`, `en` | `auto` → `de` if `Locale.getDefault().language` is German, else `en` |
 | `onboarding_completed` | boolean | `false` |
 | `dev_unlocked` | boolean | `false` (7 taps on the Settings version line; "Hide Developer drawer" resets it) |
+| `support_hub_url` | http(s) URL | `https://hub.gentle-te.ch` |
+| `support_token` | string (Developer drawer) | empty |
 
 ## Code map
 - `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines (incl. `WORKING` / `OFFLINE`), mode/battery chip, E-Ink theme detection and `extractBotFatherToken`. Untrusted values (e.g. order titles in the `WORKING` headline) are flattened to one line, stripped of control/bidi-override characters and length-capped before display.

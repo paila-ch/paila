@@ -28,6 +28,7 @@ Usage:
   node brain/src/index.mjs --sip-call <number> [--approval-id <id>] [--approval-token <tok>]`;
 
 const TICK_LOG_KEEPALIVE_MS = 30 * 60 * 1000;
+const SUPPORT_HUB_TIMEOUT_MS = 75_000;
 
 export function shouldLogTick(summary, prevState = null, { nowMs = Date.now(), verbose = false } = {}) {
   const alertKey = Array.isArray(summary?.alerts)
@@ -205,6 +206,34 @@ export function createBrainRuntime(
     return runOrderTurn(order.id, text, order.source);
   }
 
+  async function requestHubSupport({ note = '', channel = 'telegram' } = {}) {
+    const hubUrl = String(cfg.support?.hubUrl || '').trim();
+    const token = String(cfg.support?.token || '').trim();
+    if (!hubUrl || !token) {
+      return 'Support Hub is not configured (set PAILA_SUPPORT_HUB_URL and PAILA_SUPPORT_TOKEN).';
+    }
+    try {
+      const res = await fetchFn(`${hubUrl}/api/paila/support`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ note, channel }),
+        // Bounded: this runs inline in the Telegram poll loop and must never stall it.
+        signal: AbortSignal.timeout(SUPPORT_HUB_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok) {
+        return `Support Hub error (${res.status}): ${data?.error || 'unreachable'}`;
+      }
+      return String(data.summary || 'Support Hub check completed.');
+    } catch (err) {
+      return `Support Hub unreachable: ${err?.message || err}`;
+    }
+  }
+
   const telegramChannel = new TelegramChannel({
     botToken: cfg.telegram?.botToken || '',
     ownerChatId: cfg.telegram?.ownerChatId || '',
@@ -214,6 +243,7 @@ export function createBrainRuntime(
       const order = orderStore.createOrder({ prompt, source: source || 'telegram' });
       return executeOrder(order);
     },
+    onSupport: ({ note, channel }) => requestHubSupport({ note, channel }),
   });
 
   const lanSetupServer = new LanSetupServer({
