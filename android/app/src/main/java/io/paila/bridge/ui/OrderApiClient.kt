@@ -190,7 +190,8 @@ class OrderApiClient(
         supportToken: String,
         deviceModel: String,
         appVersion: String,
-        note: String
+        note: String,
+        history: List<Pair<String, String>> = emptyList()
     ): HubSupportResponse {
         val cleanBase = hubUrl.trim().trimEnd('/')
         if (!cleanBase.startsWith("https://") && !cleanBase.startsWith("http://")) {
@@ -200,11 +201,16 @@ class OrderApiClient(
         if (cleanToken.isEmpty()) {
             return HubSupportResponse(ok = false, summary = "", error = "Support token not configured")
         }
+        val historyArr = JSONArray()
+        for ((role, text) in history.takeLast(6)) {
+            historyArr.put(JSONObject().put("role", role).put("text", text))
+        }
         val body = JSONObject()
             .put("channel", "app")
             .put("deviceModel", deviceModel)
             .put("appVersion", appVersion)
             .put("note", note)
+            .put("history", historyArr)
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("$cleanBase/api/paila/support")
@@ -249,9 +255,10 @@ class OrderApiClient(
         deviceModel: String,
         appVersion: String,
         note: String,
+        history: List<Pair<String, String>> = emptyList(),
         callback: (HubSupportResponse) -> Unit
     ) {
-        runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note) }, callback, supportExecutor)
+        runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note, history) }, callback, supportExecutor)
     }
 
     fun shutdown() {

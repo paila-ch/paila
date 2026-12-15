@@ -139,7 +139,7 @@ class MainActivity : Activity() {
     private var whisperMessage: String = ""
     private var pendingSubmittedOrderId: String? = null
     private var supportCheckBusy = false
-    private var lastSupportResult: String = ""
+    private val supportThread = mutableListOf<Pair<String, String>>()
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var setupPollInFlight = false
@@ -696,8 +696,8 @@ class MainActivity : Activity() {
         column.addView(
             ui.text(
                 tr(
-                    "Wobei brauchst du Hilfe? Der Support-Hub prüft dieses Gerät automatisch und antwortet dir direkt hier.",
-                    "What do you need help with? The Support Hub checks this device automatically and replies right here."
+                    "Der Support-Hub prüft dieses Gerät automatisch und antwortet dir direkt hier.",
+                    "The Support Hub checks this device automatically and replies right here."
                 ),
                 15f,
                 palette.textMuted
@@ -705,90 +705,130 @@ class MainActivity : Activity() {
             ui.blockParams(bottomMarginDp = 14)
         )
 
+        val threadContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val statusLine = ui.text("", 14f, palette.accent).apply { visibility = View.GONE }
+        val threadCard = ui.card().apply {
+            addView(threadContainer)
+            addView(statusLine, ui.blockParams(topMarginDp = 8))
+        }
+        column.addView(threadCard)
+
         val noteInput = styledInput(
-            tr("Wobei brauchst du Hilfe? (optional — leer für schnellen Check)", "What do you need help with? (optional — blank for quick check)"),
+            tr("Schreib dem Support deine Frage oder Antwort…", "Write your question or reply to Support…"),
             minLinesCount = 2,
             maxLinesCount = 4
         )
-        lateinit var connectBtn: Button
-        connectBtn = ui.pill(tr("Mit Support-Hub verbinden", "Connect to Support Hub"), PillStyle.PRIMARY) {
-            startHubSupport(noteInput.text.toString(), connectBtn)
-        }
-        val tunnelBtn = ui.pill(tr("Support-Tunnel öffnen", "Open support tunnel"), PillStyle.SECONDARY) {
-            if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
-                toast(tr("Support-Tunnel ist nicht installiert.", "Support tunnel is not installed."))
-            }
+        lateinit var sendBtn: Button
+        sendBtn = ui.pill(tr("An Support senden", "Send to Support"), PillStyle.PRIMARY) {
+            val text = noteInput.text.toString().trim()
+            noteInput.setText("")
+            startHubSupport(text)
         }
         column.addView(ui.card().apply {
             addView(noteInput, ui.blockParams(bottomMarginDp = 12))
-            addView(connectBtn, ui.blockParams(bottomMarginDp = 10))
-            addView(tunnelBtn)
+            addView(sendBtn)
         })
 
-        val resultView = ui.text("", 15f, palette.textPrimary)
-        val resultCard = ui.card().apply {
-            visibility = View.GONE
-            addView(ui.sectionLabel(tr("Antwort vom Support-Hub", "Support Hub reply")))
-            addView(resultView)
+        // Automatically run the initial Hub check when entering Support with an empty thread
+        if (supportThread.isEmpty() && !supportCheckBusy) {
+            startHubSupport("")
         }
-        column.addView(resultCard)
 
         return {
-            ui.setPillEnabled(connectBtn, !supportCheckBusy)
-            connectBtn.update(
+            ui.setPillEnabled(sendBtn, !supportCheckBusy)
+            sendBtn.update(
                 if (supportCheckBusy) tr("⏳  Hub prüft Gerät…", "⏳  Hub checking device…")
-                else tr("Mit Support-Hub verbinden", "Connect to Support Hub")
+                else if (supportThread.isEmpty()) tr("Gerät prüfen", "Check device")
+                else tr("An Support senden", "Send to Support")
             )
-            if (lastSupportResult.isNotBlank()) {
-                resultCard.visibility = View.VISIBLE
-                resultView.update(renderSimpleMarkdown(lastSupportResult))
+            if (supportCheckBusy) {
+                statusLine.visibility = View.VISIBLE
+                statusLine.update(tr("⏳  Support-Hub prüft dieses Gerät…", "⏳  Support Hub is checking this device…"))
             } else {
-                resultCard.visibility = View.GONE
+                statusLine.visibility = View.GONE
+            }
+            val sig = locale.name + "|" + supportThread.joinToString("|") { "${it.first}:${it.second}" }
+            renderIfChanged("support_thread", sig) {
+                threadContainer.removeAllViews()
+                if (supportThread.isEmpty()) {
+                    threadContainer.addView(
+                        ui.text(
+                            tr("Verbinde mit Support-Hub…", "Connecting to Support Hub…"),
+                            14f,
+                            palette.textMuted
+                        )
+                    )
+                    return@renderIfChanged
+                }
+                val strokePx = ui.dp(if (palette.animate) 1 else 2)
+                supportThread.forEachIndexed { idx, (role, text) ->
+                    val isUser = role == "user"
+                    val border = if (isUser) palette.accent else palette.cardBorder
+                    val bubble = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = PailaTheme.roundedBox(palette.bg, border, strokePx, ui.dp(12).toFloat())
+                        setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+                        layoutParams = ui.blockParams(bottomMarginDp = if (idx == supportThread.lastIndex) 0 else 8)
+                    }
+                    bubble.addView(
+                        ui.text(if (isUser) tr("Du", "You") else "Support Hub", 12f, if (isUser) palette.accent else palette.textMuted, bold = true),
+                        ui.blockParams(bottomMarginDp = 4)
+                    )
+                    bubble.addView(ui.text(renderSimpleMarkdown(text), 14f, palette.textPrimary))
+                    threadContainer.addView(bubble)
+                }
             }
         }
     }
 
-    private fun startHubSupport(rawNote: String, button: Button) {
+    private fun startHubSupport(rawNote: String) {
         if (supportCheckBusy) return
         val hubUrl = PailaTheme.supportHubUrl(this)
         val token = PailaTheme.supportToken(this)
+        val cleanNote = rawNote.trim()
+        if (cleanNote.isNotEmpty()) {
+            supportThread.add("user" to cleanNote)
+        }
         if (token.isBlank()) {
-            // Still launch the tunnel so concierge support can connect even before token is set
             val tunnelStarted = SetupCompanionHelper.startSupportTunnel(this)
-            lastSupportResult = if (tunnelStarted) {
-                tr(
-                    "Support-Tunnel geöffnet. Für die automatische Hub-Prüfung bitte im Entwickler-Bereich den Support-Token hinterlegen.",
-                    "Support tunnel opened. For automatic Hub triage, add the Support token in the Developer drawer."
-                )
-            } else {
-                tr(
-                    "Kein Support-Token hinterlegt und Support-Tunnel ist nicht installiert. Bitte im Entwickler-Bereich den Support-Token hinterlegen.",
-                    "No Support token set and the support tunnel is not installed. Add the Support token in the Developer drawer."
-                )
-            }
+            supportThread.add(
+                "assistant" to if (tunnelStarted) {
+                    tr(
+                        "Support-Tunnel geöffnet. Für die automatische Hub-Prüfung bitte im Entwickler-Bereich den Support-Token hinterlegen.",
+                        "Support tunnel opened. For automatic Hub triage, add the Support token in the Developer drawer."
+                    )
+                } else {
+                    tr(
+                        "Kein Support-Token hinterlegt. Bitte im Entwickler-Bereich konfigurieren.",
+                        "No Support token set. Add it in the Developer drawer."
+                    )
+                }
+            )
             refreshCurrentScreen()
             return
         }
+        val historySnapshot = supportThread.toList()
         supportCheckBusy = true
-        lastSupportResult = tr("⏳  Verbinde mit Support-Hub und prüfe Gerät…", "⏳  Connecting to Support Hub and checking device…")
         refreshCurrentScreen()
         orderApiClient.requestHubSupportAsync(
             hubUrl = hubUrl,
             supportToken = token,
             deviceModel = Build.MODEL ?: "Android",
             appVersion = appVersionString(),
-            note = rawNote.trim()
+            note = cleanNote,
+            history = historySnapshot
         ) { res ->
             supportCheckBusy = false
             if (isFinishing || isDestroyed) return@requestHubSupportAsync
-            lastSupportResult = if (res.ok && res.summary.isNotBlank()) {
+            val reply = if (res.ok && res.summary.isNotBlank()) {
                 res.summary
             } else {
                 tr(
-                    "Support-Hub gerade nicht erreichbar (${res.error}). Du kannst den Support-Tunnel trotzdem unten öffnen.",
-                    "Support Hub unreachable right now (${res.error}). You can still open the support tunnel below."
+                    "Support-Hub gerade nicht erreichbar (${res.error}).",
+                    "Support Hub unreachable right now (${res.error})."
                 )
             }
+            supportThread.add("assistant" to reply)
             refreshCurrentScreen()
         }
     }
