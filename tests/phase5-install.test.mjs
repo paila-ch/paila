@@ -337,11 +337,28 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     const fakeFetch = async (url, init) => {
       seen.push({ url, headers: init.headers, body: JSON.parse(init.body) });
       const req = JSON.parse(init.body);
+      if (req.method === 'tools/list') {
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              result: { tools: [{ name: 'phone.device_status', description: 'Status' }] },
+            });
+          },
+        };
+      }
       return {
         ok: true,
         status: 200,
         async text() {
-          return JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true, method: req.method } });
+          return JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { ok: true, calledTool: req.params?.name },
+          });
         },
       };
     };
@@ -353,7 +370,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     );
     assert.equal(notifReply, null);
 
-    // Stdio stream round-trip
+    // Stdio stream round-trip: dots sanitized on tools/list, restored on tools/call
     const input = new PassThrough();
     const output = new PassThrough();
     const chunks = [];
@@ -367,13 +384,16 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'phone_device_status', arguments: {} } })}\n`);
     input.end();
     await proxy.done;
 
     const lines = Buffer.concat(chunks).toString('utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.equal(lines.length, 1);
-    assert.equal(lines[0].id, 1);
-    assert.equal(lines[0].result.method, 'tools/list');
+    assert.equal(lines.length, 2);
+    const listLine = lines.find((l) => l.id === 1);
+    const callLine = lines.find((l) => l.id === 2);
+    assert.equal(listLine.result.tools[0].name, 'phone_device_status');
+    assert.equal(callLine.result.calledTool, 'phone.device_status');
     assert.equal(seen[0].url, 'http://127.0.0.1:8765/mcp');
     assert.equal(seen[0].headers.Authorization, 'Bearer bridge-tok-xyz');
   });

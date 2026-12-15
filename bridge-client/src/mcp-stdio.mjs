@@ -14,6 +14,26 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
 const DEFAULT_TIMEOUT_MS = 15_000;
 
+/**
+ * Antigravity (`agy`) requires MCP tool names to match `^[a-zA-Z0-9_-]{1,64}$`
+ * (dots like `phone.device_status` are rejected). Map dotted Bridge names to
+ * underscores on `tools/list` and map back on `tools/call`.
+ */
+export function sanitizeMcpToolName(rawName) {
+  return String(rawName || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
+export function resolveBridgeToolName(exposedName, nameMap = null) {
+  const clean = String(exposedName || '');
+  if (nameMap && nameMap.has(clean)) {
+    return nameMap.get(clean);
+  }
+  if (clean.startsWith('phone_') && !clean.includes('.')) {
+    return `phone.${clean.slice('phone_'.length)}`;
+  }
+  return clean;
+}
+
 export function parseEnvFile(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return {};
   const out = {};
@@ -54,7 +74,7 @@ export function resolveBridgeConfig({ env = process.env } = {}) {
 
 export async function forwardRpcMessage(
   msg,
-  { bridgeUrl, bridgeToken, timeoutMs = DEFAULT_TIMEOUT_MS, fetchFn = fetch } = {}
+  { bridgeUrl, bridgeToken, timeoutMs = DEFAULT_TIMEOUT_MS, fetchFn = fetch, nameMap = null } = {}
 ) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return {
@@ -67,6 +87,14 @@ export async function forwardRpcMessage(
   // Notifications have no id and must not receive a JSON-RPC response.
   if (msg.id === undefined) {
     return null;
+  }
+
+  let outgoing = msg;
+  if (msg.method === 'tools/call' && msg.params && typeof msg.params.name === 'string') {
+    const mappedName = resolveBridgeToolName(msg.params.name, nameMap);
+    if (mappedName !== msg.params.name) {
+      outgoing = { ...msg, params: { ...msg.params, name: mappedName } };
+    }
   }
 
   const controller = new AbortController();
@@ -84,7 +112,7 @@ export async function forwardRpcMessage(
     const res = await fetchFn(`${bridgeUrl}/mcp`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(msg),
+      body: JSON.stringify(outgoing),
       signal: controller.signal,
     });
     const text = await res.text();
@@ -108,6 +136,15 @@ export async function forwardRpcMessage(
         id: msg.id,
         error: { code: -32603, message: 'PAILA bridge returned invalid JSON' },
       };
+    }
+    if (msg.method === 'tools/list' && Array.isArray(parsed.result?.tools)) {
+      const tools = parsed.result.tools.map((tool) => {
+        if (!tool || typeof tool.name !== 'string') return tool;
+        const safeName = sanitizeMcpToolName(tool.name);
+        if (nameMap) nameMap.set(safeName, tool.name);
+        return safeName === tool.name ? tool : { ...tool, name: safeName };
+      });
+      return { jsonrpc: '2.0', ...parsed, id: msg.id, result: { ...parsed.result, tools } };
     }
     return { jsonrpc: '2.0', ...parsed, id: msg.id };
   } catch (err) {
@@ -134,6 +171,7 @@ export function startStdioProxy({
   fetchFn = fetch,
 } = {}) {
   const cfg = resolveBridgeConfig({ env });
+  const nameMap = new Map();
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const pending = new Set();
 
@@ -152,7 +190,7 @@ export function startStdioProxy({
         })}\n`);
         return;
       }
-      const reply = await forwardRpcMessage(msg, { ...cfg, fetchFn });
+      const reply = await forwardRpcMessage(msg, { ...cfg, fetchFn, nameMap });
       if (reply !== null) {
         output.write(`${JSON.stringify(reply)}\n`);
       }
