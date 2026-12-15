@@ -115,6 +115,7 @@ class MainActivity : Activity() {
 
     private var screen = Screen.FACE
     private var wizardStep = 1
+    private var wizardMinStep = 1
     private var wizardOpenedFromSettings = false
     private var releaseArmed = false
     private var selectedOrderId: String? = null
@@ -183,6 +184,7 @@ class MainActivity : Activity() {
         if (restored != null) {
             screen = restored
             wizardStep = savedInstanceState.getInt(STATE_WIZARD_STEP, 1).coerceIn(1, WIZARD_STEPS)
+            wizardMinStep = savedInstanceState.getInt(STATE_WIZARD_MIN_STEP, 1).coerceIn(1, WIZARD_STEPS)
             wizardOpenedFromSettings = savedInstanceState.getBoolean(STATE_WIZARD_FROM_SETTINGS, false)
             selectedOrderId = savedInstanceState.getString(STATE_SELECTED_ORDER_ID)
             todayPage = savedInstanceState.getInt(STATE_TODAY_PAGE, 0).coerceAtLeast(0)
@@ -204,6 +206,7 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_SCREEN, screen.name)
         outState.putInt(STATE_WIZARD_STEP, wizardStep)
+        outState.putInt(STATE_WIZARD_MIN_STEP, wizardMinStep)
         outState.putBoolean(STATE_WIZARD_FROM_SETTINGS, wizardOpenedFromSettings)
         outState.putString(STATE_SELECTED_ORDER_ID, selectedOrderId)
         outState.putInt(STATE_TODAY_PAGE, todayPage)
@@ -384,8 +387,10 @@ class MainActivity : Activity() {
         refreshRemoteDataForScreen()
     }
 
-    private fun openWizard(fromSettings: Boolean, step: Int = 1) {
-        wizardStep = step.coerceIn(1, WIZARD_STEPS)
+    private fun openWizard(fromSettings: Boolean, step: Int = 1, standaloneStep: Boolean = false) {
+        val clamped = step.coerceIn(1, WIZARD_STEPS)
+        wizardStep = clamped
+        wizardMinStep = if (standaloneStep) clamped else 1
         wizardOpenedFromSettings = fromSettings
         showScreen(Screen.WIZARD)
     }
@@ -410,7 +415,7 @@ class MainActivity : Activity() {
             showScreen(Screen.FACE)
             true
         }
-        screen == Screen.WIZARD && wizardStep > 1 -> {
+        screen == Screen.WIZARD && wizardStep > wizardMinStep -> {
             goToWizardStep(wizardStep - 1)
             true
         }
@@ -851,12 +856,20 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------------------------
 
     private fun buildWizard(column: LinearLayout): () -> Unit {
-        column.addView(ui.chip(tr("Schritt $wizardStep von $WIZARD_STEPS", "Step $wizardStep of $WIZARD_STEPS"), palette.accent).apply {
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = ui.dp(10)
-            }
-        })
-        column.addView(progressBar())
+        val standalone = wizardOpenedFromSettings && wizardMinStep == WIZARD_STEPS
+        if (standalone) {
+            val back = ui.pill(tr("← Einstellungen", "← Settings"), PillStyle.SECONDARY) { showScreen(Screen.SETTINGS) }
+            column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = ui.dp(14)
+            })
+        } else {
+            column.addView(ui.chip(tr("Schritt $wizardStep von $WIZARD_STEPS", "Step $wizardStep of $WIZARD_STEPS"), palette.accent).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = ui.dp(10)
+                }
+            })
+            column.addView(progressBar())
+        }
 
         return when (wizardStep) {
             1 -> buildWizardHello(column)
@@ -1111,19 +1124,21 @@ class MainActivity : Activity() {
             })
         }
 
-        val createBotBtn = ui.pill(tr("Telegram-Bot erstellen", "Create Telegram bot"), PillStyle.PRIMARY) {
-            SetupCompanionHelper.openUrl(this@MainActivity, "https://t.me/BotFather")
+        val createBotBtn = ui.pill(tr("@BotFather hier öffnen", "Open @BotFather here"), PillStyle.SECONDARY) {
+            if (!SetupCompanionHelper.openUrl(this@MainActivity, BOTFATHER_URL)) {
+                toast(tr("Scanne den QR-Code oben mit deinem privaten Handy.", "Scan the QR code above with your personal phone."))
+            }
         }
-        val manualTokenInput = styledInput(tr("Oder Bot-Schlüssel hier einfügen…", "Or paste bot key here…"), singleLine = true)
+        val manualTokenInput = styledInput(tr("Bot-Schlüssel hier einfügen…", "Paste bot key here…"), singleLine = true)
         lateinit var manualSaveBtn: Button
-        manualSaveBtn = ui.pill(tr("Speichern", "Save"), PillStyle.SECONDARY) {
+        manualSaveBtn = ui.pill(tr("Speichern", "Save"), PillStyle.PRIMARY) {
             saveTelegramToken(manualTokenInput, manualSaveBtn)
         }
         val botSetupBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(createBotBtn, ui.blockParams(bottomMarginDp = 12))
             addView(manualTokenInput, ui.blockParams(bottomMarginDp = 8))
-            addView(manualSaveBtn)
+            addView(manualSaveBtn, ui.blockParams(bottomMarginDp = 10))
+            addView(createBotBtn)
         }
 
         column.addView(clipboardCard)
@@ -1136,14 +1151,19 @@ class MainActivity : Activity() {
             addView(botSetupBox)
         })
 
+        val standalone = wizardOpenedFromSettings && wizardMinStep == WIZARD_STEPS
         val doneBtn = ui.pill(tr("Fertig — Live-Ansicht öffnen", "Done — open live view"), PillStyle.PRIMARY) {
             finishOnboarding()
         }
         val laterBtn = ui.pill(tr("Später verbinden", "Connect later"), PillStyle.QUIET) {
             finishOnboarding()
         }
-        wizardNav(column, doneBtn)
-        column.addView(laterBtn, ui.blockParams(topMarginDp = 6))
+        if (standalone) {
+            column.addView(doneBtn, ui.blockParams(bottomMarginDp = 8))
+        } else {
+            wizardNav(column, doneBtn)
+            column.addView(laterBtn, ui.blockParams(topMarginDp = 6))
+        }
 
         return {
             val setup = cachedSetupStatus
@@ -1191,13 +1211,18 @@ class MainActivity : Activity() {
                     laterBtn.visibility = View.VISIBLE
                 }
                 else -> {
-                    statusView.update(tr("Erstelle kurz einen eigenen Bot für PAILA.", "Create a quick private bot for PAILA."))
+                    statusView.update(
+                        tr(
+                            "Mit deinem Handy scannen → /newbot senden → Schlüssel unten einfügen:",
+                            "Scan with your phone → send /newbot → enter the bot key below:"
+                        )
+                    )
                     statusView.setTextColor(palette.textPrimary)
-                    qrView.data = ""
+                    qrView.data = BOTFATHER_URL
                     codeView.visibility = View.GONE
                     copyLinkBtn.visibility = View.GONE
                     botSetupBox.visibility = View.VISIBLE
-                    laterBtn.visibility = View.VISIBLE
+                    laterBtn.visibility = if (standalone) View.GONE else View.VISIBLE
                 }
             }
         }
@@ -1314,7 +1339,7 @@ class MainActivity : Activity() {
         // Personal phone pairing
         val phonePairStatus = ui.text("", 16f, bold = true)
         val phonePairBtn = ui.pill(tr("Neu verbinden", "Re-pair phone"), PillStyle.SECONDARY) {
-            openWizard(fromSettings = true, step = 4)
+            openWizard(fromSettings = true, step = 4, standaloneStep = true)
         }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Dein persönliches Handy", "Your personal phone")))
@@ -2177,7 +2202,9 @@ class MainActivity : Activity() {
         const val REQUEST_SPEECH_RECOGNITION = 4202
         const val STATE_SCREEN = "paila_screen"
         const val STATE_WIZARD_STEP = "paila_wizard_step"
+        const val STATE_WIZARD_MIN_STEP = "paila_wizard_min_step"
         const val STATE_WIZARD_FROM_SETTINGS = "paila_wizard_from_settings"
+        const val BOTFATHER_URL = "https://t.me/BotFather"
         const val STATE_SELECTED_ORDER_ID = "paila_selected_order_id"
         const val STATE_TODAY_PAGE = "paila_today_page"
         const val STATE_TYPE_EXPANDED = "paila_type_expanded"
