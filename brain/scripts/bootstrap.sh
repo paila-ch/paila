@@ -13,6 +13,7 @@ TELEGRAM_TOKEN=""
 GEMINI_KEY=""
 RUNNER_BACKEND=""
 SETUP_BOOT=1
+SETUP_MCP=1
 START_DAEMON=0
 DRY_RUN=0
 
@@ -24,6 +25,7 @@ Usage: bootstrap.sh [options]
   --gemini-key <key>      Set PAILA_GEMINI_API_KEY in paila.env (zero-agy API mode)
   --runner <auto|agy|http> Set PAILA_RUNNER backend (default: auto)
   --no-boot               Skip Termux:Boot auto-start script creation
+  --no-mcp                Skip registering paila-phone in ~/.gemini/config/mcp_config.json
   --start                 Start PAILA Brain daemon in background after setup
   --dry-run               Print actions without modifying the system
   -h, --help              Show this help
@@ -66,6 +68,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-boot)
       SETUP_BOOT=0
+      shift
+      ;;
+    --no-mcp)
+      SETUP_MCP=0
       shift
       ;;
     --start)
@@ -261,10 +267,68 @@ EOF
   chmod 700 "$boot_script"
 }
 
+configure_agy_mcp() {
+  [ "$SETUP_MCP" -eq 1 ] || return 0
+  local mcp_config="${PAILA_MCP_CONFIG_PATH:-$HOME/.gemini/config/mcp_config.json}"
+  local stdio_script="$REPO_ROOT/bridge-client/src/mcp-stdio.mjs"
+  local node_bin
+  node_bin="$(command -v node || echo node)"
+  echo "[paila-bootstrap] Registering global paila-phone MCP server in $mcp_config..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] merge paila-phone -> $mcp_config ($node_bin $stdio_script)"
+    return 0
+  fi
+  "$node_bin" - "$mcp_config" "$node_bin" "$stdio_script" "$ENV_FILE" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [cfgPath, nodeBin, stdioScript, envFile] = process.argv.slice(2);
+fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
+const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+// Never clobber an existing config we cannot parse: it holds the user's other MCP servers.
+const skip = (why) => {
+  process.stderr.write(`[paila-bootstrap] WARNING: ${why}; leaving ${cfgPath} untouched, paila-phone not registered.\n`);
+  process.exit(0);
+};
+let doc = {};
+if (fs.existsSync(cfgPath)) {
+  let raw;
+  try {
+    raw = fs.readFileSync(cfgPath, 'utf8').trim();
+  } catch (err) {
+    skip(`cannot read existing config (${err.message})`);
+  }
+  if (raw) {
+    try {
+      doc = JSON.parse(raw);
+    } catch {
+      skip('existing config is not valid JSON');
+    }
+    if (!isObj(doc)) skip('existing config is not a JSON object');
+  }
+}
+if (doc.mcpServers === undefined || doc.mcpServers === null) {
+  doc.mcpServers = {};
+} else if (!isObj(doc.mcpServers)) {
+  skip('existing mcpServers is not a JSON object');
+}
+doc.mcpServers['paila-phone'] = {
+  command: nodeBin,
+  args: [stdioScript],
+  env: {
+    PAILA_ENV_FILE: envFile,
+  },
+};
+const tmp = `${cfgPath}.tmp.${process.pid}`;
+fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+fs.renameSync(tmp, cfgPath);
+NODE
+}
+
 ensure_deps
 ensure_repo
 write_env
 configure_termux_boot
+configure_agy_mcp
 
 if [ "$DRY_RUN" -eq 0 ]; then
   echo "[paila-bootstrap] Running smoke test..."

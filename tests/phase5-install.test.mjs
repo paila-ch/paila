@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 import { AgyRunner } from '../brain/src/agy-runner.mjs';
 import { HttpAgentRunner } from '../brain/src/http-agent-runner.mjs';
@@ -14,6 +15,11 @@ import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
 import { loadConfig } from '../brain/src/config.mjs';
 import { createBrainRuntime, shouldLogTick } from '../brain/src/index.mjs';
+import {
+  resolveBridgeConfig,
+  forwardRpcMessage,
+  startStdioProxy,
+} from '../bridge-client/src/mcp-stdio.mjs';
 import {
   parseAdbDevices,
   parseCliArgs,
@@ -253,8 +259,15 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     }
   });
 
-  it('bootstrap.sh writes mode-0600 paila.env with passed tokens and passes smoke test', async () => {
+  it('bootstrap.sh writes mode-0600 paila.env with passed tokens and registers global paila-phone MCP', async () => {
     const pailaHome = path.join(tmpDir, 'bootstrap-home');
+    const mcpConfigPath = path.join(tmpDir, 'gemini-config', 'mcp_config.json');
+    fs.mkdirSync(path.dirname(mcpConfigPath), { recursive: true });
+    fs.writeFileSync(
+      mcpConfigPath,
+      JSON.stringify({ mcpServers: { existing: { command: 'echo', args: ['hi'] } } }),
+      'utf8'
+    );
     const bootstrapScript = path.join(REPO_ROOT, 'brain/scripts/bootstrap.sh');
 
     const { stdout } = await execFileAsync('bash', [
@@ -270,6 +283,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
         PAILA_HOME: pailaHome,
         PAILA_ENV_FILE: path.join(pailaHome, 'paila.env'),
         PAILA_INSTALL_DIR: path.join(pailaHome, 'paila'),
+        PAILA_MCP_CONFIG_PATH: mcpConfigPath,
       },
     });
 
@@ -282,14 +296,86 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.match(envContent, /PAILA_GEMINI_API_KEY='AIza-test-key'/);
     assert.match(envContent, /PAILA_RUNNER='http'/);
 
+    const mcpRaw = fs.readFileSync(mcpConfigPath, 'utf8');
+    assert.equal(mcpRaw.includes('tok-abc-123'), false);
+    const mcpDoc = JSON.parse(mcpRaw);
+    assert.deepEqual(mcpDoc.mcpServers.existing, { command: 'echo', args: ['hi'] });
+    assert.equal(mcpDoc.mcpServers['paila-phone'].env.PAILA_ENV_FILE, envFile);
+    assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('bridge-client/src/mcp-stdio.mjs'));
+
+    // An unparseable existing mcp_config.json is never clobbered (it holds other servers).
+    const corrupt = '{"mcpServers": {"existing": {"command": "echo",\n';
+    fs.writeFileSync(mcpConfigPath, corrupt, 'utf8');
+    const rerun = await execFileAsync('bash', [bootstrapScript, '--no-boot'], {
+      env: { ...process.env, PAILA_HOME: pailaHome, PAILA_ENV_FILE: envFile, PAILA_MCP_CONFIG_PATH: mcpConfigPath },
+    });
+    assert.match(rerun.stderr, /not valid JSON; leaving .* untouched/);
+    assert.equal(fs.readFileSync(mcpConfigPath, 'utf8'), corrupt);
+
     // Values run-brain.sh cannot round-trip (single quotes) are rejected, file untouched.
     await assert.rejects(
-      execFileAsync('bash', [bootstrapScript, '--bridge-token', "tok'bad", '--no-boot'], {
-        env: { ...process.env, PAILA_HOME: pailaHome, PAILA_ENV_FILE: envFile },
+      execFileAsync('bash', [bootstrapScript, '--bridge-token', "tok'bad", '--no-boot', '--no-mcp'], {
+        env: { ...process.env, PAILA_HOME: pailaHome, PAILA_ENV_FILE: envFile, PAILA_MCP_CONFIG_PATH: mcpConfigPath },
       }),
       (err) => err.code === 2
     );
     assert.match(fs.readFileSync(envFile, 'utf8'), /PAILA_BRIDGE_TOKEN='tok-abc-123'/);
+  });
+
+  it('mcp-stdio.mjs loads paila.env, forwards JSON-RPC to /mcp with Bearer auth, and ignores notifications', async () => {
+    const envFile = path.join(tmpDir, 'mcp-stdio.env');
+    fs.writeFileSync(
+      envFile,
+      "PAILA_BRIDGE_URL='http://127.0.0.1:8765'\nPAILA_BRIDGE_TOKEN='bridge-tok-xyz'\n",
+      'utf8'
+    );
+    const cfg = resolveBridgeConfig({ env: { PAILA_ENV_FILE: envFile } });
+    assert.equal(cfg.bridgeUrl, 'http://127.0.0.1:8765');
+    assert.equal(cfg.bridgeToken, 'bridge-tok-xyz');
+
+    const seen = [];
+    const fakeFetch = async (url, init) => {
+      seen.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      const req = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { ok: true, method: req.method } });
+        },
+      };
+    };
+
+    // Notification returns null
+    const notifReply = await forwardRpcMessage(
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { ...cfg, fetchFn: fakeFetch }
+    );
+    assert.equal(notifReply, null);
+
+    // Stdio stream round-trip
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const chunks = [];
+    output.on('data', (c) => chunks.push(c));
+
+    const proxy = startStdioProxy({
+      input,
+      output,
+      env: { PAILA_ENV_FILE: envFile },
+      fetchFn: fakeFetch,
+    });
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })}\n`);
+    input.end();
+    await proxy.done;
+
+    const lines = Buffer.concat(chunks).toString('utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].id, 1);
+    assert.equal(lines[0].result.method, 'tools/list');
+    assert.equal(seen[0].url, 'http://127.0.0.1:8765/mcp');
+    assert.equal(seen[0].headers.Authorization, 'Bearer bridge-tok-xyz');
   });
 
   it('createBrainRuntime auto-falls back to HttpAgentRunner for orders when agy is unavailable', async () => {

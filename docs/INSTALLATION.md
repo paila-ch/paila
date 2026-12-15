@@ -30,6 +30,7 @@ Pass `--dry-run` to inspect commands without modifying the device, or `--termux-
    - Automatically installs Node.js 22+ and git if missing.
    - Writes mode-`0600` `~/.paila/paila.env`.
    - Configures `~/.termux/boot/start-paila.sh` on Termux for automatic start on reboot.
+   - Registers the global `paila-phone` MCP server (`bridge-client/src/mcp-stdio.mjs`) in `~/.gemini/config/mcp_config.json` so `agy` can call all 19 `phone.*` hardware tools through `PolicyGate` without storing tokens in `mcp_config.json`. Other servers are kept; an unparseable existing file is left untouched (warning, no registration). Skip with `--no-mcp`.
 
 ## 3. AI Backend (`agy` or Zero-`agy` Gemini API)
 PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
