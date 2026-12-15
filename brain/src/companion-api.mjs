@@ -63,6 +63,7 @@ export class CompanionApiServer {
   #httpRunner;
   #runnerBackend;
   #telegramChannel;
+  #lanSetupServer;
   #onExecuteOrder;
   #onReplyOrder;
   #server = null;
@@ -76,6 +77,7 @@ export class CompanionApiServer {
     httpRunner = null,
     runnerBackend = 'auto',
     telegramChannel = null,
+    lanSetupServer = null,
     onExecuteOrder = null,
     onReplyOrder = null,
   } = {}) {
@@ -91,6 +93,7 @@ export class CompanionApiServer {
     this.#httpRunner = httpRunner;
     this.#runnerBackend = String(runnerBackend || 'auto').trim().toLowerCase() || 'auto';
     this.#telegramChannel = telegramChannel;
+    this.#lanSetupServer = lanSetupServer;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
   }
@@ -235,13 +238,25 @@ export class CompanionApiServer {
         : this.#runnerBackend === 'agy'
           ? (agyReady ? 'agy' : 'none')
           : (agyReady ? 'agy' : (httpReady ? 'http' : 'none'));
+      const lanSetup = this.#lanSetupServer
+        ? this.#lanSetupServer.getStatus()
+        : { active: false, url: '', expiresAt: 0 };
       return sendJson(res, 200, {
         ok: true,
         agy,
         llm,
         runner: { backend: this.#runnerBackend, active, ready: active !== 'none' },
         telegram,
+        lanSetup,
       });
+    }
+
+    if (method === 'POST' && pathname === '/setup/lan-session') {
+      if (!this.#lanSetupServer) {
+        return sendJson(res, 500, { ok: false, error: 'LAN setup server not available' });
+      }
+      const lanSetup = await this.#lanSetupServer.startSession();
+      return sendJson(res, 200, { ok: true, lanSetup });
     }
 
     if (method === 'POST' && pathname === '/setup/telegram') {

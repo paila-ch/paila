@@ -40,7 +40,8 @@ data class CompanionSetupStatus(
     val telegramPairingUrl: String = "",
     val llmConfigured: Boolean = false,
     val llmProvider: String = "",
-    val runnerActive: String = ""
+    val runnerActive: String = "",
+    val lanSetupUrl: String = ""
 )
 
 /**
@@ -128,6 +129,19 @@ class OrderApiClient(
         return parseSetupStatus(res.body)
     }
 
+    fun startLanSetupSession(): String? {
+        val res = request("POST", "/setup/lan-session", JSONObject()) ?: return null
+        if (res.code !in 200..299) return null
+        return try {
+            val root = JSONObject(res.body.trim())
+            if (!root.optBoolean("ok", true)) return null
+            val lanObj = root.optJSONObject("lanSetup") ?: return null
+            optCleanString(lanObj, "url").ifBlank { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun listOrdersAsync(limit: Int = 20, callback: (List<PailaOrder>?) -> Unit) {
         runAsync({ listOrders(limit) }, callback)
     }
@@ -154,6 +168,10 @@ class OrderApiClient(
 
     fun configureLlmAsync(apiKey: String, provider: String = "gemini", callback: (CompanionSetupStatus?) -> Unit) {
         runAsync({ configureLlm(apiKey, provider) }, callback)
+    }
+
+    fun startLanSetupSessionAsync(callback: (String?) -> Unit) {
+        runAsync({ startLanSetupSession() }, callback)
     }
 
     fun shutdown() {
@@ -303,6 +321,7 @@ class OrderApiClient(
             val tgObj = obj.optJSONObject("telegram")
             val llmObj = obj.optJSONObject("llm")
             val runnerObj = obj.optJSONObject("runner")
+            val lanObj = obj.optJSONObject("lanSetup")
             CompanionSetupStatus(
                 reachable = obj.optBoolean("reachable", true),
                 agyInstalled = agyObj?.optBoolean("installed", false)
@@ -339,6 +358,11 @@ class OrderApiClient(
                     optCleanString(runnerObj, "active")
                 } else {
                     optCleanString(obj, "runnerActive")
+                },
+                lanSetupUrl = if (lanObj != null) {
+                    optCleanString(lanObj, "url")
+                } else {
+                    optCleanString(obj, "lanSetupUrl")
                 }
             )
         } catch (_: Exception) {

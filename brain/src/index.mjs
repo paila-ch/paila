@@ -16,6 +16,7 @@ import { AgyRunner } from './agy-runner.mjs';
 import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
 import { CompanionApiServer } from './companion-api.mjs';
+import { LanSetupServer } from './lan-setup-server.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -215,6 +216,11 @@ export function createBrainRuntime(
     },
   });
 
+  const lanSetupServer = new LanSetupServer({
+    telegramChannel,
+    httpRunner: httpAgent,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -224,6 +230,7 @@ export function createBrainRuntime(
     httpRunner: httpAgent,
     runnerBackend,
     telegramChannel,
+    lanSetupServer,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
   });
@@ -242,6 +249,7 @@ export function createBrainRuntime(
     agyRunner: runner,
     httpRunner: httpAgent,
     telegramChannel,
+    lanSetupServer,
     companionApi,
     executeOrder,
     replyOrder,
@@ -348,6 +356,7 @@ async function main() {
       clearInterval(keepAlive);
       runtime.heartbeat.stop();
       await runtime.telegramChannel.stop();
+      await runtime.lanSetupServer.stop();
       await runtime.companionApi.stop();
       process.exit(0);
     };

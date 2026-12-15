@@ -135,6 +135,9 @@ class MainActivity : Activity() {
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var setupPollInFlight = false
+    private var lanSetupStartInFlight = false
+    private var cachedLanSetupUrl: String = ""
+    private var lanSetupLastAttemptMs = 0L
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -1211,14 +1214,28 @@ class MainActivity : Activity() {
                     laterBtn.visibility = View.VISIBLE
                 }
                 else -> {
-                    statusView.update(
-                        tr(
-                            "Mit deinem Handy scannen → /newbot senden → Schlüssel unten einfügen:",
-                            "Scan with your phone → send /newbot → enter the bot key below:"
+                    val lanUrl = setup.lanSetupUrl.ifBlank { cachedLanSetupUrl }
+                    if (lanUrl.isBlank() && !lanSetupStartInFlight) {
+                        startLanSetupSession()
+                    }
+                    if (lanUrl.isNotBlank()) {
+                        statusView.update(
+                            tr(
+                                "Mit deinem Handy scannen — öffnet die Schnell-Einrichtung auf deinem Handy (kein Tippen hier):",
+                                "Scan with your phone — opens quick setup on your phone (no typing here):"
+                            )
                         )
-                    )
+                        qrView.data = lanUrl
+                    } else {
+                        statusView.update(
+                            tr(
+                                "Mit deinem Handy scannen → /newbot senden → Schlüssel unten einfügen:",
+                                "Scan with your phone → send /newbot → enter the bot key below:"
+                            )
+                        )
+                        qrView.data = BOTFATHER_URL
+                    }
                     statusView.setTextColor(palette.textPrimary)
-                    qrView.data = BOTFATHER_URL
                     codeView.visibility = View.GONE
                     copyLinkBtn.visibility = View.GONE
                     botSetupBox.visibility = View.VISIBLE
@@ -2152,6 +2169,12 @@ class MainActivity : Activity() {
             val wasPaired = cachedSetupStatus?.telegramPaired == true
             cachedSetupStatus = status
             brainReachable = status.reachable
+            if (status.lanSetupUrl.isNotBlank()) {
+                cachedLanSetupUrl = status.lanSetupUrl
+            } else if (status.reachable) {
+                // Brain reports no live LAN session (expired, paired or restarted): drop the stale QR.
+                cachedLanSetupUrl = ""
+            }
             if (!wasPaired && status.telegramPaired && screen == Screen.WIZARD && wizardStep == 4) {
                 PailaBridgeService.activeMediaProvider?.speak(
                     tr("Wir sind verbunden!", "We're connected!"),
@@ -2160,6 +2183,25 @@ class MainActivity : Activity() {
             }
             if (screen == Screen.SETTINGS || screen == Screen.DEVELOPER || screen == Screen.WIZARD || screen == Screen.FACE) {
                 refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun startLanSetupSession() {
+        if (lanSetupStartInFlight) return
+        // The wizard re-renders on every 4 s setup poll; don't hammer an old/unsupported brain.
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (lanSetupLastAttemptMs != 0L && now - lanSetupLastAttemptMs < LAN_SETUP_RETRY_MS) return
+        lanSetupLastAttemptMs = now
+        lanSetupStartInFlight = true
+        orderApiClient.startLanSetupSessionAsync { url ->
+            lanSetupStartInFlight = false
+            if (isFinishing || isDestroyed) return@startLanSetupSessionAsync
+            if (!url.isNullOrBlank()) {
+                cachedLanSetupUrl = url
+                if (screen == Screen.WIZARD && wizardStep == 4) {
+                    refreshCurrentScreen()
+                }
             }
         }
     }
@@ -2198,6 +2240,7 @@ class MainActivity : Activity() {
         const val DEV_UNLOCK_TAPS = 7
         const val WHISPER_FADE_MS = 4000L
         const val ORDER_POLL_INTERVAL_MS = 4000L
+        const val LAN_SETUP_RETRY_MS = 30_000L
         const val REQUEST_RUNTIME_PERMISSIONS = 4201
         const val REQUEST_SPEECH_RECOGNITION = 4202
         const val STATE_SCREEN = "paila_screen"

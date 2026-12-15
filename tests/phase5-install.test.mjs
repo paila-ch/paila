@@ -13,6 +13,7 @@ import { AgyRunner } from '../brain/src/agy-runner.mjs';
 import { HttpAgentRunner } from '../brain/src/http-agent-runner.mjs';
 import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
+import { LanSetupServer, detectLanIpv4 } from '../brain/src/lan-setup-server.mjs';
 import { loadConfig } from '../brain/src/config.mjs';
 import { createBrainRuntime, shouldLogTick } from '../brain/src/index.mjs';
 import {
@@ -578,5 +579,108 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     // 31 min later, idle keepalive -> logged
     const s5 = shouldLogTick({ ...baseTick, mode: 'pocket' }, s4.nextState, { nowMs: t0 + 45_000 + 31 * 60 * 1000 });
     assert.equal(s5.shouldLog, true);
+  });
+
+  it('LanSetupServer enforces 192-bit token, serves setup page, and configures Telegram via form POST', async () => {
+    const ip = detectLanIpv4({
+      lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+      wlan0: [{ address: '192.168.1.42', family: 'IPv4', internal: false }],
+    });
+    assert.equal(ip, '192.168.1.42');
+
+    const stateDir = path.join(tmpDir, 'lan-setup-state');
+    const fakeFetch = async (url) => {
+      if (url.includes('/getMe')) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, result: { username: 'boox_paila_bot' } };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, result: [] };
+        },
+      };
+    };
+
+    const tg = new TelegramChannel({ stateDir, fetchFn: fakeFetch });
+    const lan = new LanSetupServer({
+      port: 0,
+      telegramChannel: tg,
+      detectIpFn: () => '127.0.0.1',
+    });
+
+    try {
+      const info = await lan.startSession();
+      assert.equal(info.active, true);
+      assert.ok(info.url.startsWith('http://127.0.0.1:'));
+      const parsed = new URL(info.url);
+      const token = parsed.searchParams.get('t');
+      assert.ok(token && token.length >= 24);
+
+      // Missing/invalid token -> 403
+      const badRes = await fetch(`${parsed.origin}/setup?t=wrong`);
+      assert.equal(badRes.status, 403);
+
+      // Valid GET /setup -> HTML form with @BotFather link
+      const getRes = await fetch(info.url);
+      assert.equal(getRes.status, 200);
+      const html1 = await getRes.text();
+      assert.match(html1, /https:\/\/t\.me\/BotFather/);
+
+      // POST /setup/telegram -> saves token & renders t.me/boox_paila_bot?start=<code>
+      const postRes = await fetch(`${parsed.origin}/setup/telegram?t=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `t=${encodeURIComponent(token)}&botToken=${encodeURIComponent('123456:TESTTOKEN')}`,
+      });
+      assert.equal(postRes.status, 200);
+      const html2 = await postRes.text();
+      assert.match(html2, /https:\/\/t\.me\/boox_paila_bot\?start=\d{6}/);
+      assert.equal(tg.getStatus().configured, true);
+      assert.equal(tg.getStatus().botUsername, 'boox_paila_bot');
+
+      // Companion API exposes the live LAN session in /setup/status and via POST /setup/lan-session
+      const api = new CompanionApiServer({ host: '127.0.0.1', port: 0, telegramChannel: tg, lanSetupServer: lan });
+      const { url: apiUrl } = await api.start();
+      try {
+        const st = await (await fetch(`${apiUrl}/setup/status`)).json();
+        assert.equal(st.lanSetup.url, info.url);
+        const again = await (await fetch(`${apiUrl}/setup/lan-session`, { method: 'POST' })).json();
+        assert.equal(again.ok, true);
+        assert.equal(again.lanSetup.url, info.url);
+      } finally {
+        await api.stop();
+      }
+
+      // Once paired, the LAN link must not be able to swap the bot token
+      tg.configure({ ownerChatId: '4242' });
+      const hijack = await fetch(`${parsed.origin}/setup/telegram?t=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `botToken=${encodeURIComponent('999:ATTACKER')}`,
+      });
+      assert.equal(hijack.status, 409);
+      assert.equal(tg.getStatus().botUsername, 'boox_paila_bot');
+    } finally {
+      await tg.stop();
+      await lan.stop();
+    }
+
+    // A throwing IP detector (Termux netlink EACCES) must not break status reporting
+    const flaky = new LanSetupServer({ port: 0, detectIpFn: () => { throw new Error('EACCES'); } });
+    try {
+      const st = await flaky.startSession();
+      assert.equal(st.active, true);
+      assert.equal(st.url, '');
+    } finally {
+      await flaky.stop();
+    }
+    assert.equal(flaky.getStatus().active, false);
   });
 });
