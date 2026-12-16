@@ -19,8 +19,9 @@ import kotlin.math.sin
  * - Animated palettes ([PailaPalette.animate], Night): a slow breathing halo (plus gentle
  *   1-minute pixel shift to prevent OLED burn-in) driven by one [ValueAnimator] that only runs
  *   while attached, visible and in an active state (LIVE, WORKING, WAITING_APPROVAL).
- * - Static palettes (Paper / E-Ink): crisp, opaque concentric rings drawn once — no alpha,
- *   no animation, so nothing ghosts or flickers.
+ * - Static palettes (Paper / E-Ink): 0 redraws when idle (LIVE, PAUSED, OFFLINE), and crisp
+ *   opaque stepped motion when active — 12-slot Swiss-watch dial at 1.2 s/step for WORKING,
+ *   2-state ring toggle at 2.0 s/step for WAITING_APPROVAL (no alpha fades, no ghost trails).
  *
  * State is encoded by shape as well as colour so monochrome E-Ink stays unmistakable:
  * ring = LIVE, segmented arc + orbiting dot = WORKING, solid dot = WAITING_APPROVAL,
@@ -61,6 +62,35 @@ class PailaHaloView(context: Context) : View(context) {
     /** 0..1 breathing/orbit phase; frozen at [REST_PHASE] whenever the animator is not running. */
     private var phase = REST_PHASE
 
+    /** Discrete step counter for ghost-free E-Ink motion (0..11 for WORKING, 0..1 for WAITING_APPROVAL). */
+    private var eInkStep = 0
+    private var eInkRunning = false
+
+    private val eInkTicker = object : Runnable {
+        override fun run() {
+            if (palette.animate || !isAttachedToWindow || !visibleToUser) {
+                eInkRunning = false
+                return
+            }
+            val delayMs = when (state) {
+                CompanionState.WORKING -> {
+                    eInkStep = (eInkStep + 1) % EINK_DIAL_SLOTS
+                    EINK_WORK_TICK_MS
+                }
+                CompanionState.WAITING_APPROVAL -> {
+                    eInkStep = (eInkStep + 1) % 2
+                    EINK_APPROVAL_TICK_MS
+                }
+                else -> {
+                    eInkRunning = false
+                    return
+                }
+            }
+            invalidate()
+            postDelayed(this, delayMs)
+        }
+    }
+
     private val breathing = ValueAnimator.ofFloat(0f, 1f).apply {
         duration = BREATH_DURATION_MS
         repeatMode = ValueAnimator.REVERSE
@@ -87,6 +117,7 @@ class PailaHaloView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         breathing.cancel()
         phase = REST_PHASE
+        stopEInkTicker()
         super.onDetachedFromWindow()
     }
 
@@ -146,6 +177,21 @@ class PailaHaloView(context: Context) : View(context) {
     }
 
     private fun drawPaperRings(canvas: Canvas, cx: Float, cy: Float, radius: Float, color: Int) {
+        if (state == CompanionState.WAITING_APPROVAL) {
+            val alt = (eInkStep % 2) == 1
+            strokePaint.color = if (alt) palette.textPrimary else color
+            strokePaint.strokeWidth = (if (alt) 2f else 3.5f) * density
+            canvas.drawCircle(cx, cy, radius * 0.96f, strokePaint)
+            if (alt) {
+                strokePaint.color = color
+                strokePaint.strokeWidth = 2.5f * density
+                canvas.drawCircle(cx, cy, radius * 0.78f, strokePaint)
+            }
+            strokePaint.color = color
+            strokePaint.strokeWidth = 3f * density
+            canvas.drawCircle(cx, cy, radius * 0.62f, strokePaint)
+            return
+        }
         strokePaint.color = color
         strokePaint.strokeWidth = 2f * density
         canvas.drawCircle(cx, cy, radius * 0.96f, strokePaint)
@@ -173,13 +219,26 @@ class PailaHaloView(context: Context) : View(context) {
             fillPaint.color = color
             canvas.drawCircle(ox, oy, 5.5f * density, fillPaint)
         } else {
-            // Static 3-segment arc for crisp monochrome E-Ink readability
-            strokePaint.color = palette.textPrimary
-            strokePaint.strokeWidth = 3.5f * density
-            arcRect.set(cx - orbitR, cy - orbitR, cx + orbitR, cy + orbitR)
-            canvas.drawArc(arcRect, -60f, 80f, false, strokePaint)
-            canvas.drawArc(arcRect, 60f, 80f, false, strokePaint)
-            canvas.drawArc(arcRect, 180f, 80f, false, strokePaint)
+            // Swiss-watch 12-slot dial for crisp, ghost-free stepped E-Ink motion:
+            // inactive slots are explicitly filled with opaque bg to cleanly wipe the previous dot.
+            val activeSlot = eInkStep % EINK_DIAL_SLOTS
+            val inactiveR = 4.2f * density
+            val activeR = 5.8f * density
+            for (i in 0 until EINK_DIAL_SLOTS) {
+                val angle = (i * (2.0 * PI / EINK_DIAL_SLOTS)) - PI / 2.0
+                val ox = cx + (cos(angle) * orbitR).toFloat()
+                val oy = cy + (sin(angle) * orbitR).toFloat()
+                if (i == activeSlot) {
+                    fillPaint.color = color
+                    canvas.drawCircle(ox, oy, activeR, fillPaint)
+                } else {
+                    fillPaint.color = palette.bg
+                    canvas.drawCircle(ox, oy, activeR, fillPaint)
+                    strokePaint.color = palette.border
+                    strokePaint.strokeWidth = 1.5f * density
+                    canvas.drawCircle(ox, oy, inactiveR, strokePaint)
+                }
+            }
         }
     }
 
@@ -229,14 +288,34 @@ class PailaHaloView(context: Context) : View(context) {
 
     private fun updateAnimation() {
         val activeState = state != CompanionState.PAUSED && state != CompanionState.OFFLINE
-        val shouldRun = palette.animate && activeState && isAttachedToWindow && visibleToUser
-        if (shouldRun && !breathing.isStarted) {
+        val shouldAnimate = palette.animate && activeState && isAttachedToWindow && visibleToUser
+        if (shouldAnimate && !breathing.isStarted) {
             breathing.start()
-        } else if (!shouldRun && breathing.isStarted) {
+        } else if (!shouldAnimate && breathing.isStarted) {
             breathing.cancel()
             phase = REST_PHASE
             invalidate()
         }
+
+        val eInkActiveState = state == CompanionState.WORKING || state == CompanionState.WAITING_APPROVAL
+        val shouldTickEInk = !palette.animate && eInkActiveState && isAttachedToWindow && visibleToUser
+        if (shouldTickEInk) {
+            if (!eInkRunning) {
+                eInkRunning = true
+                val delayMs = if (state == CompanionState.WORKING) EINK_WORK_TICK_MS else EINK_APPROVAL_TICK_MS
+                removeCallbacks(eInkTicker)
+                postDelayed(eInkTicker, delayMs)
+            }
+        } else if (eInkRunning || eInkStep != 0) {
+            stopEInkTicker()
+            invalidate()
+        }
+    }
+
+    private fun stopEInkTicker() {
+        removeCallbacks(eInkTicker)
+        eInkRunning = false
+        eInkStep = 0
     }
 
     private fun describe(state: CompanionState): String = when (state) {
@@ -252,5 +331,8 @@ class PailaHaloView(context: Context) : View(context) {
         const val BREATH_DURATION_MS = 3600L
         const val CORE_RATIO = 0.46f
         const val REST_PHASE = 0.5f
+        const val EINK_DIAL_SLOTS = 12
+        const val EINK_WORK_TICK_MS = 1200L
+        const val EINK_APPROVAL_TICK_MS = 2000L
     }
 }
