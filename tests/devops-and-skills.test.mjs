@@ -217,3 +217,85 @@ test('provision-adb.mjs CLI accepts standalone --adb-tunnel-apk with --dry-run',
   assert.equal(parsed.ok, true);
   assert.equal(parsed.actions.some((a) => a.label === 'install-adb-tunnel-apk'), true);
 });
+
+test('CompanionApiServer exposes /devops/status upgradeState and routes /devops/run and /devops/upgrade', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-devops-api-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const seenCalls = [];
+  let verifiedCalls = 0;
+  const fakeUpgradeMgr = {
+    getState: () => ({ channel: 'stable', pendingVerification: false }),
+    markCurrentVerified: () => { verifiedCalls++; },
+    checkAndUpgrade: async (opts) => {
+      seenCalls.push(opts);
+      return {
+        channel: 'stable',
+        currentCommit: 'abc1234',
+        targetRef: 'origin/stable',
+        targetCommit: 'abc1234',
+        behind: 0,
+        updated: false,
+        rolledBack: false,
+        decision: 'none',
+        risk: '',
+        reason: '',
+        stagingTestsPassed: null,
+        bossNotified: false,
+        error: '',
+      };
+    },
+  };
+
+  const devops = new PailaDevOpsService({
+    stateDir: path.join(tmpDir, 'state'),
+    pailaHome: tmpDir,
+    repoRoot: path.join(tmpDir, 'no-git'),
+    mcpConfigPath: path.join(tmpDir, 'mcp.json'),
+    upgradeManager: fakeUpgradeMgr,
+  });
+
+  const api = new CompanionApiServer({
+    host: '127.0.0.1',
+    port: 0,
+    bridgeToken: 'devops-tok',
+    devopsService: devops,
+  });
+  const { url } = await api.start();
+  t.after(() => api.stop());
+
+  const headers = { Authorization: 'Bearer devops-tok', 'Content-Type': 'application/json' };
+  const unauth = await fetch(`${url}/devops/upgrade`, { method: 'POST', body: '{}' });
+  assert.equal(unauth.status, 401);
+
+  const st = await (await fetch(`${url}/devops/status`, { headers })).json();
+  assert.equal(st.ok, true);
+  assert.equal(st.upgradeState.channel, 'stable');
+
+  const runRes = await (await fetch(`${url}/devops/run`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ applyUpdates: true, forceUpgrade: true, pruneArtifacts: false }),
+  })).json();
+  assert.equal(runRes.ok, true);
+  assert.equal(seenCalls[0].applyUpdates, true);
+  assert.equal(seenCalls[0].force, true);
+
+  const upgRes = await (await fetch(`${url}/devops/upgrade`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({}),
+  })).json();
+  assert.equal(upgRes.ok, true);
+  assert.equal(seenCalls[1].applyUpdates, true);
+  assert.equal(seenCalls[1].force, true);
+
+  const noForceRes = await (await fetch(`${url}/devops/upgrade`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ force: false }),
+  })).json();
+  assert.equal(noForceRes.ok, true);
+  assert.equal(seenCalls[2].force, false);
+  assert.equal(verifiedCalls, 3);
+});

@@ -324,6 +324,7 @@ export function createBrainRuntime(
     googleAccount,
     telegramChannel,
     agyRunner: runner,
+    updateChannel: process.env.PAILA_UPDATE_CHANNEL || 'main',
     intervalMs: Number(process.env.PAILA_DEVOPS_INTERVAL_MS || 30 * 60 * 1000),
     autoUpdate: String(process.env.PAILA_DEVOPS_AUTO_UPDATE || 'true').toLowerCase() !== 'false',
     fetchFn,

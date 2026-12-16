@@ -1,0 +1,575 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { PailaUpgradeManager, parseUpgradeVerdict } from '../brain/src/upgrade-manager.mjs';
+
+const execFileAsync = promisify(execFile);
+
+function git(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function setupGitFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-upgrade-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const originDir = path.join(root, 'origin.git');
+  const devDir = path.join(root, 'dev');
+  const liveDir = path.join(root, 'live');
+  const pailaHome = path.join(root, 'paila-home');
+  const stateDir = path.join(pailaHome, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  execFileSync('git', ['init', '--bare', '-b', 'main', originDir], { stdio: 'ignore' });
+  execFileSync('git', ['clone', originDir, devDir], { stdio: 'ignore' });
+  git(devDir, ['config', 'user.email', 'test@paila.ch']);
+  git(devDir, ['config', 'user.name', 'PAILA Test']);
+
+  fs.mkdirSync(path.join(devDir, 'brain', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(devDir, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 1;\n');
+  fs.writeFileSync(
+    path.join(devDir, 'tests', 'sample.test.mjs'),
+    `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('passes', () => { assert.equal(1 + 1, 2); });\n`
+  );
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'chore: initial v1']);
+  git(devDir, ['push', '-u', 'origin', 'main']);
+
+  execFileSync('git', ['clone', originDir, liveDir], { stdio: 'ignore' });
+  git(liveDir, ['config', 'user.email', 'test@paila.ch']);
+  git(liveDir, ['config', 'user.name', 'PAILA Test']);
+
+  return { root, originDir, devDir, liveDir, pailaHome, stateDir };
+}
+
+function makeFakeTelegram() {
+  const sent = [];
+  return {
+    sent,
+    getStatus: () => ({ configured: true, paired: true, ownerChatId: '999999' }),
+    sendMessage: async (chatId, text) => {
+      sent.push({ chatId, text });
+      return { ok: true };
+    },
+  };
+}
+
+test('parseUpgradeVerdict parses fenced JSON, handles prose braces, and falls back safely to defer', () => {
+  const parsed = parseUpgradeVerdict('```json\n{"decision":"install","risk":"low","reason":"Safe bugfix","summary":"Fixed typo"}\n```');
+  assert.equal(parsed.decision, 'install');
+  assert.equal(parsed.risk, 'low');
+  assert.equal(parsed.reason, 'Safe bugfix');
+
+  const proseBraces = parseUpgradeVerdict(
+    'Reviewed {battery: 90%} and ```txt\nnot json\n``` verdict:\n{"decision":"reject","risk":"high","reason":"Broken auth","summary":"Auth regression"}'
+  );
+  assert.equal(proseBraces.decision, 'reject');
+  assert.equal(proseBraces.risk, 'high');
+  assert.equal(proseBraces.reason, 'Broken auth');
+
+  const missingDecision = parseUpgradeVerdict('{"ok": true}');
+  assert.equal(missingDecision.decision, 'defer');
+  assert.equal(missingDecision.risk, 'unknown');
+
+  const conflicting = parseUpgradeVerdict(
+    'Example: {"decision":"install","risk":"low"} but actually {"decision":"reject","risk":"high","reason":"Broken"}'
+  );
+  assert.equal(conflicting.decision, 'defer');
+  assert.match(conflicting.reason, /Conflicting/);
+
+  const invalid = parseUpgradeVerdict('I think maybe install it?');
+  assert.equal(invalid.decision, 'defer');
+  assert.equal(invalid.risk, 'unknown');
+});
+
+test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approve, applies, and notifies boss', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const initialSha = git(liveDir, ['rev-parse', '--short', 'HEAD']);
+
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 2;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: bump to v2']);
+  git(devDir, ['push', 'origin', 'main']);
+  const nextSha = git(devDir, ['rev-parse', '--short', 'HEAD']);
+
+  const tg = makeFakeTelegram();
+  let seenPrompt = '';
+  const agyRunner = {
+    runPrompt: async (prompt) => {
+      seenPrompt = prompt;
+      return {
+        ok: true,
+        text: JSON.stringify({
+          decision: 'install',
+          risk: 'low',
+          reason: 'Clean version bump, all tests passed, battery healthy.',
+          summary: 'Bumped brain VERSION from 1 to 2.',
+        }),
+      };
+    },
+  };
+
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'main',
+    agyRunner,
+    telegramChannel: tg,
+  });
+
+  const res = await mgr.checkAndUpgrade({
+    applyUpdates: true,
+    deviceContext: { batteryPct: 82, charging: true, freeMemMb: 1200, recentTimeoutCount: 0 },
+  });
+
+  assert.equal(res.updated, true);
+  assert.equal(res.decision, 'install');
+  assert.equal(res.risk, 'low');
+  assert.equal(res.stagingTestsPassed, true);
+  assert.equal(res.previousCommit, initialSha);
+  assert.equal(res.currentCommit, nextSha);
+  assert.equal(res.bossNotified, true);
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), nextSha);
+  assert.equal(fs.existsSync(path.join(pailaHome, 'staging')), false, 'shadow worktree should be cleaned up');
+  assert.match(seenPrompt, /battery=82%/);
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0].text, /PAILA Upgraded/);
+  assert.match(tg.sent[0].text, /1 commit\(s\)/);
+  assert.equal(mgr.getState().pendingVerification, true);
+  // The process that installed the upgrade still runs the old code: it must not self-verify.
+  mgr.markCurrentVerified(nextSha);
+  assert.equal(mgr.getState().pendingVerification, true);
+
+  // After a daemon restart on the installed commit, a clean check verifies it.
+  const restarted = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    processStartedAtMs: Date.now() + 1,
+  });
+  restarted.markCurrentVerified(nextSha);
+  assert.equal(restarted.getState().pendingVerification, false);
+  assert.ok(restarted.getState().verifiedAt);
+});
+
+test('PailaUpgradeManager rejects upgrade when shadow-worktree tests fail without touching live repo', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const initialSha = git(liveDir, ['rev-parse', '--short', 'HEAD']);
+
+  fs.writeFileSync(
+    path.join(devDir, 'tests', 'sample.test.mjs'),
+    `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => { assert.equal(1, 2); });\n`
+  );
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'chore: broken test']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const tg = makeFakeTelegram();
+  let agyCalled = false;
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    agyRunner: { runPrompt: async () => { agyCalled = true; return { ok: true, text: '{}' }; } },
+    telegramChannel: tg,
+  });
+
+  const res = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(res.updated, false);
+  assert.equal(res.stagingTestsPassed, false);
+  assert.equal(res.decision, 'reject');
+  assert.equal(agyCalled, false, 'should not even call agy if staging tests already failed');
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha, 'live repo must remain untouched');
+  assert.equal(fs.existsSync(path.join(pailaHome, 'staging')), false);
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0].text, /REJECTED/);
+});
+
+test('PailaUpgradeManager defers when agy defers and respects cooldown without spamming boss', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const initialSha = git(liveDir, ['rev-parse', '--short', 'HEAD']);
+
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 3;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: risky auth change']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const tg = makeFakeTelegram();
+  let agyCalls = 0;
+  let now = 1_700_000_000_000;
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    cooldownMs: 3_600_000,
+    nowFn: () => now,
+    agyRunner: {
+      runPrompt: async () => {
+        agyCalls++;
+        return {
+          ok: true,
+          text: JSON.stringify({
+            decision: 'defer',
+            risk: 'high',
+            reason: 'Battery too low (12%, unplugged).',
+            summary: 'Auth change deferred until charging.',
+          }),
+        };
+      },
+    },
+    telegramChannel: tg,
+  });
+
+  const r1 = await mgr.checkAndUpgrade({ applyUpdates: true, deviceContext: { batteryPct: 12, charging: false } });
+  assert.equal(r1.updated, false);
+  assert.equal(r1.decision, 'defer');
+  assert.equal(r1.bossNotified, true);
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha);
+  assert.equal(agyCalls, 1);
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0].text, /DEFER/);
+
+  // Second run within cooldown: cached, no extra agy call, no extra Telegram spam
+  now += 60_000;
+  const r2 = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(r2.decision, 'defer');
+  assert.equal(agyCalls, 1);
+  assert.equal(tg.sent.length, 1);
+});
+
+test('PailaUpgradeManager rolls back automatically if post-apply live smoke check fails', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const initialSha = git(liveDir, ['rev-parse', '--short', 'HEAD']);
+
+  // Commit broken syntax in brain/src/index.mjs (tests/sample.test.mjs doesn't import it, so staging tests pass,
+  // but post-apply `node --check brain/src/index.mjs` catches it and triggers automatic rollback!)
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const BROKEN = (;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'chore: syntax error in entrypoint']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const tg = makeFakeTelegram();
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    agyRunner: {
+      runPrompt: async () => ({
+        ok: true,
+        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Looks ok', summary: 'Entrypoint edit' }),
+      }),
+    },
+    telegramChannel: tg,
+  });
+
+  const res = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(res.updated, false);
+  assert.equal(res.rolledBack, true);
+  assert.equal(res.decision, 'rolled_back');
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha, 'must roll back to previous commit');
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0].text, /ROLLED BACK/);
+});
+
+test('PailaUpgradeManager release channel tracks latest v* tag', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 10;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'release: v0.2.0']);
+  git(devDir, ['tag', 'v0.2.0']);
+  git(devDir, ['push', 'origin', 'main', '--tags']);
+  const tagSha = git(devDir, ['rev-parse', '--short', 'HEAD']);
+
+  // Add an untagged dev commit after v0.2.0 — release channel must ignore it
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 11;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'wip: untagged dev commit']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const tg = makeFakeTelegram();
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'release',
+    agyRunner: {
+      runPrompt: async () => ({
+        ok: true,
+        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Official v0.2.0 release', summary: 'v0.2.0' }),
+      }),
+    },
+    telegramChannel: tg,
+  });
+
+  const res = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(res.updated, true);
+  assert.equal(res.targetRef, 'v0.2.0');
+  assert.equal(res.currentCommit, tagSha);
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), tagSha);
+});
+
+test('PailaUpgradeManager stable channel works on shallow single-branch clone and strips PAILA_* env in staging', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-shallow-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const originDir = path.join(root, 'origin.git');
+  const devDir = path.join(root, 'dev');
+  const liveDir = path.join(root, 'live');
+  const pailaHome = path.join(root, 'paila-home');
+  const stateDir = path.join(pailaHome, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  execFileSync('git', ['init', '--bare', '-b', 'main', originDir], { stdio: 'ignore' });
+  execFileSync('git', ['clone', originDir, devDir], { stdio: 'ignore' });
+  git(devDir, ['config', 'user.email', 'test@paila.ch']);
+  git(devDir, ['config', 'user.name', 'PAILA Test']);
+
+  fs.mkdirSync(path.join(devDir, 'brain', 'src'), { recursive: true });
+  fs.mkdirSync(path.join(devDir, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const V = 1;\n');
+  fs.writeFileSync(
+    path.join(devDir, 'tests', 'env-isolation.test.mjs'),
+    `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('no leaked PAILA secrets', () => { assert.equal(process.env.PAILA_BRIDGE_TOKEN, undefined); });\n`
+  );
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'chore: init']);
+  git(devDir, ['push', '-u', 'origin', 'main']);
+
+  // Shallow clone (just like bootstrap.sh) only tracking main
+  execFileSync('git', ['clone', '--depth', '1', `file://${originDir}`, liveDir], { stdio: 'ignore' });
+  git(liveDir, ['config', 'user.email', 'test@paila.ch']);
+  git(liveDir, ['config', 'user.name', 'PAILA Test']);
+
+  // Push a commit on a new stable branch
+  git(devDir, ['checkout', '-b', 'stable']);
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const V = 2;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: stable v2']);
+  git(devDir, ['push', '-u', 'origin', 'stable']);
+  const stableSha = git(devDir, ['rev-parse', '--short', 'HEAD']);
+
+  const prevToken = process.env.PAILA_BRIDGE_TOKEN;
+  process.env.PAILA_BRIDGE_TOKEN = 'super-secret-should-not-leak';
+  t.after(() => {
+    if (prevToken === undefined) delete process.env.PAILA_BRIDGE_TOKEN;
+    else process.env.PAILA_BRIDGE_TOKEN = prevToken;
+  });
+
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'stable',
+    agyRunner: {
+      checkAvailable: async () => ({ installed: true, loggedIn: true }),
+      runPrompt: async () => ({
+        ok: true,
+        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Stable update ready', summary: 'V=2' }),
+      }),
+    },
+  });
+
+  const res = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(res.updated, true);
+  assert.equal(res.targetRef, 'origin/stable');
+  assert.equal(res.currentCommit, stableSha);
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), stableSha);
+});
+
+test('PailaUpgradeManager handles busy/available/force/unavailable-agy and preserves dirty files on apply conflict', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const initialSha = git(liveDir, ['rev-parse', '--short', 'HEAD']);
+
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 4;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: v4']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  let busy = true;
+  let agyAvail = false;
+  let agyPromptCalls = 0;
+  let now = 1_700_000_000_000;
+
+  // Simulate previous startupRolledBack: true in state to verify it resets on new install
+  fs.writeFileSync(
+    path.join(stateDir, 'upgrade-state.json'),
+    JSON.stringify({ startupRolledBack: true }, null, 2)
+  );
+
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    cooldownMs: 3_600_000,
+    nowFn: () => now,
+    isBusyFn: () => busy,
+    agyRunner: {
+      checkAvailable: async () => ({ installed: true, loggedIn: agyAvail }),
+      runPrompt: async () => {
+        agyPromptCalls++;
+        return {
+          ok: true,
+          text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Ready now', summary: 'v4' }),
+        };
+      },
+    },
+  });
+
+  // 1. applyUpdates: false -> reports available
+  const avail = await mgr.checkAndUpgrade({ applyUpdates: false });
+  assert.equal(avail.decision, 'available');
+  assert.equal(avail.behind, 1);
+
+  // 2. isBusyFn -> deferred_busy
+  const whileBusy = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(whileBusy.decision, 'deferred_busy');
+  assert.equal(agyPromptCalls, 0);
+
+  // 3. agy not logged in -> safe defer without running runPrompt
+  busy = false;
+  const noAgy = await mgr.checkAndUpgrade({ applyUpdates: true });
+  assert.equal(noAgy.decision, 'defer');
+  assert.equal(agyPromptCalls, 0);
+
+  // 4. force: true bypasses cooldown once agy becomes available, but dirty local edit blocks merge safely without reset --hard
+  agyAvail = true;
+  fs.writeFileSync(path.join(liveDir, 'brain', 'src', 'index.mjs'), 'export const LOCAL_EDIT = 99;\n');
+  const conflict = await mgr.checkAndUpgrade({ applyUpdates: true, force: true });
+  assert.equal(conflict.updated, false);
+  assert.equal(conflict.rolledBack, false);
+  assert.equal(conflict.decision, 'apply_failed');
+  assert.equal(agyPromptCalls, 1);
+  assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha);
+  assert.match(fs.readFileSync(path.join(liveDir, 'brain', 'src', 'index.mjs'), 'utf8'), /LOCAL_EDIT = 99/);
+
+  // 5. Restore local edit cleanly and force upgrade -> succeeds and clears startupRolledBack
+  git(liveDir, ['checkout', '--', 'brain/src/index.mjs']);
+  const okRes = await mgr.checkAndUpgrade({ applyUpdates: true, force: true });
+  assert.equal(okRes.updated, true);
+  assert.equal(mgr.getState().startupRolledBack, false);
+  assert.equal(mgr.getState().pendingVerification, true);
+});
+
+test('run-brain.sh --daemon rolls back to previousCommit after immediate startup crash', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-runbrain-rollback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const repoDir = path.join(root, 'repo');
+  const pailaHome = path.join(root, 'paila-home');
+  const stateDir = path.join(root, 'custom-state');
+  fs.mkdirSync(path.join(repoDir, 'brain', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'brain', 'src'), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  fs.copyFileSync(path.resolve('brain/scripts/run-brain.sh'), path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'));
+  fs.chmodSync(path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'), 0o755);
+
+  execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' });
+  git(repoDir, ['config', 'user.email', 'test@paila.ch']);
+  git(repoDir, ['config', 'user.name', 'PAILA Test']);
+
+  // v1 exits cleanly (0)
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), 'process.exit(0);\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v1 healthy']);
+  const v1Sha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  // v2 crashes immediately (1)
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), 'process.exit(1);\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v2 startup crash']);
+  const v2Sha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  fs.writeFileSync(
+    path.join(stateDir, 'upgrade-state.json'),
+    JSON.stringify({
+      previousCommit: v1Sha,
+      lastInstalledCommit: v2Sha,
+      lastReviewedCommit: v2Sha,
+      lastDecision: 'install',
+      pendingVerification: true,
+      startupRolledBack: false,
+      installedAtMs: Date.now(),
+    }, null, 2)
+  );
+
+  const { stderr } = await execFileAsync(
+    'bash',
+    [path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'), '--daemon'],
+    {
+      cwd: repoDir,
+      env: {
+        ...process.env,
+        PAILA_HOME: pailaHome,
+        PAILA_STATE_DIR: stateDir,
+        PAILA_ENV_FILE: path.join(root, 'missing.env'),
+      },
+      timeout: 15_000,
+    }
+  );
+
+  assert.match(stderr, /startup crash .* rolling back to/);
+  assert.equal(git(repoDir, ['rev-parse', 'HEAD']), v1Sha);
+  const stateAfter = JSON.parse(fs.readFileSync(path.join(stateDir, 'upgrade-state.json'), 'utf8'));
+  assert.equal(stateAfter.startupRolledBack, true);
+  assert.equal(stateAfter.pendingVerification, false);
+  assert.equal(stateAfter.lastDecision, 'reject');
+  assert.ok(stateAfter.lastReviewedAtMs > 0);
+});
+
+test('run-brain.sh --daemon does not roll back when HEAD is not the pending installed commit', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-runbrain-norollback-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const repoDir = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(path.join(repoDir, 'brain', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'brain', 'src'), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.copyFileSync(path.resolve('brain/scripts/run-brain.sh'), path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'));
+  fs.chmodSync(path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'), 0o755);
+
+  execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' });
+  git(repoDir, ['config', 'user.email', 'test@paila.ch']);
+  git(repoDir, ['config', 'user.name', 'PAILA Test']);
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), 'process.exit(0);\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v1']);
+  const v1Sha = git(repoDir, ['rev-parse', 'HEAD']);
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), 'process.exit(1);\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v2 (manually checked out, not the installed upgrade)']);
+  const v2Sha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  fs.writeFileSync(
+    path.join(stateDir, 'upgrade-state.json'),
+    JSON.stringify({
+      previousCommit: v1Sha,
+      lastInstalledCommit: 'f'.repeat(40),
+      lastDecision: 'install',
+      pendingVerification: true,
+      startupRolledBack: false,
+      installedAtMs: Date.now(),
+    }, null, 2)
+  );
+
+  const result = await execFileAsync(
+    'bash',
+    [path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'), '--daemon'],
+    {
+      cwd: repoDir,
+      env: { ...process.env, PAILA_HOME: root, PAILA_STATE_DIR: stateDir, PAILA_ENV_FILE: path.join(root, 'missing.env') },
+      timeout: 3_000,
+    }
+  ).catch((err) => err);
+
+  assert.doesNotMatch(String(result.stderr || ''), /rolling back/);
+  assert.equal(git(repoDir, ['rev-parse', 'HEAD']), v2Sha);
+});

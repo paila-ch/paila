@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { PailaUpgradeManager } from './upgrade-manager.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
 
@@ -51,6 +52,7 @@ export class PailaDevOpsService {
   #googleAccount;
   #telegramChannel;
   #agyRunner;
+  #upgradeManager;
   #intervalMs;
   #autoUpdate;
   #execFn;
@@ -70,6 +72,8 @@ export class PailaDevOpsService {
     googleAccount = null,
     telegramChannel = null,
     agyRunner = null,
+    upgradeManager = null,
+    updateChannel = 'main',
     intervalMs = DEFAULT_INTERVAL_MS,
     autoUpdate = true,
     execFn = (cmd, args, opts = {}) => execFileAsync(cmd, args, { timeout: 25_000, maxBuffer: 2 * 1024 * 1024, ...opts }),
@@ -92,6 +96,16 @@ export class PailaDevOpsService {
     this.#execFn = execFn;
     this.#fetchFn = fetchFn;
     this.#isBusyFn = isBusyFn;
+    this.#upgradeManager = upgradeManager || new PailaUpgradeManager({
+      stateDir: this.#stateDir,
+      pailaHome: this.#pailaHome,
+      repoRoot: this.#repoRoot,
+      channel: updateChannel,
+      agyRunner: this.#agyRunner,
+      telegramChannel: this.#telegramChannel,
+      execFn: this.#execFn,
+      isBusyFn: this.#isBusyFn,
+    });
     this.#lastReport = readJsonSafe(this.#reportFile);
   }
 
@@ -101,6 +115,7 @@ export class PailaDevOpsService {
       autoUpdate: this.#autoUpdate,
       intervalMs: this.#intervalMs,
       running: this.#running,
+      upgradeState: this.#upgradeManager.getState(),
       lastReport: this.#lastReport,
     };
   }
@@ -120,7 +135,7 @@ export class PailaDevOpsService {
     }
   }
 
-  async runCheck({ applyUpdates = false, pruneArtifacts = true } = {}) {
+  async runCheck({ applyUpdates = false, forceUpgrade = false, pruneArtifacts = true } = {}) {
     if (this.#running) {
       return { ok: true, skipped: true, reason: 'DevOps check already in progress', lastReport: this.#lastReport };
     }
@@ -196,13 +211,30 @@ export class PailaDevOpsService {
       if (google && !google.connected) recommendations.push('Connect PAILA Google account in Settings');
       if (telegram && !telegram.paired) recommendations.push('Pair Telegram bot in Settings');
 
-      // 6. Software repo update check (and safe fast-forward if idle + applyUpdates)
-      const software = await this.#checkAndUpdateRepo({ applyUpdates });
+      // 6. Shadow-worktree verified upgrade with agy co-decision, rollback & boss Telegram info
+      const software = await this.#upgradeManager.checkAndUpgrade({
+        applyUpdates,
+        force: forceUpgrade,
+        deviceContext: {
+          batteryPct: deviceStatus?.batteryPct ?? null,
+          charging: deviceStatus?.charging ?? null,
+          freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+          recentTimeoutCount: orderMetrics.recentTimeoutCount,
+        },
+      });
       if (software.updated) {
-        actions.push(`Updated PAILA repo ${software.previousCommit} -> ${software.currentCommit}`);
+        actions.push(`Upgraded PAILA (${software.channel}) ${software.previousCommit} -> ${software.currentCommit} (agy: ${software.decision}, risk: ${software.risk})`);
+      } else if (software.rolledBack) {
+        warnings.push(`PAILA upgrade failed smoke check and was rolled back to ${software.currentCommit}`);
+      } else if (software.decision === 'apply_failed' || software.decision === 'rollback_failed') {
+        warnings.push(`PAILA upgrade ${software.decision}: ${software.error || software.reason}`);
+      } else if (software.decision === 'defer' || software.decision === 'reject') {
+        recommendations.push(`PAILA upgrade ${software.decision} (${software.targetRef}): ${software.reason}`);
+      } else if (software.behind > 0) {
+        recommendations.push(`PAILA repo is ${software.behind} commit(s) behind ${software.targetRef || 'origin/main'}`);
       }
-      if (software.behind > 0 && !software.updated) {
-        recommendations.push(`PAILA repo is ${software.behind} commit(s) behind origin/main`);
+      if (!software.updated && !software.rolledBack && warnings.length === 0 && software.currentCommit) {
+        this.#upgradeManager.markCurrentVerified(software.currentCommit);
       }
 
       // 7. Local Termux self-ADB check (only on Android Termux)
@@ -357,37 +389,6 @@ export class PailaDevOpsService {
     } catch {
       return false;
     }
-  }
-
-  async #checkAndUpdateRepo({ applyUpdates }) {
-    const out = { currentCommit: '', behind: 0, updated: false, error: '' };
-    if (!fs.existsSync(path.join(this.#repoRoot, '.git'))) return out;
-    try {
-      const head = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-parse', '--short', 'HEAD']);
-      out.currentCommit = String(head.stdout || '').trim();
-      await this.#execFn('git', ['-C', this.#repoRoot, 'fetch', '--quiet', 'origin', 'main']);
-      const behindRes = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-list', '--count', 'HEAD..origin/main']);
-      out.behind = Number(String(behindRes.stdout || '0').trim()) || 0;
-
-      if (applyUpdates && out.behind > 0 && !this.#isBusyFn()) {
-        const prev = out.currentCommit;
-        await this.#execFn('git', ['-C', this.#repoRoot, 'pull', '--ff-only', 'origin', 'main']);
-        if (fs.existsSync('/data/data/com.termux/files/usr/bin/termux-fix-shebang')) {
-          await this.#execFn('termux-fix-shebang', [
-            path.join(this.#repoRoot, 'brain/scripts/run-brain.sh'),
-            path.join(this.#repoRoot, 'brain/scripts/bootstrap.sh'),
-          ]).catch(() => {});
-        }
-        const nextHead = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-parse', '--short', 'HEAD']);
-        out.previousCommit = prev;
-        out.currentCommit = String(nextHead.stdout || '').trim();
-        out.behind = 0;
-        out.updated = out.currentCommit !== prev;
-      }
-    } catch (err) {
-      out.error = err?.message || String(err);
-    }
-    return out;
   }
 
   async #checkLocalAdb() {

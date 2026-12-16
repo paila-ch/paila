@@ -94,7 +94,60 @@ while true; do
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
-  if [ $((SECONDS - start_ts)) -ge 60 ]; then
+  # A/B slot crash-loop rollback: if Brain crashes within 15s of starting on a freshly installed,
+  # not-yet-verified upgrade (HEAD == lastInstalledCommit, pendingVerification), roll back to previousCommit.
+  # The upgrade only goes live on the next daemon restart, so this is keyed on verification, not install age.
+  run_secs=$((SECONDS - start_ts))
+  STATE_DIR="${PAILA_STATE_DIR:-$PAILA_HOME/state}"
+  UPGRADE_STATE="$STATE_DIR/upgrade-state.json"
+  if [ "$run_secs" -lt 15 ] && [ -f "$UPGRADE_STATE" ] && [ -e "$REPO_ROOT/.git" ]; then
+    head_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    prev_sha="$(node -e '
+      const fs = require("fs");
+      try {
+        const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const head = String(process.argv[2] || "");
+        if (
+          s.lastDecision === "install" &&
+          s.pendingVerification === true &&
+          !s.startupRolledBack &&
+          head &&
+          s.lastInstalledCommit === head &&
+          s.previousCommit &&
+          /^[0-9a-f]{7,40}$/i.test(s.previousCommit)
+        ) {
+          process.stdout.write(s.previousCommit);
+        }
+      } catch {}
+    ' "$UPGRADE_STATE" "$head_sha" 2>/dev/null || true)"
+    if [ -n "$prev_sha" ]; then
+      echo "[paila-brain] startup crash (${run_secs}s) after recent upgrade — rolling back to ${prev_sha}..." >&2
+      if git -C "$REPO_ROOT" reset --hard "$prev_sha" >/dev/null 2>&1; then
+        if [ -x /data/data/com.termux/files/usr/bin/termux-fix-shebang ]; then
+          termux-fix-shebang "$REPO_ROOT/brain/scripts/run-brain.sh" "$REPO_ROOT/brain/scripts/bootstrap.sh" >/dev/null 2>&1 || true
+        fi
+        node -e '
+          const fs = require("fs");
+          const crypto = require("crypto");
+          try {
+            const p = process.argv[1];
+            const s = JSON.parse(fs.readFileSync(p, "utf8"));
+            const nowMs = Date.now();
+            s.startupRolledBack = true;
+            s.pendingVerification = false;
+            s.lastDecision = "reject";
+            s.lastReason = "Auto-rolled back by run-brain.sh after startup crash";
+            s.lastReviewedAtMs = nowMs;
+            s.lastReviewedAt = new Date(nowMs).toISOString();
+            const tmp = `${p}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+            fs.writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n", { mode: 0o600 });
+            fs.renameSync(tmp, p);
+          } catch {}
+        ' "$UPGRADE_STATE" 2>/dev/null || true
+      fi
+    fi
+  fi
+  if [ "$run_secs" -ge 60 ]; then
     backoff=2
   fi
   echo "[paila-brain] exited unexpectedly; restarting in ${backoff}s..." >&2

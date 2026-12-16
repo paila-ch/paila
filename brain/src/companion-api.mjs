@@ -561,7 +561,21 @@ export class CompanionApiServer {
       const body = await readJsonBody(req);
       const report = await this.#devopsService.runCheck({
         applyUpdates: Boolean(body.applyUpdates),
+        forceUpgrade: Boolean(body.forceUpgrade),
         pruneArtifacts: body.pruneArtifacts !== false,
+      });
+      return sendJson(res, 200, report);
+    }
+
+    if (method === 'POST' && pathname === '/devops/upgrade') {
+      if (!this.#devopsService) {
+        return sendJson(res, 500, { ok: false, error: 'DevOps service not available' });
+      }
+      const body = await readJsonBody(req);
+      const report = await this.#devopsService.runCheck({
+        applyUpdates: true,
+        forceUpgrade: (body.force ?? body.forceUpgrade) !== false,
+        pruneArtifacts: false,
       });
       return sendJson(res, 200, report);
     }
