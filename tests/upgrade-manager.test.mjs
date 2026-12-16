@@ -573,3 +573,81 @@ test('run-brain.sh --daemon does not roll back when HEAD is not the pending inst
   assert.doesNotMatch(String(result.stderr || ''), /rolling back/);
   assert.equal(git(repoDir, ['rev-parse', 'HEAD']), v2Sha);
 });
+
+test('PailaUpgradeManager.evaluateStabilityNudge tracks clean days on main, resets on errors, nudges boss once at threshold, and stays inactive on stable', async (t) => {
+  const { liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  const tg = makeFakeTelegram();
+  let now = 1_700_000_000_000;
+  const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'main',
+    stabilityNudgeMs: SEVEN_DAYS,
+    nowFn: () => now,
+    telegramChannel: tg,
+  });
+
+  // Day 0: starts clean streak
+  const d0 = await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  assert.equal(d0.active, true);
+  assert.equal(d0.cleanDays, 0);
+  assert.equal(d0.readyToPromote, false);
+  assert.equal(d0.nudged, false);
+
+  // Day 3: error resets streak
+  now += 3 * 86_400_000;
+  const errRes = await mgr.evaluateStabilityNudge({ isClean: false, currentCommit: 'abc1234' });
+  assert.equal(errRes.cleanDays, 0);
+  assert.equal(errRes.readyToPromote, false);
+  assert.equal(tg.sent.length, 0);
+
+  // Restart clean streak and advance 7 days -> nudges boss once
+  await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  now += SEVEN_DAYS;
+  const d7 = await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  assert.equal(d7.cleanDays, 7);
+  assert.equal(d7.readyToPromote, true);
+  assert.equal(d7.nudged, true);
+  assert.equal(tg.sent.length, 1);
+  assert.match(tg.sent[0].text, /7 consecutive day/);
+  assert.match(tg.sent[0].text, /scripts\/release\.sh/);
+
+  // 1 hour later: still readyToPromote, but does NOT spam Telegram again
+  now += 3_600_000;
+  const d7b = await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  assert.equal(d7b.readyToPromote, true);
+  assert.equal(d7b.nudged, false);
+  assert.equal(tg.sent.length, 1);
+
+  // On stable channel: inactive
+  const stableMgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'stable',
+    nowFn: () => now,
+    telegramChannel: tg,
+  });
+  const st = await stableMgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  assert.equal(st.active, false);
+  assert.equal(st.readyToPromote, false);
+});
+
+test('scripts/release.sh --dry-run validates clean main branch and prints release plan', async (t) => {
+  const { devDir } = setupGitFixture(t);
+  fs.mkdirSync(path.join(devDir, 'scripts'), { recursive: true });
+  const scriptDest = path.join(devDir, 'scripts', 'release.sh');
+  fs.copyFileSync(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../scripts/release.sh'), scriptDest);
+  fs.chmodSync(scriptDest, 0o755);
+  git(devDir, ['add', 'scripts/release.sh']);
+  git(devDir, ['commit', '-m', 'chore: add release script']);
+
+  const { stdout } = await execFileAsync('bash', [scriptDest, '--dry-run', '--skip-tests'], { cwd: devDir });
+  assert.match(stdout, /DRY-RUN/);
+  assert.match(stdout, /git tag -a "v0\.1\.2"/);
+  assert.match(stdout, /git push origin main:stable/);
+  assert.match(stdout, /PAILA_UPDATE_CHANNEL=stable/);
+});

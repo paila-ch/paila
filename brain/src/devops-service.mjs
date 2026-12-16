@@ -237,6 +237,22 @@ export class PailaDevOpsService {
         this.#upgradeManager.markCurrentVerified(software.currentCommit);
       }
 
+      const isCleanForPromotion = warnings.length === 0
+        && orderMetrics.errors === 0
+        && orderMetrics.stuckRunning === 0
+        && !software.rolledBack;
+      const stability = typeof this.#upgradeManager.evaluateStabilityNudge === 'function'
+        ? await this.#upgradeManager.evaluateStabilityNudge({
+            isClean: isCleanForPromotion,
+            currentCommit: software.currentCommit,
+          })
+        : { active: false, cleanDays: 0, readyToPromote: false, nudged: false };
+      if (stability.readyToPromote) {
+        recommendations.push(
+          `PAILA has been clean for ${stability.cleanDays} day(s) on main — run ./scripts/release.sh to cut a release/stable and switch PAILA_UPDATE_CHANNEL=stable`
+        );
+      }
+
       // 7. Local Termux self-ADB check (only on Android Termux)
       const adb = await this.#checkLocalAdb();
       if (adb.reconnected) {
@@ -262,6 +278,7 @@ export class PailaDevOpsService {
         googleConnected: Boolean(google?.connected),
         telegramPaired: Boolean(telegram?.paired),
         software,
+        stability,
         adb,
         orderMetrics,
         bytesFreed,

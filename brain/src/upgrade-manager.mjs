@@ -9,6 +9,7 @@ const execFileAsync = promisify(nodeExecFile);
 
 const VALID_CHANNELS = new Set(['main', 'stable', 'release']);
 const DEFAULT_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours before re-reviewing a deferred/rejected SHA
+const DEFAULT_STABILITY_NUDGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 consecutive clean days on main
 const MAX_DIFF_STAT_CHARS = 3_000;
 const MAX_LOG_CHARS = 2_000;
 const MAX_TEST_OUT_CHARS = 2_000;
@@ -161,6 +162,7 @@ export class PailaUpgradeManager {
   #stateFile;
   #channel;
   #cooldownMs;
+  #stabilityNudgeMs;
   #agyRunner;
   #telegramChannel;
   #execFn;
@@ -177,6 +179,7 @@ export class PailaUpgradeManager {
     stagingDir = '',
     channel = 'main',
     cooldownMs = DEFAULT_COOLDOWN_MS,
+    stabilityNudgeMs = DEFAULT_STABILITY_NUDGE_MS,
     agyRunner = null,
     telegramChannel = null,
     execFn = (cmd, args, opts = {}) => execFileAsync(cmd, args, { timeout: 60_000, maxBuffer: 4 * 1024 * 1024, ...opts }),
@@ -194,6 +197,7 @@ export class PailaUpgradeManager {
     const cleanChannel = String(channel || 'main').trim().toLowerCase();
     this.#channel = VALID_CHANNELS.has(cleanChannel) ? cleanChannel : 'main';
     this.#cooldownMs = Math.max(60_000, Number(cooldownMs) || DEFAULT_COOLDOWN_MS);
+    this.#stabilityNudgeMs = Math.max(1_000, Number(stabilityNudgeMs) || DEFAULT_STABILITY_NUDGE_MS);
     this.#agyRunner = agyRunner;
     this.#telegramChannel = telegramChannel;
     this.#execFn = execFn;
@@ -228,6 +232,66 @@ export class PailaUpgradeManager {
       state.verifiedAt = new Date(this.#nowFn()).toISOString();
       writeJsonAtomic(this.#stateFile, state);
     }
+  }
+
+  /**
+   * Track consecutive clean uptime while running on `main` and nudge the boss
+   * once PAILA has proven itself stable for `stabilityNudgeMs` (default 7 days).
+   */
+  async evaluateStabilityNudge({ isClean, currentCommit = '' } = {}) {
+    if (this.#channel !== 'main') {
+      return { active: false, cleanDays: 0, readyToPromote: false, nudged: false };
+    }
+    const now = this.#nowFn();
+    const state = readJsonSafe(this.#stateFile) || {};
+
+    if (!isClean) {
+      if (state.cleanSinceMs) {
+        const next = { ...state, cleanSinceMs: null };
+        writeJsonAtomic(this.#stateFile, next);
+      }
+      return { active: true, cleanDays: 0, readyToPromote: false, nudged: false };
+    }
+
+    const cleanSinceMs = Number(state.cleanSinceMs) > 0 ? Number(state.cleanSinceMs) : now;
+    const elapsedMs = Math.max(0, now - cleanSinceMs);
+    const cleanDays = Math.floor(elapsedMs / 86_400_000);
+    const readyToPromote = elapsedMs >= this.#stabilityNudgeMs;
+    let nudged = false;
+    let dirty = !state.cleanSinceMs;
+    const next = { ...state, cleanSinceMs };
+
+    if (readyToPromote) {
+      const lastNudgeMs = Number(state.stabilityNudgeSentAtMs) || 0;
+      const canNudgeAgain = !lastNudgeMs || (now - lastNudgeMs) >= this.#stabilityNudgeMs;
+      if (canNudgeAgain) {
+        const label = cleanDays >= 1 ? `${cleanDays} consecutive day(s)` : `${Math.round(elapsedMs / 1000)}s`;
+        const sent = await this.#notifyOwner(
+          `🚀 PAILA has run cleanly on main for ${label} (commit ${currentCommit || 'unknown'}, 0 errors).\n` +
+          `Ready to cut a release & promote stable?\n` +
+          `1. Run: ./scripts/release.sh\n` +
+          `2. Set PAILA_UPDATE_CHANNEL=stable in ~/.paila/paila.env`
+        );
+        if (sent) {
+          nudged = true;
+          next.stabilityNudgeSentAtMs = now;
+          next.stabilityNudgeSentAt = new Date(now).toISOString();
+          dirty = true;
+        }
+      }
+    }
+
+    if (dirty) {
+      writeJsonAtomic(this.#stateFile, next);
+    }
+
+    return {
+      active: true,
+      cleanDays,
+      cleanSince: new Date(cleanSinceMs).toISOString(),
+      readyToPromote,
+      nudged,
+    };
   }
 
   async checkAndUpgrade({ applyUpdates = false, force = false, deviceContext = {} } = {}) {
