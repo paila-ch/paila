@@ -24,7 +24,7 @@ import kotlin.math.sin
  *   2-state ring toggle at 2.0 s/step for WAITING_APPROVAL (no alpha fades, no ghost trails).
  *
  * State is encoded by shape as well as colour so monochrome E-Ink stays unmistakable:
- * ring = LIVE, segmented arc + orbiting dot = WORKING, solid dot = WAITING_APPROVAL,
+ * ring = LIVE, orbiting dot (12-slot stepped dial on E-Ink) = WORKING, solid dot = WAITING_APPROVAL,
  * two bars = PAUSED, dashed outer ring + horizontal dash = OFFLINE.
  */
 class PailaHaloView(context: Context) : View(context) {
@@ -42,6 +42,7 @@ class PailaHaloView(context: Context) : View(context) {
             if (field == value) return
             field = value
             contentDescription = describe(value)
+            stopEInkTicker()
             updateAnimation()
             invalidate()
         }

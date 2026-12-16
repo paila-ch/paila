@@ -164,7 +164,7 @@ export function createBrainRuntime(
     if (res.ok) {
       orderStore.addStep(orderId, { label: 'Reply received', ok: true });
     } else {
-      orderStore.addStep(orderId, { label: res.error || 'Ausführung fehlgeschlagen', ok: false });
+      orderStore.addStep(orderId, { label: res.error || 'Execution failed', ok: false });
     }
     if (replyText) {
       orderStore.appendMessage(orderId, { role: 'assistant', text: replyText });

@@ -497,6 +497,7 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       assert.equal(fetchedOrder.status, 'done');
       assert.match(fetchedOrder.summary, /Reply to Draft weekly status/);
       assert.ok(fetchedOrder.steps.some((s) => s.label === 'Sent to PAILA'));
+      assert.ok(fetchedOrder.steps.some((s) => s.label === 'Reply received'));
 
       // GET /orders
       const listRes = await fetch(`${url}/orders?limit=5`, { headers: authHeaders });
@@ -551,5 +552,28 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       await rt.telegramChannel.stop();
       await rt.companionApi.stop();
     }
+  });
+
+  it('executeOrder records canonical English Execution failed step when runner fails without an error message', async () => {
+    const stateDir = path.join(tmpDir, 'order-fail-state');
+    const cfg = loadConfig({ env: { PAILA_STATE_DIR: stateDir } });
+    const failingRunner = {
+      checkAvailable: async () => ({ installed: true, loggedIn: true }),
+      runPrompt: async () => ({ ok: false, text: '', summary: '', error: '' }),
+    };
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      { agyRunner: failingRunner }
+    );
+    const order = rt.orderStore.createOrder({ prompt: 'Run broken task', source: 'app' });
+    const done = await rt.executeOrder(order);
+    assert.equal(done.status, 'error');
+    assert.deepEqual(
+      done.steps.map((s) => ({ label: s.label, ok: s.ok })),
+      [
+        { label: 'Sent to PAILA', ok: true },
+        { label: 'Execution failed', ok: false },
+      ]
+    );
   });
 });

@@ -2293,6 +2293,7 @@ class MainActivity : Activity() {
     private fun localizeStepLabel(raw: String): String = when (raw.trim()) {
         "Sent to PAILA", "Anfrage an PAILA gesendet" -> tr("An PAILA gesendet", "Sent to PAILA")
         "Reply received", "Antwort erhalten" -> tr("Antwort erhalten", "Reply received")
+        "Execution failed", "Ausführung fehlgeschlagen" -> tr("Ausführung fehlgeschlagen", "Execution failed")
         else -> raw
     }
 
@@ -2328,7 +2329,7 @@ class MainActivity : Activity() {
 
     private fun focusInputWithKeyboard(input: EditText) {
         input.post {
-            if (isFinishing || isDestroyed || input.visibility != View.VISIBLE) return@post
+            if (isFinishing || isDestroyed || !input.isShown) return@post
             input.requestFocus()
             input.setSelection(input.text?.length ?: 0)
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -2337,8 +2338,12 @@ class MainActivity : Activity() {
     }
 
     private fun hideKeyboard(view: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        view.clearFocus()
+        val token = view.windowToken ?: currentFocus?.windowToken ?: window?.decorView?.windowToken
+        if (token != null) {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(token, 0)
+        }
     }
 
     private fun styledInput(
