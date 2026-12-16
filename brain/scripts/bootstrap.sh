@@ -14,6 +14,7 @@ GEMINI_KEY=""
 RUNNER_BACKEND=""
 SETUP_BOOT=1
 SETUP_MCP=1
+SETUP_ADB=1
 START_DAEMON=0
 DRY_RUN=0
 
@@ -26,6 +27,7 @@ Usage: bootstrap.sh [options]
   --runner <auto|agy|http> Set PAILA_RUNNER backend (default: auto)
   --no-boot               Skip Termux:Boot auto-start script creation
   --no-mcp                Skip registering paila-phone in ~/.gemini/config/mcp_config.json
+  --no-adb                Skip installing Termux android-tools (adb) & paila-adb helper
   --start                 Start PAILA Brain daemon in background after setup
   --dry-run               Print actions without modifying the system
   -h, --help              Show this help
@@ -72,6 +74,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-mcp)
       SETUP_MCP=0
+      shift
+      ;;
+    --no-adb)
+      SETUP_ADB=0
       shift
       ;;
     --start)
@@ -125,6 +131,7 @@ fi
 ensure_deps() {
   local need_node=0
   local need_git=0
+  local need_adb=0
 
   if ! command -v node >/dev/null 2>&1; then
     need_node=1
@@ -140,7 +147,11 @@ ensure_deps() {
     need_git=1
   fi
 
-  if [ "$need_node" -eq 0 ] && [ "$need_git" -eq 0 ]; then
+  if is_termux && [ "$SETUP_ADB" -eq 1 ] && ! command -v adb >/dev/null 2>&1; then
+    need_adb=1
+  fi
+
+  if [ "$need_node" -eq 0 ] && [ "$need_git" -eq 0 ] && [ "$need_adb" -eq 0 ]; then
     echo "[paila-bootstrap] Node.js 22+ is ready."
     return 0
   fi
@@ -151,6 +162,7 @@ ensure_deps() {
     local pkgs=()
     [ "$need_node" -eq 1 ] && pkgs+=(nodejs-lts)
     [ "$need_git" -eq 1 ] && pkgs+=(git)
+    [ "$need_adb" -eq 1 ] && pkgs+=(android-tools)
     if [ "${#pkgs[@]}" -gt 0 ]; then
       run_cmd pkg install -y "${pkgs[@]}"
     fi
@@ -324,10 +336,38 @@ fs.renameSync(tmp, cfgPath);
 NODE
 }
 
+configure_paila_adb() {
+  [ "$SETUP_ADB" -eq 1 ] || return 0
+  is_termux || return 0
+  local helper_bin="${PREFIX:-/data/data/com.termux/files/usr}/bin/paila-adb"
+  echo "[paila-bootstrap] Configuring local self-ADB helper ($helper_bin)..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] write $helper_bin"
+    return 0
+  fi
+  cat >"$helper_bin" <<'HELPER'
+#!/data/data/com.termux/files/usr/bin/bash
+set -e
+export HOME="${HOME:-/data/data/com.termux/files/home}"
+export PATH="/data/data/com.termux/files/usr/bin:$PATH"
+if ! adb devices 2>/dev/null | grep -q "	device$"; then
+  PORT="${PAILA_ADB_PORT:-}"
+  if [ -n "$PORT" ]; then
+    adb connect "127.0.0.1:$PORT" >/dev/null 2>&1 || true
+  else
+    adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+  fi
+fi
+exec adb "$@"
+HELPER
+  chmod 755 "$helper_bin"
+}
+
 ensure_deps
 ensure_repo
 write_env
 configure_termux_boot
+configure_paila_adb
 configure_agy_mcp
 
 if [ "$DRY_RUN" -eq 0 ]; then

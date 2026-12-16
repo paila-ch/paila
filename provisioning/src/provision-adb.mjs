@@ -23,7 +23,8 @@ Options:
   --serial <id>             Target ADB device serial (optional if only one device is connected)
   --apk <path>              Install/upgrade io.paila.bridge APK
   --termux-apk <path>       Install optional Termux APK
-  --termux-boot-apk <path>  Install optional Termux:Boot APK
+  --termux-boot-apk <path>  Install optional Termux:Boot APK (and launch once for BOOT_COMPLETED)
+  --adb-tunnel-apk <path>   Install optional adb-tunnel APK
   --set-device-owner        Run dpm set-device-owner for PailaDeviceAdminReceiver
   --launch                  Launch PAILA MainActivity after setup
   --verify                  Check bridge health (127.0.0.1:8765/health) via adb forward
@@ -71,6 +72,7 @@ export async function provisionDevice(
     apk = '',
     termuxApk = '',
     termuxBootApk = '',
+    adbTunnelApk = '',
     setDeviceOwner = false,
     launch = false,
     verify = false,
@@ -113,6 +115,15 @@ export async function provisionDevice(
   if (termuxBootApk) {
     const tbPath = dryRun ? path.resolve(termuxBootApk) : validateFileExists(termuxBootApk, 'Termux:Boot APK');
     await runAdb(['install', '-r', tbPath], 'install-termux-boot-apk');
+    await runAdb(
+      ['shell', 'monkey', '-p', 'com.termux.boot', '-c', 'android.intent.category.LAUNCHER', '1'],
+      'activate-termux-boot'
+    ).catch(() => {});
+  }
+
+  if (adbTunnelApk) {
+    const atPath = dryRun ? path.resolve(adbTunnelApk) : validateFileExists(adbTunnelApk, 'adb-tunnel APK');
+    await runAdb(['install', '-r', atPath], 'install-adb-tunnel-apk');
   }
 
   if (setDeviceOwner) {
@@ -154,6 +165,7 @@ export function parseCliArgs(argv) {
     apk: '',
     termuxApk: '',
     termuxBootApk: '',
+    adbTunnelApk: '',
     setDeviceOwner: false,
     launch: false,
     verify: false,
@@ -172,7 +184,7 @@ export function parseCliArgs(argv) {
       opts.verify = true;
     } else if (a === '--dry-run') {
       opts.dryRun = true;
-    } else if (a === '--serial' || a === '--apk' || a === '--termux-apk' || a === '--termux-boot-apk') {
+    } else if (a === '--serial' || a === '--apk' || a === '--termux-apk' || a === '--termux-boot-apk' || a === '--adb-tunnel-apk') {
       const val = argv[++i];
       if (!val || val.startsWith('--')) {
         throw new Error(`Missing value for ${a}`);
@@ -181,6 +193,7 @@ export function parseCliArgs(argv) {
       if (a === '--apk') opts.apk = val;
       if (a === '--termux-apk') opts.termuxApk = val;
       if (a === '--termux-boot-apk') opts.termuxBootApk = val;
+      if (a === '--adb-tunnel-apk') opts.adbTunnelApk = val;
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
