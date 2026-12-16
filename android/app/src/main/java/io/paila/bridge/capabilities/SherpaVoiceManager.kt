@@ -1,5 +1,6 @@
 package io.paila.bridge.capabilities
 
+import android.Manifest
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
@@ -653,10 +654,28 @@ object SherpaVoiceManager {
         try {
             val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager ?: return
             if (!dpm.isDeviceOwnerApp(context.packageName)) return
+            val admin = ComponentName(context, PailaDeviceAdminReceiver::class.java)
+            val permsToGrant = buildList {
+                add(Manifest.permission.RECORD_AUDIO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            for (perm in permsToGrant) {
+                try {
+                    dpm.setPermissionGrantState(
+                        admin,
+                        FUTO_VOICE_PACKAGE,
+                        perm,
+                        DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
+                    )
+                } catch (_: Exception) {
+                    // Best-effort; some Android builds restrict cross-package auto-grant.
+                }
+            }
             val services = queryIntentServicesCompat(context.packageManager, Intent("android.speech.RecognitionService"))
             val futoSvc = services.firstOrNull { it.serviceInfo?.packageName == FUTO_VOICE_PACKAGE }?.serviceInfo ?: return
             val component = ComponentName(futoSvc.packageName, futoSvc.name).flattenToShortString()
-            val admin = ComponentName(context, PailaDeviceAdminReceiver::class.java)
             dpm.setSecureSetting(admin, "voice_recognition_service", component)
         } catch (_: Exception) {
             // Best-effort only; Android also resolves ACTION_RECOGNIZE_SPEECH via intent.
