@@ -82,15 +82,22 @@ object SetupCompanionHelper {
         false
     }
 
-    /** Opens Android's native "Add Google Account / Create Account" flow for DIY PAILA setup. */
-    fun openAddGoogleAccount(context: Context): Boolean = try {
-        val intent = Intent(android.provider.Settings.ACTION_ADD_ACCOUNT).apply {
-            putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google"))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    /**
+     * Opens Google's consumer account signup directly in the browser for DIY PAILA setup.
+     * Avoids Android's Settings.ACTION_ADD_ACCOUNT first because Device-Owner devices
+     * (isOrganizationOwnedDevice=true) force GMS MinuteMaid into a Workspace/Work-only login.
+     */
+    fun openAddGoogleAccount(context: Context): Boolean {
+        if (openUrl(context, "https://accounts.google.com/signup")) return true
+        return try {
+            val intent = Intent(android.provider.Settings.ACTION_ADD_ACCOUNT).apply {
+                putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google"))
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
+        } catch (_: Exception) {
+            false
         }
-        context.startActivity(intent)
-        true
-    } catch (_: Exception) {
-        openUrl(context, "https://accounts.google.com/signup")
     }
 }
