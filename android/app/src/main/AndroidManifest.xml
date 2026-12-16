@@ -48,7 +48,6 @@
         <package android:name="com.termux.boot" />
         <package android:name="ch.heuscher.adbtunnel" />
         <package android:name="com.k2fsa.sherpa.onnx.tts.engine" />
-        <package android:name="org.futo.voiceinput" />
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>

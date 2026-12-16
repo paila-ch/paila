@@ -1,6 +1,5 @@
 package io.paila.bridge.capabilities
 
-import android.Manifest
 import android.app.PendingIntent
 import android.app.admin.DevicePolicyManager
 import android.content.BroadcastReceiver
@@ -34,17 +33,14 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipFile
 
 /**
- * Manages selectable offline German Piper voices (Kerstin, Thorsten, Eva) backed by
- * `com.k2fsa.sherpa.onnx.tts.engine`, plus optional offline speech input (`org.futo.voiceinput`).
- * Downloads and validates the official APK in app-private storage, installs via Android
- * PackageInstaller (silently when PAILA is Device Owner, or via confirmation prompt otherwise),
- * and rebinds TTS.
+ * Manages selectable offline German Piper voices (Dii, Kerstin, Thorsten) backed by
+ * `com.k2fsa.sherpa.onnx.tts.engine`. Downloads and validates the official APK in app-private
+ * storage, installs via Android PackageInstaller (silently when PAILA is Device Owner, or via
+ * confirmation prompt otherwise), and rebinds TTS.
  */
 object SherpaVoiceManager {
 
     const val SHERPA_PACKAGE = "com.k2fsa.sherpa.onnx.tts.engine"
-    const val FUTO_VOICE_PACKAGE = "org.futo.voiceinput"
-    const val FUTO_VOICE_APK_URL = "https://voiceinput.futo.org/VoiceInput/standalone.apk"
     private const val SHERPA_APK_VERSION = "2.0.3"
     private const val SHERPA_BASE_URL =
         "https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/main/tts-engine-new/$SHERPA_APK_VERSION"
@@ -72,6 +68,12 @@ object SherpaVoiceManager {
         val modelDirPrefix: String,
         val apkArtifactSuffix: String
     ) {
+        DII(
+            id = PailaTheme.VOICE_DII,
+            displayName = "Dii",
+            modelDirPrefix = "vits-piper-de_DE-dii-high",
+            apkArtifactSuffix = "vits-piper-de_DE-dii-high"
+        ),
         KERSTIN(
             id = PailaTheme.VOICE_KERSTIN,
             displayName = "Kerstin",
@@ -83,15 +85,10 @@ object SherpaVoiceManager {
             displayName = "Thorsten",
             modelDirPrefix = "vits-piper-de_DE-thorsten-medium",
             apkArtifactSuffix = "vits-piper-de_DE-thorsten-medium"
-        ),
-        EVA(
-            id = PailaTheme.VOICE_EVA,
-            displayName = "Eva",
-            modelDirPrefix = "vits-piper-de_DE-eva_k-x_low",
-            apkArtifactSuffix = "vits-piper-de_DE-eva_k-x_low"
         );
 
         companion object {
+            val DEFAULT: SherpaVoice = DII
             fun fromId(id: String?): SherpaVoice? = entries.firstOrNull { it.id == id }
         }
     }
@@ -108,7 +105,11 @@ object SherpaVoiceManager {
 
     fun isSherpaInstalled(context: Context): Boolean = getPackageInfoOrNull(context, SHERPA_PACKAGE) != null
 
-    fun isFutoVoiceInstalled(context: Context): Boolean = getPackageInfoOrNull(context, FUTO_VOICE_PACKAGE) != null
+    fun resolveVoiceInputAvailable(sttMode: String, hasSpeechRecognizer: Boolean): Boolean =
+        sttMode == PailaTheme.STT_IN_APP || hasSpeechRecognizer
+
+    fun isVoiceInputAvailable(context: Context): Boolean =
+        resolveVoiceInputAvailable(PailaTheme.sttMode(context), hasAnySpeechRecognizer(context))
 
     fun hasAnySpeechRecognizer(context: Context): Boolean = try {
         queryIntentActivitiesCompat(
@@ -336,68 +337,6 @@ object SherpaVoiceManager {
                 }
                 onDone(okResult, msgResult)
             }
-        }
-    }
-
-    /**
-     * Downloads and installs FUTO Voice Input (open-source offline Whisper RecognitionService)
-     * so GApps-free devices like Tab S2 gain full offline Android speech recognition.
-     */
-    fun installFutoVoiceInputAsync(
-        context: Context,
-        onStatus: (String) -> Unit,
-        onUserConfirmation: ((Intent) -> Boolean)? = null,
-        onDone: (Boolean, String) -> Unit
-    ) {
-        val appContext = context.applicationContext
-        if (!busy.compareAndSet(false, true)) {
-            mainHandler.post { onDone(false, "Eine Installation läuft bereits.") }
-            return
-        }
-        installExecutor.execute {
-            var okResult = false
-            var msgResult = ""
-            try {
-                if (isFutoVoiceInstalled(appContext)) {
-                    ensureFutoRecognizerIfDeviceOwner(appContext)
-                    okResult = true
-                    msgResult = "FUTO Voice Input ist bereits installiert."
-                } else {
-                    val dir = File(appContext.filesDir, "voice-apks").apply { if (!exists()) mkdirs() }
-                    val apkFile = File(dir, "futo-voice-input-standalone.apk")
-                    var readyToInstall = true
-                    if (!isValidApkArchive(apkFile, expectedVoice = null)) {
-                        if (apkFile.exists()) apkFile.delete()
-                        mainHandler.post { onStatus("Lädt FUTO Voice Input…") }
-                        val err = downloadApk(FUTO_VOICE_APK_URL, apkFile, expectedVoice = null) { pct ->
-                            if (pct >= 0) {
-                                mainHandler.post { onStatus("Lädt FUTO Voice Input ($pct %)…") }
-                            }
-                        }
-                        if (err != null) {
-                            msgResult = err
-                            readyToInstall = false
-                        }
-                    }
-                    if (readyToInstall) {
-                        mainHandler.post { onStatus("Installiert FUTO Voice Input…") }
-                        val (ok, msg) = installApkViaPackageInstaller(appContext, apkFile, FUTO_VOICE_PACKAGE, onUserConfirmation)
-                        if (ok) {
-                            apkFile.delete()
-                            ensureFutoRecognizerIfDeviceOwner(appContext)
-                            okResult = true
-                            msgResult = "FUTO Voice Input installiert."
-                        } else {
-                            msgResult = msg
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                msgResult = e.message ?: e.javaClass.simpleName
-            } finally {
-                busy.set(false)
-            }
-            mainHandler.post { onDone(okResult, msgResult) }
         }
     }
 
@@ -649,39 +588,6 @@ object SherpaVoiceManager {
         }
     }
 
-    @Suppress("DEPRECATION")
-    private fun ensureFutoRecognizerIfDeviceOwner(context: Context) {
-        try {
-            val dpm = context.getSystemService(Context.DEVICE_POLICY_SERVICE) as? DevicePolicyManager ?: return
-            if (!dpm.isDeviceOwnerApp(context.packageName)) return
-            val admin = ComponentName(context, PailaDeviceAdminReceiver::class.java)
-            val permsToGrant = buildList {
-                add(Manifest.permission.RECORD_AUDIO)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    add(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            }
-            for (perm in permsToGrant) {
-                try {
-                    dpm.setPermissionGrantState(
-                        admin,
-                        FUTO_VOICE_PACKAGE,
-                        perm,
-                        DevicePolicyManager.PERMISSION_GRANT_STATE_GRANTED
-                    )
-                } catch (_: Exception) {
-                    // Best-effort; some Android builds restrict cross-package auto-grant.
-                }
-            }
-            val services = queryIntentServicesCompat(context.packageManager, Intent("android.speech.RecognitionService"))
-            val futoSvc = services.firstOrNull { it.serviceInfo?.packageName == FUTO_VOICE_PACKAGE }?.serviceInfo ?: return
-            val component = ComponentName(futoSvc.packageName, futoSvc.name).flattenToShortString()
-            dpm.setSecureSetting(admin, "voice_recognition_service", component)
-        } catch (_: Exception) {
-            // Best-effort only; Android also resolves ACTION_RECOGNIZE_SPEECH via intent.
-        }
-    }
-
     private fun getPackageInfoOrNull(context: Context, packageName: String): PackageInfo? = try {
         val pm = context.packageManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -704,9 +610,12 @@ object SherpaVoiceManager {
 
     private fun queryIntentActivitiesCompat(pm: PackageManager, intent: Intent): List<ResolveInfo> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            pm.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong())
+            )
         } else {
             @Suppress("DEPRECATION")
-            pm.queryIntentActivities(intent, 0)
+            pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
         }
 }

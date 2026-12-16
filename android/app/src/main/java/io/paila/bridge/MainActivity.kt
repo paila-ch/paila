@@ -167,7 +167,6 @@ class MainActivity : Activity() {
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
     private var voiceSwitchStatus = ""
-    private var sttInstallStatus = ""
     private var inAppRecordingForReply = false
     private var voiceUploadInFlight = false
 
@@ -495,7 +494,6 @@ class MainActivity : Activity() {
         }
         if (screen == Screen.SETTINGS && next != Screen.SETTINGS && !SherpaVoiceManager.isBusy()) {
             voiceSwitchStatus = ""
-            sttInstallStatus = ""
         }
         screen = next
         render()
@@ -796,6 +794,16 @@ class MainActivity : Activity() {
             sendOrderButton.isEnabled = !busy
             sendOrderButton.alpha = if (busy) 0.4f else 1f
             val recActive = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && !inAppRecordingForReply
+            val voiceAvailable = isVoiceInputAvailable()
+            val talkVisible = voiceAvailable || recActive
+            talkButton.visibility = if (talkVisible) View.VISIBLE else View.GONE
+            (typeToggleButton.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                val expectedMargin = if (talkVisible) ui.dp(10) else 0
+                if (lp.marginStart != expectedMargin) {
+                    lp.marginStart = expectedMargin
+                    typeToggleButton.layoutParams = lp
+                }
+            }
             talkButton.update(
                 if (recActive) tr("⏹  Aufnahme senden", "⏹  Send recording")
                 else tr("🎤  Sprich mit mir", "🎤  Talk to me")
@@ -1814,9 +1822,9 @@ class MainActivity : Activity() {
         val hasNonSherpaEngine = SherpaVoiceManager.hasNonSherpaTtsEngine(this@MainActivity)
         val voiceOptions = buildList {
             if (hasNonSherpaEngine) add(PailaTheme.VOICE_SYSTEM to tr("System", "System"))
+            add(PailaTheme.VOICE_DII to "Dii")
             add(PailaTheme.VOICE_KERSTIN to "Kerstin")
             add(PailaTheme.VOICE_THORSTEN to "Thorsten")
-            add(PailaTheme.VOICE_EVA to "Eva")
         }
         val currentVoiceId = SherpaVoiceManager.effectiveVoiceId(this@MainActivity)
         val speedOptions = listOf(
@@ -1829,12 +1837,6 @@ class MainActivity : Activity() {
         val currentRate = PailaTheme.ttsRate(this@MainActivity)
         val selectedSpeedKey = speedOptions.minByOrNull { kotlin.math.abs(it.first.toFloat() - currentRate) }?.first ?: "1.0"
         val sttStatusView = ui.text("", 14f, palette.textMuted)
-        val futoInstallBtn = ui.pill(
-            tr("Offline-Spracherkennung installieren (FUTO)", "Install offline voice input (FUTO)"),
-            PillStyle.SECONDARY
-        ) {
-            handleFutoInstall()
-        }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Stimme", "Voice")))
             addView(ui.choiceRow(voiceOptions, currentVoiceId) { chosen ->
@@ -1864,8 +1866,6 @@ class MainActivity : Activity() {
             }, ui.blockParams(bottomMarginDp = 14))
             addView(ui.sectionLabel(tr("Spracherkennung", "Voice input")))
             val sttOptions = listOf(
-                PailaTheme.STT_AUTO to "Auto",
-                PailaTheme.STT_OFFLINE to "Offline",
                 PailaTheme.STT_SYSTEM to "System",
                 PailaTheme.STT_IN_APP to "In-App"
             )
@@ -1873,8 +1873,7 @@ class MainActivity : Activity() {
                 PailaTheme.setSttMode(this@MainActivity, chosen)
                 render()
             })
-            addView(sttStatusView, ui.blockParams(bottomMarginDp = 8))
-            addView(futoInstallBtn)
+            addView(sttStatusView)
         })
 
         // Personal phone pairing
@@ -1977,9 +1976,9 @@ class MainActivity : Activity() {
                 ).joinToString("\n")
             )
             val activeVoiceLabel = when (SherpaVoiceManager.effectiveVoiceId(this)) {
+                PailaTheme.VOICE_DII -> "Dii"
                 PailaTheme.VOICE_KERSTIN -> "Kerstin"
                 PailaTheme.VOICE_THORSTEN -> "Thorsten"
-                PailaTheme.VOICE_EVA -> "Eva"
                 else -> tr("System", "System")
             }
             val rateLabel = String.format(Locale.US, "%.2f", PailaTheme.ttsRate(this))
@@ -1992,28 +1991,21 @@ class MainActivity : Activity() {
                 }
             )
             val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
-            val futoInstalled = SherpaVoiceManager.isFutoVoiceInstalled(this)
             val sttModeLabel = when (PailaTheme.sttMode(this)) {
-                PailaTheme.STT_OFFLINE -> tr("Offline (Android)", "Offline (Android)")
-                PailaTheme.STT_SYSTEM -> tr("System (Android)", "System (Android)")
                 PailaTheme.STT_IN_APP -> tr("In-App Mikrofon → PAILA", "In-App mic → PAILA")
                 else -> if (hasRecognizer) {
-                    tr("Auto (Android-Spracherkennung)", "Auto (Android speech input)")
+                    tr("System (Android-Spracherkennung)", "System (Android speech input)")
                 } else {
-                    tr("Auto (In-App Mikrofon — kein Systemdienst)", "Auto (In-App mic — no system service)")
+                    tr("Keine System-Spracherkennung — Mikrofon ausgeblendet", "No system voice input — mic hidden")
                 }
             }
-            sttStatusView.update(
-                if (sttInstallStatus.isNotBlank()) {
-                    sttInstallStatus
-                } else {
-                    sttModeLabel
-                }
-            )
-            futoInstallBtn.visibility = if (futoInstalled) View.GONE else View.VISIBLE
+            sttStatusView.update(sttModeLabel)
             devOpenBtn.visibility = if (PailaTheme.isDeveloperUnlocked(this)) View.VISIBLE else View.GONE
         }
     }
+
+    private fun isVoiceInputAvailable(): Boolean =
+        SherpaVoiceManager.isVoiceInputAvailable(this)
 
     private fun launchInstallConfirmation(confirmIntent: Intent): Boolean {
         if (isFinishing || isDestroyed) return false
@@ -2024,32 +2016,6 @@ class MainActivity : Activity() {
             toast(tr("Installations-Dialog konnte nicht geöffnet werden.", "Couldn't open install confirmation."))
             false
         }
-    }
-
-    private fun handleFutoInstall() {
-        if (SherpaVoiceManager.isBusy()) {
-            toast(tr("Eine Installation läuft bereits…", "An installation is already in progress…"))
-            return
-        }
-        sttInstallStatus = tr("Starte FUTO-Installation…", "Starting FUTO install…")
-        if (screen == Screen.SETTINGS) refreshCurrentScreen()
-        SherpaVoiceManager.installFutoVoiceInputAsync(
-            context = this,
-            onStatus = { msg ->
-                if (!isFinishing && !isDestroyed) {
-                    sttInstallStatus = msg
-                    if (screen == Screen.SETTINGS) refreshCurrentScreen()
-                }
-            },
-            onUserConfirmation = { confirmIntent -> launchInstallConfirmation(confirmIntent) },
-            onDone = { ok, msg ->
-                if (!isFinishing && !isDestroyed) {
-                    sttInstallStatus = if (ok) "" else msg
-                    toast(msg)
-                    if (screen == Screen.SETTINGS) render()
-                }
-            }
-        )
     }
 
     private fun handleVoiceSelection(chosen: String) {
@@ -2584,6 +2550,8 @@ class MainActivity : Activity() {
             replyButton.isEnabled = !anyRunning
             replyButton.alpha = if (anyRunning) 0.4f else 1f
             val replyRecActive = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && inAppRecordingForReply
+            val voiceAvailable = isVoiceInputAvailable()
+            micBtn.visibility = if (voiceAvailable || replyRecActive) View.VISIBLE else View.GONE
             micBtn.isEnabled = !anyRunning || replyRecActive
             micBtn.alpha = if (anyRunning && !replyRecActive) 0.4f else 1f
             micBtn.text = if (replyRecActive) "⏹" else "🎤"
@@ -3039,9 +3007,7 @@ class MainActivity : Activity() {
             toggleInAppVoiceRecording(forReply = true)
             return
         }
-        val mode = PailaTheme.sttMode(this)
-        val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
-        if (mode == PailaTheme.STT_IN_APP || (mode == PailaTheme.STT_AUTO && !hasRecognizer)) {
+        if (PailaTheme.sttMode(this) == PailaTheme.STT_IN_APP) {
             toggleInAppVoiceRecording(forReply = true)
             return
         }
@@ -3049,20 +3015,11 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (locale == UiLocale.DE) "de-DE" else "en-US")
             putExtra(RecognizerIntent.EXTRA_PROMPT, tr("Antwort sprechen…", "Speak your reply…"))
-            if (mode == PailaTheme.STT_OFFLINE) {
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            }
         }
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_REPLY)
         } catch (_: Exception) {
-            if (mode == PailaTheme.STT_AUTO) {
-                toggleInAppVoiceRecording(forReply = true)
-            } else if (mode == PailaTheme.STT_OFFLINE) {
-                toast(tr("Keine Offline-Spracherkennung installiert (siehe Einstellungen).", "No offline speech recognizer installed (see Settings)."))
-            } else {
-                toast(tr("Spracherkennung nicht verfügbar.", "Voice input unavailable."))
-            }
+            toast(tr("Spracherkennung nicht verfügbar.", "Voice input unavailable."))
         }
     }
 
@@ -3197,9 +3154,7 @@ class MainActivity : Activity() {
             toggleInAppVoiceRecording(forReply = false)
             return
         }
-        val mode = PailaTheme.sttMode(this)
-        val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
-        if (mode == PailaTheme.STT_IN_APP || (mode == PailaTheme.STT_AUTO && !hasRecognizer)) {
+        if (PailaTheme.sttMode(this) == PailaTheme.STT_IN_APP) {
             toggleInAppVoiceRecording(forReply = false)
             return
         }
@@ -3207,30 +3162,13 @@ class MainActivity : Activity() {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (locale == UiLocale.DE) "de-DE" else "en-US")
             putExtra(RecognizerIntent.EXTRA_PROMPT, tr("Sprich mit PAILA…", "Speak to PAILA…"))
-            if (mode == PailaTheme.STT_OFFLINE) {
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            }
         }
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_RECOGNITION)
         } catch (_: ActivityNotFoundException) {
-            if (mode == PailaTheme.STT_AUTO) {
-                toggleInAppVoiceRecording(forReply = false)
-            } else {
-                showWhisper(
-                    if (mode == PailaTheme.STT_OFFLINE) {
-                        tr("Keine Offline-Spracherkennung installiert — bitte in Einstellungen installieren oder In-App wählen.", "No offline speech recognizer installed — install in Settings or pick In-App.")
-                    } else {
-                        tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device.")
-                    }
-                )
-            }
+            showWhisper(tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device."))
         } catch (_: Exception) {
-            if (mode == PailaTheme.STT_AUTO) {
-                toggleInAppVoiceRecording(forReply = false)
-            } else {
-                showWhisper(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
-            }
+            showWhisper(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
         }
     }
 

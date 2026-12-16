@@ -77,7 +77,7 @@ class MediaProvider(private val context: Context) {
         }
     }
 
-    /** Re-binds the TTS engine (e.g. after switching between System / Kerstin / Thorsten / Eva). */
+    /** Re-binds the TTS engine (e.g. after switching between System / Dii / Kerstin / Thorsten). */
     fun reinitTts(enginePackage: String? = SherpaVoiceManager.preferredEnginePackage(context)) {
         synchronized(ttsLock) {
             try {

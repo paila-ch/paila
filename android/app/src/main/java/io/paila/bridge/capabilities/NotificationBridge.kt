@@ -33,7 +33,7 @@ class NotificationBridge : NotificationListenerService() {
         connected = true
         items.clear()
         try {
-            activeNotifications?.forEach { track(it) }
+            activeNotifications?.forEach { handleNotification(it) }
         } catch (_: Exception) {
         }
     }
@@ -45,11 +45,23 @@ class NotificationBridge : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn != null) track(sbn)
+        if (sbn != null) handleNotification(sbn)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn != null) items.remove(sbn.key)
+    }
+
+    private fun handleNotification(sbn: StatusBarNotification) {
+        if (shouldSuppressSystemAlert(sbn.packageName, sbn.notification?.channelId, sbn.tag)) {
+            try {
+                cancelNotification(sbn.key)
+            } catch (_: Exception) {
+            }
+            items.remove(sbn.key)
+            return
+        }
+        track(sbn)
     }
 
     private fun track(sbn: StatusBarNotification) {
@@ -81,10 +93,21 @@ class NotificationBridge : NotificationListenerService() {
     }
 
     companion object {
+        private const val CHANNEL_DEVICE_ADMIN_ALERTS = "DEVICE_ADMIN_ALERTS"
+
         @Volatile var connected: Boolean = false
             private set
 
         private val items = ConcurrentHashMap<String, TrackedNotification>()
+
+        /**
+         * Suppresses redundant Android Device-Owner install/update alerts posted when PAILA
+         * switches offline TTS voice APKs (`com.k2fsa.sherpa.onnx.tts.engine`).
+         */
+        fun shouldSuppressSystemAlert(packageName: String?, channelId: String?, tag: String?): Boolean =
+            packageName == "android" &&
+                channelId == CHANNEL_DEVICE_ADMIN_ALERTS &&
+                tag == SherpaVoiceManager.SHERPA_PACKAGE
 
         fun listNotifications(limit: Int = 30): JSONObject {
             val safeLimit = limit.coerceIn(1, 100)
