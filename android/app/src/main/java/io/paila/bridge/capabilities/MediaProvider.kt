@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.Camera
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -277,6 +279,11 @@ class MediaProvider(private val context: Context) {
             CameraCharacteristics.LENS_FACING_BACK -> "back"
             else -> "external"
         }
+        val hwLevel = chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        if (hwLevel == CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY) {
+            val legacyRes = captureViaLegacyCamera1(matchedId, actualFacing, maxWidth, quality, flash)
+            if (legacyRes.optBoolean("ok")) return legacyRes
+        }
         val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(ImageFormat.JPEG)
@@ -395,6 +402,8 @@ class MediaProvider(private val context: Context) {
                 .put("imageBase64", b64)
                 .put("timestampMs", System.currentTimeMillis())
         } catch (e: Exception) {
+            val fallback = captureViaLegacyCamera1(matchedId, actualFacing, maxWidth, quality, flash)
+            if (fallback.optBoolean("ok")) return fallback
             return JSONObject()
                 .put("ok", false)
                 .put("lens", actualFacing)
@@ -404,6 +413,114 @@ class MediaProvider(private val context: Context) {
             try { deviceRef.get()?.close() } catch (_: Exception) {}
             try { imageReader.close() } catch (_: Exception) {}
             thread.quitSafely()
+        }
+    }
+
+    /**
+     * Direct Camera1 API capture with a headless SurfaceTexture(0) for HAL 1.0 LEGACY devices
+     * (e.g. Samsung Galaxy Tab S2 SM-T813 LineageOS) where Android's Camera2-to-HAL1 shim fails
+     * with ERROR_CAMERA_DEVICE (code=4) without an active preview texture.
+     */
+    @Suppress("DEPRECATION")
+    private fun captureViaLegacyCamera1(
+        cameraIdStr: String,
+        actualFacing: String,
+        maxWidth: Int,
+        quality: Int,
+        flash: String
+    ): JSONObject {
+        val targetFacing = if (actualFacing == "front") {
+            Camera.CameraInfo.CAMERA_FACING_FRONT
+        } else {
+            Camera.CameraInfo.CAMERA_FACING_BACK
+        }
+        var camIdx = cameraIdStr.toIntOrNull() ?: -1
+        val numCams = Camera.getNumberOfCameras()
+        if (camIdx !in 0 until numCams) {
+            val info = Camera.CameraInfo()
+            for (i in 0 until numCams) {
+                Camera.getCameraInfo(i, info)
+                if (info.facing == targetFacing) {
+                    camIdx = i
+                    break
+                }
+            }
+        }
+        if (camIdx !in 0 until numCams) {
+            return JSONObject().put("ok", false).put("lens", actualFacing).put("error", "Legacy camera index not found")
+        }
+
+        var camera: Camera? = null
+        var dummyTexture: SurfaceTexture? = null
+        val latch = CountDownLatch(1)
+        val bytesRef = AtomicReference<ByteArray?>(null)
+        return try {
+            camera = Camera.open(camIdx)
+            val params = camera.parameters
+            val supportedPic = params.supportedPictureSizes
+            if (!supportedPic.isNullOrEmpty()) {
+                val best = supportedPic
+                    .filter { it.width <= maxWidth }
+                    .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                    ?: supportedPic.minByOrNull { it.width.toLong() * it.height.toLong() }
+                if (best != null) {
+                    params.setPictureSize(best.width, best.height)
+                }
+            }
+            params.jpegQuality = quality
+            val info = Camera.CameraInfo()
+            Camera.getCameraInfo(camIdx, info)
+            params.setRotation(info.orientation)
+            val supportedFlash = params.supportedFlashModes
+            if (supportedFlash != null) {
+                val wantFlash = when (flash.lowercase(Locale.ROOT)) {
+                    "on" -> Camera.Parameters.FLASH_MODE_ON
+                    "torch" -> Camera.Parameters.FLASH_MODE_TORCH
+                    "auto" -> Camera.Parameters.FLASH_MODE_AUTO
+                    else -> Camera.Parameters.FLASH_MODE_OFF
+                }
+                if (wantFlash in supportedFlash) params.flashMode = wantFlash
+            }
+            try { camera.parameters = params } catch (_: Exception) {}
+
+            dummyTexture = SurfaceTexture(0)
+            camera.setPreviewTexture(dummyTexture)
+            camera.startPreview()
+            // Allow AE/AWB to settle on the live preview stream before snapping.
+            Thread.sleep(500)
+            camera.takePicture(null, null) { data, _ ->
+                if (data != null && data.isNotEmpty()) {
+                    bytesRef.compareAndSet(null, data)
+                }
+                latch.countDown()
+            }
+            if (!latch.await(8, TimeUnit.SECONDS)) {
+                return JSONObject().put("ok", false).put("lens", actualFacing).put("error", "Legacy Camera1 capture timed out")
+            }
+            val rawJpeg = bytesRef.get()
+                ?: return JSONObject().put("ok", false).put("lens", actualFacing).put("error", "Legacy Camera1 returned empty JPEG")
+
+            val (finalBytes, outW, outH) = normalizeJpeg(rawJpeg, maxWidth, quality)
+            JSONObject()
+                .put("ok", true)
+                .put("cameraId", camIdx.toString())
+                .put("lens", actualFacing)
+                .put("api", "camera1-legacy")
+                .put("width", outW)
+                .put("height", outH)
+                .put("bytes", finalBytes.size)
+                .put("mimeType", "image/jpeg")
+                .put("imageBase64", Base64.getEncoder().encodeToString(finalBytes))
+                .put("timestampMs", System.currentTimeMillis())
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("lens", actualFacing)
+                .put("error", "Legacy Camera1 failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            try { camera?.stopPreview() } catch (_: Exception) {}
+            try { camera?.release() } catch (_: Exception) {}
+            try { dummyTexture?.release() } catch (_: Exception) {}
         }
     }
 
