@@ -35,6 +35,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -561,9 +562,29 @@ class MainActivity : Activity() {
         val talkButton = ui.pill(tr("🎤  Sprich mit mir", "🎤  Talk to me"), PillStyle.PRIMARY) {
             launchVoiceOrder()
         }
+        val orderInput = styledInput(
+            tr("Was soll ich für dich tun?", "What can I do for you?"),
+            minLinesCount = 2,
+            maxLinesCount = 4
+        )
+        lateinit var sendOrderButton: Button
+        sendOrderButton = ui.pill(tr("Senden", "Send"), PillStyle.PRIMARY) {
+            hideKeyboard(orderInput)
+            submitOrder(orderInput.text.toString(), source = "app", inputToClear = orderInput, sendButton = sendOrderButton)
+        }
+        val typeCard = ui.card().apply {
+            visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
+            addView(orderInput, ui.blockParams(bottomMarginDp = 10))
+            addView(sendOrderButton)
+        }
         val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
             typeBoxExpanded = !typeBoxExpanded
             refreshCurrentScreen()
+            if (typeBoxExpanded) {
+                focusInputWithKeyboard(orderInput)
+            } else {
+                hideKeyboard(orderInput)
+            }
         }
         val pauseButton = ui.pill("", PillStyle.QUIET) { togglePauseSwitch() }
         val controlsRow = ui.row(talkButton, typeToggleButton).apply {
@@ -573,21 +594,6 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutParams = ui.blockParams(bottomMarginDp = 12)
             addView(controlsRow)
-        }
-
-        val orderInput = styledInput(
-            tr("Was soll ich für dich tun?", "What can I do for you?"),
-            minLinesCount = 2,
-            maxLinesCount = 4
-        )
-        lateinit var sendOrderButton: Button
-        sendOrderButton = ui.pill(tr("Senden", "Send"), PillStyle.PRIMARY) {
-            submitOrder(orderInput.text.toString(), source = "app", inputToClear = orderInput, sendButton = sendOrderButton)
-        }
-        val typeCard = ui.card().apply {
-            visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
-            addView(orderInput, ui.blockParams(bottomMarginDp = 10))
-            addView(sendOrderButton)
         }
         everydayControls.addView(typeCard)
         val supportFrontButton = ui.pill(tr("Support", "Support"), PillStyle.QUIET) {
@@ -2311,6 +2317,21 @@ class MainActivity : Activity() {
                 container.addView(bubble)
             }
         }
+    }
+
+    private fun focusInputWithKeyboard(input: EditText) {
+        input.post {
+            if (isFinishing || isDestroyed || input.visibility != View.VISIBLE) return@post
+            input.requestFocus()
+            input.setSelection(input.text?.length ?: 0)
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
     }
 
     private fun styledInput(
