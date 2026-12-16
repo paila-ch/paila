@@ -726,14 +726,14 @@ class MainActivity : Activity() {
             noteInput.setText("")
             startHubSupport(text)
         }
-        val tempTunnelBtn = ui.pill(tr("Temporären Fernzugriff erlauben", "Allow temporary remote access"), PillStyle.SECONDARY) {
+        val tempTunnelBtn = ui.pill(tr("Temporären Fernzugriff erlauben", "Allow temporary remote access"), PillStyle.QUIET) {
             if (!SetupCompanionHelper.startSupportTunnel(this@MainActivity)) {
                 toast(tr("Support-Tunnel ist nicht installiert.", "Support tunnel is not installed."))
             }
-        }.apply { visibility = View.GONE }
+        }
         column.addView(ui.card().apply {
             addView(noteInput, ui.blockParams(bottomMarginDp = 12))
-            addView(sendBtn, ui.blockParams(bottomMarginDp = 8))
+            addView(sendBtn, ui.blockParams(bottomMarginDp = 6))
             addView(tempTunnelBtn)
         })
 
@@ -749,12 +749,11 @@ class MainActivity : Activity() {
                 else if (supportThread.isEmpty()) tr("Gerät prüfen", "Check device")
                 else tr("An Support senden", "Send to Support")
             )
-            // Show temporary remote-access button ONLY when no tunnel is open and a reply exists
-            tempTunnelBtn.visibility = if (!supportTunnelConnected && supportThread.isNotEmpty() && !supportCheckBusy) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+            tempTunnelBtn.visibility = if (!supportCheckBusy) View.VISIBLE else View.GONE
+            tempTunnelBtn.update(
+                if (supportTunnelConnected) tr("Fernzugriff prüfen / neu verbinden", "Check / reconnect remote access")
+                else tr("Temporären Fernzugriff erlauben", "Allow temporary remote access")
+            )
             if (supportCheckBusy) {
                 statusLine.visibility = View.VISIBLE
                 statusLine.update(tr("⏳  Support-Hub prüft dieses Gerät…", "⏳  Support Hub is checking this device…"))
