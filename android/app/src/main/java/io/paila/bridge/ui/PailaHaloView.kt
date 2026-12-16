@@ -234,7 +234,7 @@ class PailaHaloView(context: Context) : View(context) {
                 } else {
                     fillPaint.color = palette.bg
                     canvas.drawCircle(ox, oy, activeR, fillPaint)
-                    strokePaint.color = palette.border
+                    strokePaint.color = palette.cardBorder
                     strokePaint.strokeWidth = 1.5f * density
                     canvas.drawCircle(ox, oy, inactiveR, strokePaint)
                 }
