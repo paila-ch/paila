@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import io.paila.bridge.admin.DeviceOwnerController
 import io.paila.bridge.capabilities.CommsProvider
+import io.paila.bridge.capabilities.DeviceInterfaceProvider
 import io.paila.bridge.capabilities.DeviceStatusProvider
 import io.paila.bridge.capabilities.MediaProvider
 import io.paila.bridge.capabilities.NotificationBridge
@@ -48,6 +49,7 @@ class PailaBridgeService : Service() {
 
         val deviceStatus = DeviceStatusProvider(this)
         val deviceOwner = DeviceOwnerController(this)
+        val deviceInterfaces = DeviceInterfaceProvider(this)
         val comms = CommsProvider(this)
         sensorRadioProvider = SensorRadioProvider(this).apply { startSensors() }
         mediaProvider = MediaProvider(this).apply { initTts() }
@@ -70,13 +72,14 @@ class PailaBridgeService : Service() {
                 notifyStateChanged()
             }
         )
-        registerAllTools(registry, deviceStatus, deviceOwner, comms, sensorRadioProvider, mediaProvider, gate)
+        registerAllTools(registry, deviceStatus, deviceOwner, deviceInterfaces, comms, sensorRadioProvider, mediaProvider, gate)
 
         val server = McpServer(
             registry = registry,
             bridgeToken = bridgeToken,
             ownerToken = ownerToken,
-            port = DEFAULT_PORT
+            port = DEFAULT_PORT,
+            maxBodyBytes = 2 * 1024 * 1024
         )
         try {
             server.start()
@@ -152,6 +155,7 @@ class PailaBridgeService : Service() {
         registry: ToolRegistry,
         deviceStatus: DeviceStatusProvider,
         deviceOwner: DeviceOwnerController,
+        deviceInterfaces: DeviceInterfaceProvider,
         comms: CommsProvider,
         sensors: SensorRadioProvider,
         media: MediaProvider,
@@ -296,19 +300,378 @@ class PailaBridgeService : Service() {
         registry.register(
             ToolDefinition(
                 name = "phone.camera_snap",
-                description = "Verify camera permission and resolve the requested lens (front/back); no image is captured yet.",
+                description = "Capture a real JPEG photo via Camera2 ('back', 'front', or 'both'). Returns base64 JPEG (auto-saved by MCP proxy to savedPath).",
                 tier = CapabilityTier.TIER_1_BOUNDED,
-                inputSchema = schemaOf("lens" to "string"),
-                handler = { args -> media.cameraSnapMetadata(args.optNonNullString("lens", "back")) }
+                inputSchema = schemaOf(
+                    "lens" to "string",
+                    "maxWidth" to "integer",
+                    "quality" to "integer",
+                    "flash" to "string"
+                ),
+                handler = { args ->
+                    media.cameraSnap(
+                        lens = args.optNonNullString("lens", "back"),
+                        maxWidth = args.optInt("maxWidth", 1280),
+                        quality = args.optInt("quality", 80),
+                        flash = args.optNonNullString("flash", "off")
+                    )
+                }
             )
         )
         registry.register(
             ToolDefinition(
                 name = "phone.audio_speak",
-                description = "Speak short text aloud through PAILA's on-device TTS engine.",
+                description = "Speak text aloud through PAILA's loudspeaker via on-device TTS. Supports locale (e.g. 'de-CH'), rate, pitch, speakerphone, and volumePct.",
                 tier = CapabilityTier.TIER_1_BOUNDED,
-                inputSchema = schemaOf("text" to "string", required = listOf("text")),
-                handler = { args -> media.speak(args.optNonNullString("text", "")) }
+                inputSchema = schemaOf(
+                    "text" to "string",
+                    "locale" to "string",
+                    "rate" to "number",
+                    "pitch" to "number",
+                    "speakerphone" to "boolean",
+                    "volumePct" to "integer",
+                    required = listOf("text")
+                ),
+                handler = { args ->
+                    val locTag = args.optNonNullString("locale", "").trim()
+                    val loc = if (locTag.isNotEmpty()) java.util.Locale.forLanguageTag(locTag) else null
+                    val vol = if (args.has("volumePct") && !args.isNull("volumePct")) args.optInt("volumePct") else null
+                    media.speak(
+                        text = args.optNonNullString("text", ""),
+                        locale = loc,
+                        rate = args.optDouble("rate", 1.0).toFloat(),
+                        pitch = args.optDouble("pitch", 1.0).toFloat(),
+                        speakerphone = args.optBoolean("speakerphone", true),
+                        volumePct = vol
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.audio_record",
+                description = "Record WAV audio from the device microphone (1..30 seconds, 16 kHz mono PCM). Returns base64 WAV + RMS/peak dB.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("durationSec" to "integer", "sampleRate" to "integer"),
+                handler = { args ->
+                    media.recordAudio(
+                        durationSec = args.optInt("durationSec", 5),
+                        sampleRate = args.optInt("sampleRate", 16_000)
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.audio_level",
+                description = "Measure ambient room noise level (RMS/peak dBFS, quiet/speech hints) via microphone without recording audio.",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("durationMs" to "integer"),
+                handler = { args -> media.measureAudioLevel(args.optInt("durationMs", 500)) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.audio_play",
+                description = "Play a synthesized loudspeaker tone ('chime', 'alert', 'ping', or freqHz+durationMs) or base64 audio file.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf(
+                    "tone" to "string",
+                    "freqHz" to "integer",
+                    "durationMs" to "integer",
+                    "audioBase64" to "string",
+                    "volumePct" to "integer"
+                ),
+                handler = { args ->
+                    val vol = if (args.has("volumePct") && !args.isNull("volumePct")) args.optInt("volumePct") else null
+                    media.playAudio(
+                        tone = args.optNonNullString("tone", ""),
+                        freqHz = args.optInt("freqHz", 880),
+                        durationMs = args.optInt("durationMs", 350),
+                        audioBase64 = args.optNonNullString("audioBase64", ""),
+                        volumePct = vol
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.audio_control",
+                description = "Inspect or set loudspeaker/ring/alarm/voice volumes (0..100%), ringerMode ('normal'|'vibrate'|'silent'), micMute, and speakerphone.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf(
+                    "musicVolumePct" to "integer",
+                    "ringVolumePct" to "integer",
+                    "alarmVolumePct" to "integer",
+                    "voiceVolumePct" to "integer",
+                    "ringerMode" to "string",
+                    "micMute" to "boolean",
+                    "speakerphone" to "boolean"
+                ),
+                handler = { args -> media.audioControl(args) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.torch_set",
+                description = "Turn the device camera flashlight / torch on or off.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("on" to "boolean", "lens" to "string", required = listOf("on")),
+                handler = { args -> media.setTorch(args.optBoolean("on", false), args.optNonNullString("lens", "back")) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.vibrate",
+                description = "Trigger device haptic vibration (single durationMs or custom patternMs array).",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("durationMs" to "integer", "amplitude" to "integer"),
+                handler = { args ->
+                    val pat = mutableListOf<Long>()
+                    val arr = args.optJSONArray("patternMs")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) pat.add(arr.optLong(i, 0L))
+                    }
+                    deviceInterfaces.vibrate(
+                        durationMs = args.optInt("durationMs", 200),
+                        patternMs = pat,
+                        amplitude = args.optInt("amplitude", -1)
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.display_control",
+                description = "Inspect display geometry/interactive state and optionally adjust brightnessPct (1..100) or screenTimeoutSec.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("brightnessPct" to "integer", "screenTimeoutSec" to "integer"),
+                handler = { args ->
+                    val br = if (args.has("brightnessPct") && !args.isNull("brightnessPct")) args.optInt("brightnessPct") else null
+                    val to = if (args.has("screenTimeoutSec") && !args.isNull("screenTimeoutSec")) args.optInt("screenTimeoutSec") else null
+                    deviceInterfaces.displayControl(brightnessPct = br, screenTimeoutSec = to)
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.screen_capture",
+                description = "Capture a visual JPEG screenshot of the current screen via AccessibilityService (Android 11+).",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("maxWidth" to "integer", "quality" to "integer"),
+                handler = { args ->
+                    UiAutomationBridge.takeScreenCapture(
+                        maxWidth = args.optInt("maxWidth", 1080),
+                        quality = args.optInt("quality", 78)
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.clipboard",
+                description = "Read ('get') or write ('set') the Android system clipboard.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("action" to "string", "text" to "string"),
+                handler = { args ->
+                    deviceInterfaces.clipboard(
+                        action = args.optNonNullString("action", "get"),
+                        text = args.optNonNullString("text", "")
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.sensors_read",
+                description = "Enumerate all hardware sensors on this device and sample live values (accelerometer, gyro, magnetometer, light, proximity, barometer, etc.).",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("sampleMs" to "integer"),
+                handler = { args -> deviceInterfaces.readAllSensors(args.optInt("sampleMs", 400)) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.network_info",
+                description = "Read Wi-Fi SSID/RSSI/link speed, active transports, and local IP addresses.",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = emptySchema(),
+                handler = { deviceInterfaces.getNetworkInfo() }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.app_list",
+                description = "List installed launchable apps on PAILA's device.",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("limit" to "integer"),
+                handler = { args -> deviceInterfaces.listApps(args.optInt("limit", 80)) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.app_launch",
+                description = "Launch an installed app by packageName or open a URI.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("packageName" to "string", "uri" to "string"),
+                handler = { args ->
+                    deviceInterfaces.launchApp(
+                        packageName = args.optNonNullString("packageName", ""),
+                        uri = args.optNonNullString("uri", "")
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.media_list",
+                description = "List recent files in Android MediaStore ('images', 'audio', or 'video').",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("kind" to "string", "limit" to "integer"),
+                handler = { args ->
+                    deviceInterfaces.listMedia(
+                        kind = args.optNonNullString("kind", "images"),
+                        limit = args.optInt("limit", 20)
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.alarm_set",
+                description = "Set a native Android alarm (hour + minute) or countdown timer (timerSeconds).",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("hour" to "integer", "minute" to "integer", "timerSeconds" to "integer", "message" to "string"),
+                handler = { args ->
+                    val h = if (args.has("hour") && !args.isNull("hour")) args.optInt("hour") else null
+                    val m = if (args.has("minute") && !args.isNull("minute")) args.optInt("minute") else null
+                    val t = if (args.has("timerSeconds") && !args.isNull("timerSeconds")) args.optInt("timerSeconds") else null
+                    deviceInterfaces.setAlarm(h, m, args.optNonNullString("message", ""), t)
+                }
+            )
+        )
+        // === META-INTERFACES ===
+        registry.register(
+            ToolDefinition(
+                name = "phone.capabilities",
+                description = "META-INTERFACE: Self-describing manifest of every physical hardware interface, sensor, camera, audio device, permission, and meta-interface on this device.",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = emptySchema(),
+                handler = {
+                    deviceInterfaces.getCapabilities(
+                        deviceOwner = deviceOwner,
+                        media = media,
+                        policyGatePaused = gate.paused,
+                        kioskRequested = kioskModeRequested
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.observe",
+                description = "META-INTERFACE: Multimodal sensory fusion snapshot in one call — combine camera ('back'|'front'|'both'), audioLevel/micSec, screen/ui, sensors, network, and notifications.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf(
+                    "camera" to "string",
+                    "micSec" to "integer",
+                    "audioLevel" to "boolean",
+                    "screen" to "boolean",
+                    "ui" to "boolean",
+                    "sensors" to "boolean",
+                    "network" to "boolean",
+                    "notifications" to "boolean"
+                ),
+                handler = { args ->
+                    val out = JSONObject()
+                        .put("ok", true)
+                        .put("timestampMs", System.currentTimeMillis())
+                        .put("deviceStatus", deviceStatus.getStatus(sensors.ambientLux, sensors.nearProximity))
+                    val cam = args.optNonNullString("camera", "").trim()
+                    if (cam.isNotEmpty() && !cam.equals("none", ignoreCase = true)) {
+                        out.put("camera", media.cameraSnap(lens = cam))
+                    }
+                    val micSec = args.optInt("micSec", 0)
+                    if (micSec > 0) {
+                        out.put("audio", media.recordAudio(durationSec = micSec))
+                    } else if (args.optBoolean("audioLevel", true)) {
+                        out.put("audioLevel", media.measureAudioLevel(400))
+                    }
+                    if (args.optBoolean("screen", false)) {
+                        out.put("screen", UiAutomationBridge.takeScreenCapture())
+                    }
+                    if (args.optBoolean("ui", false)) {
+                        out.put("ui", UiAutomationBridge.dumpTree(maxNodes = 40, maxDepth = 6))
+                    }
+                    if (args.optBoolean("sensors", true)) {
+                        out.put("sensors", deviceInterfaces.readAllSensors(300))
+                    }
+                    if (args.optBoolean("network", false)) {
+                        out.put("network", deviceInterfaces.getNetworkInfo())
+                    }
+                    if (args.optBoolean("notifications", false)) {
+                        out.put("notifications", NotificationBridge.listNotifications(15))
+                    }
+                    out
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.batch",
+                description = "META-INTERFACE: Execute up to 8 phone.* tool calls sequentially in one round-trip, enforcing PolicyGate on every sub-call.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = JSONObject()
+                    .put("type", "object")
+                    .put("properties", JSONObject()
+                        .put("calls", JSONObject().put("type", "array"))
+                        .put("stopOnError", JSONObject().put("type", "boolean")))
+                    .put("required", JSONArray(listOf("calls"))),
+                handler = { args ->
+                    val calls = args.optJSONArray("calls")
+                    if (calls == null || calls.length() == 0) {
+                        JSONObject().put("ok", false).put("error", "Non-empty 'calls' array is required")
+                    } else {
+                        val stopOnError = args.optBoolean("stopOnError", false)
+                        val results = JSONArray()
+                        var allOk = true
+                        val count = minOf(calls.length(), 8)
+                        for (i in 0 until count) {
+                            val item = calls.optJSONObject(i) ?: continue
+                            val subTool = item.optNonNullString("tool", "").trim()
+                            if (subTool.isEmpty() || subTool == "phone.batch") {
+                                allOk = false
+                                results.put(JSONObject().put("tool", subTool).put("ok", false).put("error", "Invalid or recursive sub-tool"))
+                                if (stopOnError) break
+                                continue
+                            }
+                            val subArgs = item.optJSONObject("arguments") ?: JSONObject()
+                            val res = registry.execute(subTool, subArgs, null)
+                            if (!res.ok) allOk = false
+                            results.put(JSONObject().put("tool", subTool).put("ok", res.ok).put("result", res.payload))
+                            if (!res.ok && stopOnError) break
+                        }
+                        JSONObject().put("ok", allOk).put("count", results.length()).put("results", results)
+                    }
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.intent_dispatch",
+                description = "META-INTERFACE: Dispatch an arbitrary Android Activity or Broadcast Intent (Tier 2: always requires owner approval).",
+                tier = CapabilityTier.TIER_2_APPROVAL,
+                inputSchema = schemaOf("action" to "string", "uri" to "string", "mimeType" to "string", "packageName" to "string", "mode" to "string"),
+                handler = { args -> deviceInterfaces.dispatchIntent(args) }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.content_query",
+                description = "META-INTERFACE: Query allowlisted read-only Android ContentProviders (contacts, calendar, media, sms, call_log, settings).",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = schemaOf("uri" to "string", "selection" to "string", "sortOrder" to "string", "limit" to "integer", required = listOf("uri")),
+                handler = { args -> deviceInterfaces.queryContent(args) }
             )
         )
         registry.register(

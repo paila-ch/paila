@@ -340,6 +340,41 @@ export class TelegramChannel {
     }
   }
 
+  async sendMedia({ photoPath = '', documentPath = '', caption = '' } = {}) {
+    if (!this.#botToken || !this.#ownerChatId) {
+      return { ok: false, error: 'Telegram is not configured or paired' };
+    }
+    const isPhoto = Boolean(String(photoPath || '').trim());
+    const filePath = String(isPhoto ? photoPath : documentPath || '').trim();
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { ok: false, error: `File not found: ${filePath || '(empty)'}` };
+    }
+    const method = isPhoto ? 'sendPhoto' : 'sendDocument';
+    const fieldName = isPhoto ? 'photo' : 'document';
+    const form = new FormData();
+    form.append('chat_id', this.#ownerChatId);
+    if (caption) {
+      form.append('caption', String(caption).slice(0, 1024));
+    }
+    const buf = fs.readFileSync(filePath);
+    form.append(fieldName, new Blob([buf]), path.basename(filePath));
+    const url = `https://api.telegram.org/bot${this.#botToken}/${method}`;
+    try {
+      const res = await this.#fetchFn(url, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(25_000),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.ok) {
+        return { ok: false, error: json?.description || `Telegram HTTP ${res.status}` };
+      }
+      return { ok: true, method, chatId: this.#ownerChatId, messageId: json.result?.message_id || null };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Telegram upload failed' };
+    }
+  }
+
   #load() {
     if (!fs.existsSync(this.#filePath)) return;
     try {

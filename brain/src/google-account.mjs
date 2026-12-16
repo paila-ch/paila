@@ -455,6 +455,165 @@ export class GoogleAccountManager {
     return this.getStatus();
   }
 
+  /**
+   * Universal Google Workspace Meta-Interface: authenticated REST proxy to *.googleapis.com
+   * using PAILA's auto-refreshed OAuth access token.
+   */
+  async callGoogleApi({ url, method = 'GET', body = null } = {}) {
+    const cleanUrl = String(url || '').trim();
+    let parsed;
+    try {
+      parsed = new URL(cleanUrl);
+    } catch {
+      return { ok: false, status: 400, error: 'Invalid URL' };
+    }
+    if (parsed.protocol !== 'https:' || !(parsed.hostname === 'googleapis.com' || parsed.hostname.endsWith('.googleapis.com'))) {
+      return { ok: false, status: 400, error: 'Only https://*.googleapis.com endpoints are allowed' };
+    }
+    const cleanMethod = String(method || 'GET').trim().toUpperCase();
+    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(cleanMethod)) {
+      return { ok: false, status: 400, error: `Unsupported HTTP method: ${cleanMethod}` };
+    }
+    let accessToken = '';
+    try {
+      accessToken = await this.getAccessToken();
+    } catch (err) {
+      return { ok: false, status: 401, error: err?.message || 'Google access token refresh failed' };
+    }
+    if (!accessToken) {
+      return { ok: false, status: 401, error: 'Google account not connected' };
+    }
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    };
+    let reqBody;
+    if (body !== null && body !== undefined && cleanMethod !== 'GET' && cleanMethod !== 'DELETE') {
+      headers['Content-Type'] = 'application/json';
+      reqBody = typeof body === 'string' ? body : JSON.stringify(body);
+    }
+    try {
+      const res = await this.#fetchFn(parsed.toString(), {
+        method: cleanMethod,
+        headers,
+        body: reqBody,
+        signal: AbortSignal.timeout(25_000),
+      });
+      const text = await res.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = text.slice(0, 4000);
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return { ok: false, status: 502, error: err?.message || 'Google API request failed' };
+    }
+  }
+
+  /**
+   * Sends an email (with optional local file attachments such as camera photos or audio recordings)
+   * from PAILA's own connected Google account via Gmail API.
+   */
+  async sendGmail({ to, subject = '', body = '', attachmentPaths = [] } = {}) {
+    const cleanTo = String(to || '').replace(/[\r\n]+/g, ' ').trim();
+    const cleanSubject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
+    const cleanBody = String(body || '');
+    if (!cleanTo) {
+      return { ok: false, status: 400, error: 'Recipient "to" is required' };
+    }
+    const status = this.getStatus();
+    if (!status.connected || !status.email) {
+      return { ok: false, status: 401, error: 'Google account is not connected' };
+    }
+    const paths = Array.isArray(attachmentPaths)
+      ? attachmentPaths.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 5)
+      : [];
+
+    const guessMime = (filePath) => {
+      const ext = path.extname(filePath).toLowerCase();
+      if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+      if (ext === '.png') return 'image/png';
+      if (ext === '.wav') return 'audio/wav';
+      if (ext === '.mp3') return 'audio/mpeg';
+      if (ext === '.pdf') return 'application/pdf';
+      if (ext === '.txt' || ext === '.log') return 'text/plain';
+      return 'application/octet-stream';
+    };
+
+    let rawMime;
+    if (paths.length === 0) {
+      rawMime = [
+        `From: ${status.email}`,
+        `To: ${cleanTo}`,
+        `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, 'utf8').toString('base64')}?=`,
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset=UTF-8',
+        '',
+        cleanBody,
+      ].join('\r\n');
+    } else {
+      const boundary = `paila_${crypto.randomBytes(12).toString('hex')}`;
+      const parts = [
+        `From: ${status.email}`,
+        `To: ${cleanTo}`,
+        `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, 'utf8').toString('base64')}?=`,
+        'MIME-Version: 1.0',
+        `Content-Type: multipart/mixed; boundary="${boundary}"`,
+        '',
+        `--${boundary}`,
+        'Content-Type: text/plain; charset=UTF-8',
+        'Content-Transfer-Encoding: base64',
+        '',
+        Buffer.from(cleanBody, 'utf8').toString('base64'),
+      ];
+      for (const filePath of paths) {
+        if (!fs.existsSync(filePath)) {
+          return { ok: false, status: 400, error: `Attachment not found: ${filePath}` };
+        }
+        const stat = fs.statSync(filePath);
+        if (stat.size > 12 * 1024 * 1024) {
+          return { ok: false, status: 400, error: `Attachment exceeds 12MB limit: ${filePath}` };
+        }
+        const fileBuf = fs.readFileSync(filePath);
+        const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+        parts.push(
+          `--${boundary}`,
+          `Content-Type: ${guessMime(filePath)}; name="${filename}"`,
+          `Content-Disposition: attachment; filename="${filename}"`,
+          'Content-Transfer-Encoding: base64',
+          '',
+          fileBuf.toString('base64')
+        );
+      }
+      parts.push(`--${boundary}--`, '');
+      rawMime = parts.join('\r\n');
+    }
+
+    const rawEncoded = Buffer.from(rawMime, 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+
+    const res = await this.callGoogleApi({
+      url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+      method: 'POST',
+      body: { raw: rawEncoded },
+    });
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      status: 200,
+      from: status.email,
+      to: cleanTo,
+      subject: cleanSubject,
+      attachments: paths.map((p) => path.basename(p)),
+      messageId: res.data?.id || '',
+    };
+  }
+
   renderCallbackHtml(result) {
     if (result?.ok) {
       const email = escapeHtml(result.account?.email || '');

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency MCP stdio-to-HTTP proxy for PAILA Hardware Bridge.
- * Lets Antigravity (`agy`) and other stdio MCP clients call all `phone.*` tools
- * on `io.paila.bridge` (http://127.0.0.1:8765/mcp) without storing secrets in
- * `~/.gemini/config/mcp_config.json`.
+ * Zero-dependency MCP stdio-to-HTTP proxy for PAILA Hardware Bridge & Brain Meta-Interfaces.
+ * - Forwards all `phone_*` tools to `io.paila.bridge` (http://127.0.0.1:8765/mcp).
+ * - Auto-materializes `imageBase64` / `audioBase64` payloads into `~/.paila/captures/`
+ *   and injects `savedPath` so agents can inspect images with vision or attach them cleanly.
+ * - Exposes Brain-level Meta-Interfaces (`paila_google_gmail_send`, `paila_google_api`,
+ *   `paila_telegram_send`) backed by the local Companion API (http://127.0.0.1:8780).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,7 +14,64 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_COMPANION_URL = 'http://127.0.0.1:8780';
+const DEFAULT_TIMEOUT_MS = 45_000;
+
+const BRAIN_META_TOOLS = [
+  {
+    name: 'paila_google_gmail_send',
+    description:
+      'META-INTERFACE: Send an email (with optional local file attachments such as camera photos or audio recordings from savedPath) using PAILA\'s own connected Google account.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'Recipient email address(es)' },
+        subject: { type: 'string', description: 'Email subject line' },
+        body: { type: 'string', description: 'Plain-text email body' },
+        attachmentPaths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional local file paths (e.g. savedPath from phone_camera_snap or phone_audio_record)',
+        },
+      },
+      required: ['to', 'subject', 'body'],
+    },
+  },
+  {
+    name: 'paila_google_api',
+    description:
+      'META-INTERFACE: Universal authenticated Google Workspace REST client for PAILA\'s own Google account (Gmail, Calendar, Drive, Contacts, Tasks). Only https://*.googleapis.com URLs are allowed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'Full https://*.googleapis.com/... URL' },
+        method: { type: 'string', description: 'HTTP method: GET, POST, PUT, PATCH, DELETE (default GET)' },
+        body: { type: 'object', description: 'Optional JSON request body' },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'paila_telegram_send',
+    description:
+      'META-INTERFACE: Send a text message, photo (photoPath), or audio/document file (documentPath) directly to the paired Telegram owner chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text message or caption' },
+        photoPath: { type: 'string', description: 'Optional local image path (e.g. savedPath from phone_camera_snap)' },
+        documentPath: { type: 'string', description: 'Optional local audio/document path (e.g. savedPath from phone_audio_record)' },
+        caption: { type: 'string', description: 'Optional caption for photo/document' },
+      },
+    },
+  },
+];
+
+const BRAIN_META_ROUTES = new Map([
+  ['paila_google_gmail_send', '/tools/google/gmail/send'],
+  ['paila_google_api', '/tools/google/api'],
+  ['paila_telegram_send', '/tools/telegram/send'],
+]);
 
 /**
  * Antigravity (`agy`) requires MCP tool names to match `^[a-zA-Z0-9_-]{1,64}$`
@@ -66,15 +125,123 @@ export function resolveBridgeConfig({ env = process.env } = {}) {
     throw new TypeError(`PAILA_BRIDGE_URL must use http: or https:, got "${rawUrl}"`);
   }
   const bridgeUrl = parsed.toString().replace(/\/+$/, '');
+  const companionUrl = String(env.PAILA_COMPANION_URL || fileVars.PAILA_COMPANION_URL || DEFAULT_COMPANION_URL)
+    .trim()
+    .replace(/\/+$/, '');
   const bridgeToken = String(env.PAILA_BRIDGE_TOKEN || fileVars.PAILA_BRIDGE_TOKEN || '').trim();
   const timeoutMs = Math.max(1_000, Number(env.PAILA_MCP_TIMEOUT_MS || DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
+  const capturesDir = env.PAILA_CAPTURES_DIR || path.join(pailaHome, 'captures');
 
-  return { bridgeUrl, bridgeToken, timeoutMs, envFile };
+  return { bridgeUrl, companionUrl, bridgeToken, timeoutMs, envFile, capturesDir };
+}
+
+function materializeMediaInObject(obj, capturesDir, prefix = 'capture') {
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj)) {
+    let changed = false;
+    obj.forEach((item, idx) => {
+      if (materializeMediaInObject(item, capturesDir, `${prefix}-${idx}`)) changed = true;
+    });
+    return changed;
+  }
+  let changed = false;
+  const saveField = (field, ext, label) => {
+    if (typeof obj[field] === 'string' && obj[field].length > 64) {
+      try {
+        fs.mkdirSync(capturesDir, { recursive: true, mode: 0o700 });
+        const safeLabel = String(label || prefix).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
+        const filename = `${Date.now()}-${safeLabel}.${ext}`;
+        const outPath = path.join(capturesDir, filename);
+        fs.writeFileSync(outPath, Buffer.from(obj[field], 'base64'), { mode: 0o600 });
+        obj.savedPath = outPath;
+        delete obj[field];
+        obj.base64Omitted = true;
+        changed = true;
+      } catch {
+        // Keep original payload if saving fails.
+      }
+    }
+  };
+  saveField('imageBase64', 'jpg', obj.lens || prefix);
+  saveField('audioBase64', 'wav', 'mic');
+
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object') {
+      if (materializeMediaInObject(v, capturesDir, k)) changed = true;
+    }
+  }
+  return changed;
+}
+
+function materializeMcpResponseMedia(parsed, capturesDir) {
+  if (!capturesDir || !Array.isArray(parsed?.result?.content)) return parsed;
+  for (const item of parsed.result.content) {
+    if (item?.type === 'text' && typeof item.text === 'string' && (item.text.includes('imageBase64') || item.text.includes('audioBase64'))) {
+      try {
+        const inner = JSON.parse(item.text);
+        if (materializeMediaInObject(inner, capturesDir)) {
+          item.text = JSON.stringify(inner);
+        }
+      } catch {
+        // Non-JSON text content; leave untouched.
+      }
+    }
+  }
+  return parsed;
+}
+
+async function callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fetchFn }) {
+  const toolName = msg.params?.name;
+  const route = BRAIN_META_ROUTES.get(toolName);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  try {
+    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    if (bridgeToken) headers.Authorization = `Bearer ${bridgeToken}`;
+    const res = await fetchFn(`${companionUrl}${route}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(msg.params?.arguments || {}),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let data;
+    try {
+      data = text ? JSON.parse(text) : { ok: res.ok };
+    } catch {
+      data = { ok: res.ok, raw: text };
+    }
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        content: [{ type: 'text', text: JSON.stringify(data) }],
+        isError: !res.ok || data?.ok === false,
+      },
+    };
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: -32000, message: `PAILA Brain meta-tool error: ${err?.message || err}` },
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export async function forwardRpcMessage(
   msg,
-  { bridgeUrl, bridgeToken, timeoutMs = DEFAULT_TIMEOUT_MS, fetchFn = fetch, nameMap = null } = {}
+  {
+    bridgeUrl,
+    companionUrl = DEFAULT_COMPANION_URL,
+    bridgeToken,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    capturesDir = '',
+    fetchFn = fetch,
+    nameMap = null,
+  } = {}
 ) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return {
@@ -87,6 +254,10 @@ export async function forwardRpcMessage(
   // Notifications have no id and must not receive a JSON-RPC response.
   if (msg.id === undefined) {
     return null;
+  }
+
+  if (msg.method === 'tools/call' && msg.params && BRAIN_META_ROUTES.has(msg.params.name)) {
+    return callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fetchFn });
   }
 
   let outgoing = msg;
@@ -144,7 +315,16 @@ export async function forwardRpcMessage(
         if (nameMap) nameMap.set(safeName, tool.name);
         return safeName === tool.name ? tool : { ...tool, name: safeName };
       });
+      const existingNames = new Set(tools.map((t) => t?.name));
+      for (const metaTool of BRAIN_META_TOOLS) {
+        if (!existingNames.has(metaTool.name)) {
+          tools.push(metaTool);
+        }
+      }
       return { jsonrpc: '2.0', ...parsed, id: msg.id, result: { ...parsed.result, tools } };
+    }
+    if (msg.method === 'tools/call') {
+      materializeMcpResponseMedia(parsed, capturesDir);
     }
     return { jsonrpc: '2.0', ...parsed, id: msg.id };
   } catch (err) {

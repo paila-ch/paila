@@ -1,24 +1,62 @@
 package io.paila.bridge.capabilities
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.ImageReader
+import android.media.MediaPlayer
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.speech.tts.TextToSpeech
+import android.util.Size
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Base64
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.PI
+import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
- * Vision & Audio capability provider: camera inventory/snapshot hook, audio routing state,
- * and on-device Android TextToSpeech playback.
+ * Vision & Audio capability provider:
+ * - Real headless Camera2 still JPEG capture (front, back, or both)
+ * - Flashlight / torch control
+ * - Real Microphone WAV recording & ambient dB level meter
+ * - Enhanced Loudspeaker TTS, synthesized tone / audio playback, and full AudioManager mixer/routing
  */
 class MediaProvider(private val context: Context) {
 
     private val ttsLock = Any()
+    private val cameraLock = Any()
+    private val micLock = Any()
     @Volatile private var ttsReady = false
     @Volatile private var tts: TextToSpeech? = null
 
@@ -57,13 +95,42 @@ class MediaProvider(private val context: Context) {
                     CameraCharacteristics.LENS_FACING_BACK -> "back"
                     else -> "external"
                 }
-                cameras.put(JSONObject().put("id", id).put("facing", facing))
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val jpegSizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(ImageFormat.JPEG)
+                val maxSize = jpegSizes?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                val camObj = JSONObject()
+                    .put("id", id)
+                    .put("facing", facing)
+                    .put("hasFlash", hasFlash)
+                if (maxSize != null) {
+                    camObj.put("maxResolution", "${maxSize.width}x${maxSize.height}")
+                }
+                cameras.put(camObj)
             }
         } catch (_: Exception) {
         }
 
         val hasCameraPerm = context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val hasMicPerm = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+        val audioDevices = JSONArray()
+        try {
+            audio?.getDevices(AudioManager.GET_DEVICES_ALL)?.forEach { dev ->
+                audioDevices.put(
+                    JSONObject()
+                        .put("id", dev.id)
+                        .put("type", audioDeviceTypeName(dev.type))
+                        .put("productName", dev.productName?.toString() ?: "")
+                        .put("isSink", dev.isSink)
+                        .put("isSource", dev.isSource)
+                )
+            }
+        } catch (_: Exception) {
+        }
+
+        val maxMusic = audio?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 1
+        val curMusic = audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
 
         return JSONObject()
             .put("ok", true)
@@ -72,19 +139,41 @@ class MediaProvider(private val context: Context) {
             .put("micPermission", hasMicPerm)
             .put("cameras", cameras)
             .put("audioMode", audio?.mode ?: -1)
-            .put("musicVolume", audio?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1)
+            .put("ringerMode", ringerModeName(audio?.ringerMode ?: -1))
+            .put("musicVolume", curMusic)
+            .put("musicVolumePct", if (curMusic >= 0) (curMusic * 100 / maxMusic) else -1)
             .put("micMuted", audio?.isMicrophoneMute ?: false)
+            .put("speakerphoneOn", audio?.isSpeakerphoneOn ?: false)
+            .put("audioDevices", audioDevices)
     }
 
     /**
-     * Queues [text] for playback. When [locale] is given and installed, only this utterance uses it;
-     * the engine's previous voice is restored right after queueing.
+     * Queues [text] for playback on the loudspeaker. Supports optional locale, rate, pitch,
+     * speakerphone routing, and music volume percentage (0..100).
      */
-    fun speak(text: String, locale: Locale? = null): JSONObject {
+    fun speak(
+        text: String,
+        locale: Locale? = null,
+        rate: Float = 1.0f,
+        pitch: Float = 1.0f,
+        speakerphone: Boolean = true,
+        volumePct: Int? = null
+    ): JSONObject {
         if (text.isBlank()) {
             return JSONObject().put("ok", false).put("error", "Missing 'text'")
         }
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audio != null) {
+            if (volumePct != null) {
+                setStreamVolumePct(audio, AudioManager.STREAM_MUSIC, volumePct)
+            } else if (speakerphone && audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0) {
+                // Ensure audible loudspeaker output when explicitly asked to speak aloud.
+                setStreamVolumePct(audio, AudioManager.STREAM_MUSIC, 65)
+            }
+        }
         val utteranceId = UUID.randomUUID().toString()
+        val safeRate = rate.coerceIn(0.4f, 2.5f)
+        val safePitch = pitch.coerceIn(0.5f, 2.0f)
         val result = synchronized(ttsLock) {
             val engine = tts
             if (!ttsReady || engine == null) {
@@ -98,6 +187,8 @@ class MediaProvider(private val context: Context) {
                 false
             }
             try {
+                engine.setSpeechRate(safeRate)
+                engine.setPitch(safePitch)
                 engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
             } catch (e: Exception) {
                 return JSONObject()
@@ -119,12 +210,55 @@ class MediaProvider(private val context: Context) {
         return JSONObject()
             .put("ok", result == TextToSpeech.SUCCESS)
             .put("utteranceId", utteranceId)
+            .put("rate", safeRate.toDouble())
+            .put("pitch", safePitch.toDouble())
     }
 
-    fun cameraSnapMetadata(lens: String = "back"): JSONObject {
+    /**
+     * Captures a real JPEG still photo via Camera2 API (headless, no preview Activity required).
+     * Supports lens="back", "front", or "both".
+     */
+    fun cameraSnap(
+        lens: String = "back",
+        maxWidth: Int = 1280,
+        quality: Int = 80,
+        flash: String = "off"
+    ): JSONObject {
         if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             return JSONObject().put("ok", false).put("missingPermission", Manifest.permission.CAMERA)
         }
+        val safeMaxWidth = maxWidth.coerceIn(320, 4096)
+        val safeQuality = quality.coerceIn(30, 95)
+
+        if (lens.equals("both", ignoreCase = true)) {
+            val captures = JSONArray()
+            val errors = JSONArray()
+            for (side in listOf("back", "front")) {
+                val res = captureSingleLens(side, safeMaxWidth, safeQuality, flash)
+                if (res.optBoolean("ok")) {
+                    captures.put(res)
+                } else {
+                    errors.put(JSONObject().put("lens", side).put("error", res.optString("error", "capture failed")))
+                }
+            }
+            return JSONObject()
+                .put("ok", captures.length() > 0)
+                .put("lens", "both")
+                .put("count", captures.length())
+                .put("captures", captures)
+                .put("errors", errors)
+                .put("timestampMs", System.currentTimeMillis())
+        }
+        return captureSingleLens(lens, safeMaxWidth, safeQuality, flash)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun captureSingleLens(
+        lens: String,
+        maxWidth: Int,
+        quality: Int,
+        flash: String
+    ): JSONObject = synchronized(cameraLock) {
         val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
             ?: return JSONObject().put("ok", false).put("error", "CameraManager unavailable")
         val targetFacing = if (lens.equals("front", ignoreCase = true)) {
@@ -137,17 +271,572 @@ class MediaProvider(private val context: Context) {
         } ?: cm.cameraIdList.firstOrNull()
             ?: return JSONObject().put("ok", false).put("error", "No camera lens found")
 
-        val actualFacing = when (cm.getCameraCharacteristics(matchedId).get(CameraCharacteristics.LENS_FACING)) {
+        val chars = cm.getCameraCharacteristics(matchedId)
+        val actualFacing = when (chars.get(CameraCharacteristics.LENS_FACING)) {
             CameraCharacteristics.LENS_FACING_FRONT -> "front"
             CameraCharacteristics.LENS_FACING_BACK -> "back"
             else -> "external"
         }
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.JPEG)
+            ?: emptyArray()
+        val chosenSize = pickBestJpegSize(sizes, maxWidth)
+
+        val thread = HandlerThread("paila-camera-$matchedId").apply { start() }
+        val handler = Handler(thread.looper)
+        val imageReader = ImageReader.newInstance(chosenSize.width, chosenSize.height, ImageFormat.JPEG, 2)
+        val openLatch = CountDownLatch(1)
+        val sessionLatch = CountDownLatch(1)
+        val imageLatch = CountDownLatch(1)
+        val deviceRef = AtomicReference<CameraDevice?>(null)
+        val sessionRef = AtomicReference<CameraCaptureSession?>(null)
+        val errorRef = AtomicReference<String?>(null)
+        val bytesRef = AtomicReference<ByteArray?>(null)
+
+        try {
+            imageReader.setOnImageAvailableListener({ reader ->
+                val img = try { reader.acquireLatestImage() } catch (_: Exception) { null }
+                if (img != null) {
+                    try {
+                        val buf = img.planes[0].buffer
+                        val raw = ByteArray(buf.remaining())
+                        buf.get(raw)
+                        bytesRef.compareAndSet(null, raw)
+                    } finally {
+                        img.close()
+                        imageLatch.countDown()
+                    }
+                }
+            }, handler)
+
+            cm.openCamera(matchedId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    deviceRef.set(camera)
+                    openLatch.countDown()
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    errorRef.compareAndSet(null, "Camera disconnected")
+                    try { camera.close() } catch (_: Exception) {}
+                    openLatch.countDown()
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    errorRef.compareAndSet(null, "Camera open error code=$error")
+                    try { camera.close() } catch (_: Exception) {}
+                    openLatch.countDown()
+                }
+            }, handler)
+
+            if (!openLatch.await(5, TimeUnit.SECONDS)) {
+                return JSONObject().put("ok", false).put("error", "Timed out opening camera $matchedId")
+            }
+            val camera = deviceRef.get()
+                ?: return JSONObject().put("ok", false).put("error", errorRef.get() ?: "Failed to open camera")
+
+            @Suppress("DEPRECATION")
+            camera.createCaptureSession(listOf(imageReader.surface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    sessionRef.set(session)
+                    sessionLatch.countDown()
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    errorRef.compareAndSet(null, "Camera capture session configuration failed")
+                    sessionLatch.countDown()
+                }
+            }, handler)
+
+            if (!sessionLatch.await(5, TimeUnit.SECONDS)) {
+                return JSONObject().put("ok", false).put("error", "Timed out configuring camera session")
+            }
+            val session = sessionRef.get()
+                ?: return JSONObject().put("ok", false).put("error", errorRef.get() ?: "Capture session unavailable")
+
+            val reqBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(imageReader.surface)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                set(CaptureRequest.JPEG_QUALITY, quality.toByte())
+                if (flash.equals("on", ignoreCase = true)) {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
+                } else if (flash.equals("torch", ignoreCase = true)) {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+                } else {
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                }
+            }
+
+            // Brief AE settle pause on headless capture so the frame isn't pitch black.
+            Thread.sleep(350)
+            session.capture(reqBuilder.build(), null, handler)
+
+            if (!imageLatch.await(8, TimeUnit.SECONDS)) {
+                return JSONObject().put("ok", false).put("error", "Timed out waiting for JPEG frame")
+            }
+            val rawJpeg = bytesRef.get()
+                ?: return JSONObject().put("ok", false).put("error", "Camera returned empty image")
+
+            val (finalBytes, outW, outH) = normalizeJpeg(rawJpeg, maxWidth, quality)
+            val b64 = Base64.getEncoder().encodeToString(finalBytes)
+
+            return JSONObject()
+                .put("ok", true)
+                .put("cameraId", matchedId)
+                .put("lens", actualFacing)
+                .put("width", outW)
+                .put("height", outH)
+                .put("bytes", finalBytes.size)
+                .put("mimeType", "image/jpeg")
+                .put("imageBase64", b64)
+                .put("timestampMs", System.currentTimeMillis())
+        } catch (e: Exception) {
+            return JSONObject()
+                .put("ok", false)
+                .put("lens", actualFacing)
+                .put("error", e.message ?: e.javaClass.simpleName)
+        } finally {
+            try { sessionRef.get()?.close() } catch (_: Exception) {}
+            try { deviceRef.get()?.close() } catch (_: Exception) {}
+            try { imageReader.close() } catch (_: Exception) {}
+            thread.quitSafely()
+        }
+    }
+
+    /**
+     * Records 16-bit PCM mono WAV audio from the device microphone.
+     */
+    @SuppressLint("MissingPermission")
+    fun recordAudio(durationSec: Int = 5, sampleRate: Int = 16_000): JSONObject = synchronized(micLock) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return JSONObject().put("ok", false).put("missingPermission", Manifest.permission.RECORD_AUDIO)
+        }
+        val safeSec = durationSec.coerceIn(1, 30)
+        val safeRate = if (sampleRate in listOf(8_000, 16_000, 22_050, 44_100)) sampleRate else 16_000
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+        val minBuf = AudioRecord.getMinBufferSize(safeRate, channelConfig, encoding)
+        if (minBuf <= 0) {
+            return JSONObject().put("ok", false).put("error", "AudioRecord unsupported for $safeRate Hz")
+        }
+        val bufSize = max(minBuf * 2, safeRate * 2 / 4)
+        val targetBytes = safeRate * 2 * safeSec
+        val pcmOut = ByteArrayOutputStream(targetBytes)
+        val recorder = try {
+            AudioRecord(MediaRecorder.AudioSource.MIC, safeRate, channelConfig, encoding, bufSize)
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        }
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return JSONObject().put("ok", false).put("error", "AudioRecord failed to initialize")
+        }
+
+        val startMs = System.currentTimeMillis()
+        var sumSq = 0.0
+        var sampleCount = 0L
+        var peakAbs = 0
+        try {
+            recorder.startRecording()
+            val chunk = ByteArray(4096)
+            val deadline = startMs + (safeSec * 1000L) + 1500L
+            while (pcmOut.size() < targetBytes && System.currentTimeMillis() < deadline) {
+                val want = minOf(chunk.size, targetBytes - pcmOut.size())
+                val read = recorder.read(chunk, 0, want)
+                if (read > 0) {
+                    pcmOut.write(chunk, 0, read)
+                    val bb = ByteBuffer.wrap(chunk, 0, read).order(ByteOrder.LITTLE_ENDIAN)
+                    while (bb.remaining() >= 2) {
+                        val s = bb.short.toInt()
+                        val a = kotlin.math.abs(s)
+                        if (a > peakAbs) peakAbs = a
+                        sumSq += s.toDouble() * s.toDouble()
+                        sampleCount++
+                    }
+                } else if (read < 0) {
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        } finally {
+            try { recorder.stop() } catch (_: Exception) {}
+            recorder.release()
+        }
+
+        val pcmBytes = pcmOut.toByteArray()
+        val wavBytes = wrapWavPcm16Mono(pcmBytes, safeRate)
+        val rms = if (sampleCount > 0) sqrt(sumSq / sampleCount) else 0.0
+        val rmsDb = if (rms > 0.0) (20.0 * log10(rms / 32768.0)) else -96.0
+        val peakDb = if (peakAbs > 0) (20.0 * log10(peakAbs.toDouble() / 32768.0)) else -96.0
+        val actualDurationMs = (pcmBytes.size.toLong() * 1000L) / (safeRate * 2L)
 
         return JSONObject()
             .put("ok", true)
-            .put("cameraId", matchedId)
-            .put("lens", actualFacing)
+            .put("durationMs", actualDurationMs)
+            .put("sampleRate", safeRate)
+            .put("channels", 1)
+            .put("bytes", wavBytes.size)
+            .put("rmsDb", (rmsDb * 10.0).roundToInt() / 10.0)
+            .put("peakDb", (peakDb * 10.0).roundToInt() / 10.0)
+            .put("mimeType", "audio/wav")
+            .put("audioBase64", Base64.getEncoder().encodeToString(wavBytes))
             .put("timestampMs", System.currentTimeMillis())
-            .put("note", "Camera lens verified and ready for Camera2 still capture pipeline")
+    }
+
+    /**
+     * Tier-0 ambient audio level meter (no audio recording returned).
+     */
+    @SuppressLint("MissingPermission")
+    fun measureAudioLevel(durationMs: Int = 500): JSONObject = synchronized(micLock) {
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return JSONObject().put("ok", false).put("missingPermission", Manifest.permission.RECORD_AUDIO)
+        }
+        val safeMs = durationMs.coerceIn(100, 2000)
+        val rate = 16_000
+        val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) {
+            return JSONObject().put("ok", false).put("error", "AudioRecord unavailable")
+        }
+        val recorder = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            rate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            max(minBuf * 2, 4096)
+        )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return JSONObject().put("ok", false).put("error", "AudioRecord failed to initialize")
+        }
+
+        val targetSamples = (rate.toLong() * safeMs) / 1000L
+        var sumSq = 0.0
+        var count = 0L
+        var peakAbs = 0
+        try {
+            recorder.startRecording()
+            val buf = ShortArray(1024)
+            val deadline = System.currentTimeMillis() + safeMs + 800L
+            while (count < targetSamples && System.currentTimeMillis() < deadline) {
+                val read = recorder.read(buf, 0, buf.size)
+                if (read > 0) {
+                    for (i in 0 until read) {
+                        val v = buf[i].toInt()
+                        val a = kotlin.math.abs(v)
+                        if (a > peakAbs) peakAbs = a
+                        sumSq += v.toDouble() * v.toDouble()
+                        count++
+                    }
+                } else if (read < 0) {
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            return JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        } finally {
+            try { recorder.stop() } catch (_: Exception) {}
+            recorder.release()
+        }
+
+        val rms = if (count > 0) sqrt(sumSq / count) else 0.0
+        val rmsDb = if (rms > 0.0) (20.0 * log10(rms / 32768.0)) else -96.0
+        val peakDb = if (peakAbs > 0) (20.0 * log10(peakAbs.toDouble() / 32768.0)) else -96.0
+
+        return JSONObject()
+            .put("ok", true)
+            .put("durationMs", safeMs)
+            .put("rmsDb", (rmsDb * 10.0).roundToInt() / 10.0)
+            .put("peakDb", (peakDb * 10.0).roundToInt() / 10.0)
+            .put("isQuiet", rmsDb < -45.0)
+            .put("isSpeechLikely", rmsDb >= -35.0)
+            .put("timestampMs", System.currentTimeMillis())
+    }
+
+    /**
+     * Plays a synthesized tone ("chime", "alert", "ping", or custom freqHz+durationMs)
+     * or base64-encoded audio file through the device loudspeaker.
+     */
+    fun playAudio(
+        tone: String = "",
+        freqHz: Int = 880,
+        durationMs: Int = 350,
+        audioBase64: String = "",
+        volumePct: Int? = null
+    ): JSONObject {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (audio != null && volumePct != null) {
+            setStreamVolumePct(audio, AudioManager.STREAM_MUSIC, volumePct)
+        }
+        if (audioBase64.isNotBlank()) {
+            val raw = try {
+                Base64.getDecoder().decode(audioBase64)
+            } catch (e: Exception) {
+                return JSONObject().put("ok", false).put("error", "Invalid audioBase64: ${e.message}")
+            }
+            val tmpFile = File.createTempFile("paila_play_", ".audio", context.cacheDir)
+            val player = MediaPlayer()
+            val done = CountDownLatch(1)
+            return try {
+                tmpFile.writeBytes(raw)
+                player.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                player.setDataSource(tmpFile.absolutePath)
+                player.setOnCompletionListener { done.countDown() }
+                player.setOnErrorListener { _, _, _ ->
+                    done.countDown()
+                    true
+                }
+                player.prepare()
+                val ms = player.duration
+                player.start()
+                done.await(minOf(maxOf(ms.toLong() + 2000L, 3000L), 32_000L), TimeUnit.MILLISECONDS)
+                JSONObject().put("ok", true).put("mode", "media").put("durationMs", ms).put("bytes", raw.size)
+            } catch (e: Exception) {
+                JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+            } finally {
+                try { player.release() } catch (_: Exception) {}
+                tmpFile.delete()
+            }
+        }
+
+        val notes: List<Pair<Int, Int>> = when (tone.lowercase(Locale.ROOT)) {
+            "chime" -> listOf(523 to 140, 659 to 140, 784 to 240)
+            "alert" -> listOf(880 to 180, 0 to 80, 880 to 180, 0 to 80, 1046 to 260)
+            "ping" -> listOf(1046 to 160)
+            else -> listOf(freqHz.coerceIn(100, 4000) to durationMs.coerceIn(50, 3000))
+        }
+        val sampleRate = 22_050
+        val pcm = synthesizeNotesPcm16(notes, sampleRate)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+            )
+            .setBufferSizeInBytes(pcm.size * 2)
+            .setTransferMode(AudioTrack.MODE_STATIC)
+            .build()
+        return try {
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            val totalMs = notes.sumOf { it.second }.toLong()
+            Thread.sleep(totalMs + 60L)
+            JSONObject()
+                .put("ok", true)
+                .put("mode", "tone")
+                .put("tone", tone.ifBlank { "${freqHz}Hz" })
+                .put("durationMs", totalMs)
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        } finally {
+            try { track.stop() } catch (_: Exception) {}
+            track.release()
+        }
+    }
+
+    /**
+     * Full audio mixer & routing control (volumes, ringer mode, mic mute, speakerphone).
+     */
+    fun audioControl(args: JSONObject): JSONObject {
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return JSONObject().put("ok", false).put("error", "AudioManager unavailable")
+        if (args.has("musicVolumePct") && !args.isNull("musicVolumePct")) {
+            setStreamVolumePct(audio, AudioManager.STREAM_MUSIC, args.optInt("musicVolumePct"))
+        }
+        if (args.has("ringVolumePct") && !args.isNull("ringVolumePct")) {
+            setStreamVolumePct(audio, AudioManager.STREAM_RING, args.optInt("ringVolumePct"))
+        }
+        if (args.has("alarmVolumePct") && !args.isNull("alarmVolumePct")) {
+            setStreamVolumePct(audio, AudioManager.STREAM_ALARM, args.optInt("alarmVolumePct"))
+        }
+        if (args.has("voiceVolumePct") && !args.isNull("voiceVolumePct")) {
+            setStreamVolumePct(audio, AudioManager.STREAM_VOICE_CALL, args.optInt("voiceVolumePct"))
+        }
+        if (args.has("micMute") && !args.isNull("micMute")) {
+            try { audio.isMicrophoneMute = args.getBoolean("micMute") } catch (_: Exception) {}
+        }
+        if (args.has("speakerphone") && !args.isNull("speakerphone")) {
+            try { audio.isSpeakerphoneOn = args.getBoolean("speakerphone") } catch (_: Exception) {}
+        }
+        if (args.has("ringerMode") && !args.isNull("ringerMode")) {
+            val mode = when (args.optString("ringerMode").lowercase(Locale.ROOT)) {
+                "silent" -> AudioManager.RINGER_MODE_SILENT
+                "vibrate" -> AudioManager.RINGER_MODE_VIBRATE
+                "normal" -> AudioManager.RINGER_MODE_NORMAL
+                else -> -1
+            }
+            if (mode >= 0) {
+                try { audio.ringerMode = mode } catch (_: Exception) {}
+            }
+        }
+
+        return JSONObject()
+            .put("ok", true)
+            .put("musicVolumePct", getStreamVolumePct(audio, AudioManager.STREAM_MUSIC))
+            .put("ringVolumePct", getStreamVolumePct(audio, AudioManager.STREAM_RING))
+            .put("alarmVolumePct", getStreamVolumePct(audio, AudioManager.STREAM_ALARM))
+            .put("voiceVolumePct", getStreamVolumePct(audio, AudioManager.STREAM_VOICE_CALL))
+            .put("ringerMode", ringerModeName(audio.ringerMode))
+            .put("micMuted", audio.isMicrophoneMute)
+            .put("speakerphoneOn", audio.isSpeakerphoneOn)
+    }
+
+    /**
+     * Controls the device flashlight / torch on a camera with flash support.
+     */
+    fun setTorch(on: Boolean, lens: String = "back"): JSONObject {
+        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            ?: return JSONObject().put("ok", false).put("error", "CameraManager unavailable")
+        val targetFacing = if (lens.equals("front", ignoreCase = true)) {
+            CameraCharacteristics.LENS_FACING_FRONT
+        } else {
+            CameraCharacteristics.LENS_FACING_BACK
+        }
+        val camId = cm.cameraIdList.firstOrNull { id ->
+            val chars = cm.getCameraCharacteristics(id)
+            chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                chars.get(CameraCharacteristics.LENS_FACING) == targetFacing
+        } ?: cm.cameraIdList.firstOrNull { id ->
+            cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        } ?: return JSONObject().put("ok", false).put("error", "No camera flash/torch available on this device")
+
+        return try {
+            cm.setTorchMode(camId, on)
+            JSONObject().put("ok", true).put("cameraId", camId).put("torchOn", on)
+        } catch (e: Exception) {
+            JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun pickBestJpegSize(sizes: Array<Size>, maxWidth: Int): Size {
+        if (sizes.isEmpty()) return Size(1280, 960)
+        val under = sizes.filter { it.width <= maxWidth }.maxByOrNull { it.width.toLong() * it.height.toLong() }
+        return under ?: sizes.minByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(1280, 960)
+    }
+
+    private fun normalizeJpeg(raw: ByteArray, maxWidth: Int, quality: Int): Triple<ByteArray, Int, Int> {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)
+        val origW = opts.outWidth
+        val origH = opts.outHeight
+        if (origW <= 0 || origH <= 0) return Triple(raw, 0, 0)
+        if (origW <= maxWidth && raw.size <= 350 * 1024) {
+            return Triple(raw, origW, origH)
+        }
+        val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size) ?: return Triple(raw, origW, origH)
+        return try {
+            val scale = if (bmp.width > maxWidth) maxWidth.toFloat() / bmp.width.toFloat() else 1f
+            val targetW = max(1, (bmp.width * scale).roundToInt())
+            val targetH = max(1, (bmp.height * scale).roundToInt())
+            val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(bmp, targetW, targetH, true) else bmp
+            val baos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            if (scaled !== bmp) scaled.recycle()
+            Triple(baos.toByteArray(), targetW, targetH)
+        } finally {
+            bmp.recycle()
+        }
+    }
+
+    private fun wrapWavPcm16Mono(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val byteRate = sampleRate * 2
+        val totalDataLen = pcm.size + 36
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray(Charsets.US_ASCII))
+            .putInt(totalDataLen)
+            .put("WAVE".toByteArray(Charsets.US_ASCII))
+            .put("fmt ".toByteArray(Charsets.US_ASCII))
+            .putInt(16) // PCM chunk size
+            .putShort(1) // PCM format
+            .putShort(1) // mono
+            .putInt(sampleRate)
+            .putInt(byteRate)
+            .putShort(2) // block align
+            .putShort(16) // bits per sample
+            .put("data".toByteArray(Charsets.US_ASCII))
+            .putInt(pcm.size)
+            .array()
+        val out = ByteArray(header.size + pcm.size)
+        System.arraycopy(header, 0, out, 0, header.size)
+        System.arraycopy(pcm, 0, out, header.size, pcm.size)
+        return out
+    }
+
+    private fun synthesizeNotesPcm16(notes: List<Pair<Int, Int>>, sampleRate: Int): ShortArray {
+        val totalSamples = notes.sumOf { (sampleRate.toLong() * it.second) / 1000L }.toInt()
+        val out = ShortArray(totalSamples)
+        var offset = 0
+        for ((freq, ms) in notes) {
+            val n = ((sampleRate.toLong() * ms) / 1000L).toInt()
+            val fade = minOf(n / 8, sampleRate / 50).coerceAtLeast(1)
+            for (i in 0 until n) {
+                if (offset + i >= out.size) break
+                if (freq <= 0) {
+                    out[offset + i] = 0
+                } else {
+                    val env = when {
+                        i < fade -> i.toDouble() / fade
+                        i > n - fade -> (n - i).toDouble() / fade
+                        else -> 1.0
+                    }
+                    val v = sin(2.0 * PI * freq * i / sampleRate) * 0.45 * env
+                    out[offset + i] = (v * Short.MAX_VALUE).roundToInt().toShort()
+                }
+            }
+            offset += n
+        }
+        return out
+    }
+
+    private fun setStreamVolumePct(audio: AudioManager, stream: Int, pct: Int) {
+        val maxVol = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val target = ((pct.coerceIn(0, 100) * maxVol) / 100.0).roundToInt().coerceIn(0, maxVol)
+        try {
+            audio.setStreamVolume(stream, target, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun getStreamVolumePct(audio: AudioManager, stream: Int): Int {
+        val maxVol = audio.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val cur = audio.getStreamVolume(stream)
+        return (cur * 100) / maxVol
+    }
+
+    private fun ringerModeName(mode: Int): String = when (mode) {
+        AudioManager.RINGER_MODE_SILENT -> "silent"
+        AudioManager.RINGER_MODE_VIBRATE -> "vibrate"
+        AudioManager.RINGER_MODE_NORMAL -> "normal"
+        else -> "unknown"
+    }
+
+    private fun audioDeviceTypeName(type: Int): String = when (type) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "builtin_speaker"
+        AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "builtin_earpiece"
+        AudioDeviceInfo.TYPE_BUILTIN_MIC -> "builtin_mic"
+        AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired_headset"
+        AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "wired_headphones"
+        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth_sco"
+        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "bluetooth_a2dp"
+        AudioDeviceInfo.TYPE_USB_DEVICE -> "usb_device"
+        AudioDeviceInfo.TYPE_USB_HEADSET -> "usb_headset"
+        else -> "type_$type"
     }
 }

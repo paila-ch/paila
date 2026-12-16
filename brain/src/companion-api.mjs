@@ -388,6 +388,62 @@ export class CompanionApiServer {
       }
     }
 
+    if (method === 'POST' && pathname === '/tools/google/gmail/send') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
+      }
+      const body = await readJsonBody(req);
+      const result = await this.#googleAccount.sendGmail({
+        to: body.to,
+        subject: body.subject,
+        body: body.body,
+        attachmentPaths: body.attachmentPaths,
+      });
+      return sendJson(res, result.ok ? 200 : (result.status || 400), result);
+    }
+
+    if (method === 'POST' && pathname === '/tools/google/api') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
+      }
+      const body = await readJsonBody(req);
+      const result = await this.#googleAccount.callGoogleApi({
+        url: body.url,
+        method: body.method,
+        body: body.body,
+      });
+      return sendJson(res, result.ok ? 200 : (result.status || 400), result);
+    }
+
+    if (method === 'POST' && pathname === '/tools/telegram/send') {
+      if (!this.#telegramChannel) {
+        return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
+      }
+      const body = await readJsonBody(req);
+      const status = this.#telegramChannel.getStatus();
+      if (!status.configured || !status.paired) {
+        return sendJson(res, 400, { ok: false, error: 'Telegram is not configured or paired' });
+      }
+      if (body.photoPath || body.documentPath) {
+        const result = await this.#telegramChannel.sendMedia({
+          photoPath: body.photoPath,
+          documentPath: body.documentPath,
+          caption: body.caption || body.text || '',
+        });
+        return sendJson(res, result.ok ? 200 : 400, result);
+      }
+      const text = String(body.text || '').trim();
+      if (!text) {
+        return sendJson(res, 400, { ok: false, error: 'Provide text, photoPath, or documentPath' });
+      }
+      try {
+        await this.#telegramChannel.sendMessage(status.ownerChatId, text);
+        return sendJson(res, 200, { ok: true, chatId: status.ownerChatId });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: err?.message || 'Telegram send failed' });
+      }
+    }
+
     return sendJson(res, 404, { ok: false, error: 'Not found' });
   }
 
