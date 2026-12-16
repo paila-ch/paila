@@ -400,4 +400,58 @@ class PailaHumanFormatterTest {
         val rebootEn = PailaHumanFormatter.formatApprovalPrompt("phone.device_reboot", "{}", "trusted", UiLocale.EN)
         assertEquals("May I reboot this device?", rebootEn.title)
     }
+
+    @Test
+    fun userMessageFormatterHidesSyntheticVoicePromptAndTermuxPaths() {
+        val raw = "Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.\n" +
+            "[Attached files: /data/data/com.termux/files/home/.paila/uploads/1797462064657-147f11-voice-input.wav (voice-input.wav, audio/wav)]"
+        val de = PailaHumanFormatter.formatUserMessageForDisplay(raw, UiLocale.DE)
+        assertEquals("", de.text)
+        assertEquals(listOf("🎙 Sprachnachricht"), de.attachments)
+        assertTrue(de.isSyntheticPrompt)
+
+        val en = PailaHumanFormatter.formatUserMessageForDisplay(raw, UiLocale.EN)
+        assertEquals("", en.text)
+        assertEquals(listOf("🎙 Voice message"), en.attachments)
+
+        val withText = PailaHumanFormatter.formatUserMessageForDisplay(
+            "Fasse diese Rechnung zusammen\n[Attached files: /data/data/com.termux/files/home/.paila/uploads/1-invoice.pdf (invoice.pdf, application/pdf), /tmp/photo.jpg (photo.jpg, image/jpeg)]",
+            UiLocale.DE
+        )
+        assertEquals("Fasse diese Rechnung zusammen", withText.text)
+        assertEquals(listOf("📎 invoice.pdf", "🖼 photo.jpg"), withText.attachments)
+        assertFalse(withText.isSyntheticPrompt)
+    }
+
+    @Test
+    fun orderTitleFormatterReplacesSyntheticAndTruncatedVoicePrompts() {
+        assertEquals(
+            "🎙 Sprachnachricht",
+            PailaHumanFormatter.formatOrderTitle(
+                "Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt a",
+                "voice",
+                UiLocale.DE
+            )
+        )
+        assertEquals(
+            "🎙 Voice message",
+            PailaHumanFormatter.formatOrderTitle(
+                "Please listen to this voice message and handle my request directly.",
+                "voice",
+                UiLocale.EN
+            )
+        )
+        assertEquals(
+            "📎 Anhang",
+            PailaHumanFormatter.formatOrderTitle("Please inspect the attached file(s).", "app", UiLocale.DE)
+        )
+        assertEquals(
+            "Wetter in Bern",
+            PailaHumanFormatter.formatOrderTitle(
+                "Wetter in Bern [Attached files: /data/data/com.termux/a.png (a.png, image/png)]",
+                "app",
+                UiLocale.DE
+            )
+        )
+    }
 }

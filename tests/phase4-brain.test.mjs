@@ -92,6 +92,31 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(reloaded.getOrder(o1.id), null);
   });
 
+  it('OrderStore strips attached-files paths, replaces synthetic voice prompts, and truncates on word boundaries', () => {
+    const stateDir = path.join(tmpDir, 'orders-title-cleanup');
+    const store = new OrderStore({ stateDir }).load();
+
+    const voiceOrder = store.createOrder({
+      prompt: 'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.\n[Attached files: /data/data/com.termux/files/home/.paila/uploads/1797-voice-input.wav (voice-input.wav, audio/wav)]',
+      source: 'voice',
+    });
+    assert.equal(voiceOrder.title, 'Sprachnachricht');
+
+    const attachOrder = store.createOrder({
+      prompt: 'Rechnung prüfen\n[Attached files: /data/data/com.termux/files/home/.paila/uploads/1-bill.pdf (bill.pdf, application/pdf)]',
+      source: 'app',
+    });
+    assert.equal(attachOrder.title, 'Rechnung prüfen');
+
+    const longWordOrder = store.createOrder({
+      prompt: 'Bitte erstelle eine kurze Zusammenfassung meiner heutigen Termine und offenen Aufgaben in Bern',
+      source: 'app',
+    });
+    assert.ok(longWordOrder.title.length <= 72);
+    assert.ok(longWordOrder.title.endsWith('…'));
+    assert.ok(!longWordOrder.title.endsWith(' …'));
+  });
+
   it('AgyRunner uses --print=<prompt> and --conversation, strips stderr noise, checks availability, and handles timeout/error', async () => {
     const calls = [];
     const tokenFile = path.join(tmpDir, 'antigravity-oauth-token');

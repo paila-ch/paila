@@ -5,11 +5,44 @@ import crypto from 'node:crypto';
 const VALID_SOURCES = new Set(['app', 'voice', 'telegram']);
 const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error']);
 
-function makeTitle(prompt) {
-  return String(prompt || '')
+const SYNTHETIC_VOICE_PROMPTS = [
+  'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.',
+  'Please listen to this voice message and handle my request directly.',
+];
+const SYNTHETIC_FILE_PROMPTS = [
+  'Please inspect the attached file(s).',
+  'Bitte schau dir die angehängte(n) Datei(en) an.',
+];
+const ATTACHED_FILES_RE = /(?:\r?\n)?\[Attached files:[^\]]*\]\s*$/;
+
+function isSyntheticPrompt(text, candidates) {
+  const norm = text.trim().toLowerCase();
+  if (norm.length < 16) return false;
+  return candidates.some((c) => {
+    const low = c.toLowerCase();
+    return low === norm || (norm.length <= low.length && low.startsWith(norm));
+  });
+}
+
+function makeTitle(prompt, source = '') {
+  const stripped = String(prompt || '')
+    .replace(ATTACHED_FILES_RE, '')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 72);
+    .trim();
+  if (!stripped || isSyntheticPrompt(stripped, SYNTHETIC_VOICE_PROMPTS)) {
+    if (String(source || '').toLowerCase() === 'voice' || isSyntheticPrompt(stripped, SYNTHETIC_VOICE_PROMPTS)) {
+      return stripped.toLowerCase().startsWith('please') ? 'Voice message' : 'Sprachnachricht';
+    }
+    return stripped;
+  }
+  if (isSyntheticPrompt(stripped, SYNTHETIC_FILE_PROMPTS)) {
+    return stripped.toLowerCase().startsWith('please') ? 'Attachment' : 'Anhang';
+  }
+  if (stripped.length <= 72) return stripped;
+  const cut = stripped.slice(0, 71);
+  const lastSpace = cut.lastIndexOf(' ');
+  const bounded = lastSpace >= 36 ? cut.slice(0, lastSpace) : cut;
+  return `${bounded.trimEnd()}…`;
 }
 
 /**
@@ -69,7 +102,7 @@ export class OrderStore {
     const order = {
       id: `ord_${crypto.randomBytes(6).toString('hex')}`,
       source: cleanSource,
-      title: makeTitle(cleanPrompt),
+      title: makeTitle(cleanPrompt, cleanSource),
       prompt: cleanPrompt,
       status: 'running',
       summary: '',
@@ -149,7 +182,7 @@ export class OrderStore {
     order.messages.push({ role: 'user', text: cleanText, ts: now });
     if (lastUserIdx <= 0) {
       order.prompt = cleanText;
-      order.title = makeTitle(cleanText);
+      order.title = makeTitle(cleanText, order.source);
     }
     order.summary = '';
     order.conversationId = null;
@@ -222,7 +255,7 @@ export class OrderStore {
     return {
       id: String(raw.id),
       source: VALID_SOURCES.has(raw.source) ? raw.source : 'app',
-      title: makeTitle(raw.title || raw.prompt),
+      title: makeTitle(raw.title || raw.prompt, raw.source),
       prompt: String(raw.prompt),
       status: VALID_STATUSES.has(raw.status) ? raw.status : 'error',
       summary: typeof raw.summary === 'string' ? raw.summary : '',

@@ -33,6 +33,12 @@ data class FormattedApproval(
 
 data class CompanionHeadline(val headline: String, val subtext: String)
 
+data class FormattedUserMessage(
+    val text: String,
+    val attachments: List<String>,
+    val isSyntheticPrompt: Boolean = false
+)
+
 /**
  * Pure-JVM human copy for PAILA's companion UI: turns tool names and canonical argument
  * summaries into warm, readable German / English sentences.
@@ -522,6 +528,107 @@ object PailaHumanFormatter {
             }
         }
         return sb.toString()
+    }
+
+    private val ATTACHED_FILES_BLOCK_RE = Regex("(?:\\r?\\n)?\\[Attached files:\\s*([^\\]]+)\\]\\s*$")
+    private val ATTACHMENT_ENTRY_RE = Regex("^(.+?)\\s*\\(([^,)]+),\\s*([^)]+)\\)$")
+    private val SYNTHETIC_VOICE_PROMPTS = listOf(
+        "Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.",
+        "Please listen to this voice message and handle my request directly."
+    )
+    private val SYNTHETIC_FILE_PROMPTS = listOf(
+        "Please inspect the attached file(s).",
+        "Bitte schau dir die angehängte(n) Datei(en) an."
+    )
+
+    /**
+     * Strips internal `[Attached files: /data/data/... (name, mime)]` metadata and synthetic
+     * voice/attachment wrapper instructions from a user message so the UI stays human-friendly.
+     */
+    fun formatUserMessageForDisplay(rawText: String, locale: UiLocale): FormattedUserMessage {
+        val trimmed = rawText.trim()
+        val match = ATTACHED_FILES_BLOCK_RE.find(trimmed)
+        val bodyWithoutAttachments = if (match != null) {
+            trimmed.substring(0, match.range.first).trim()
+        } else {
+            trimmed
+        }
+        val attachments = if (match != null) {
+            parseAttachmentLabels(match.groupValues[1], locale)
+        } else {
+            emptyList()
+        }
+
+        val isSyntheticVoice = isSyntheticPrompt(bodyWithoutAttachments, SYNTHETIC_VOICE_PROMPTS)
+        val isSyntheticFile = isSyntheticPrompt(bodyWithoutAttachments, SYNTHETIC_FILE_PROMPTS)
+        val isSynthetic = isSyntheticVoice || isSyntheticFile
+
+        val displayText = when {
+            isSynthetic && attachments.isNotEmpty() -> ""
+            isSyntheticVoice -> pick(locale, de = "🎙 Sprachnachricht", en = "🎙 Voice message")
+            isSyntheticFile -> pick(locale, de = "📎 Anhang", en = "📎 Attachment")
+            else -> bodyWithoutAttachments
+        }
+        return FormattedUserMessage(
+            text = displayText,
+            attachments = attachments,
+            isSyntheticPrompt = isSynthetic
+        )
+    }
+
+    /**
+     * Turns a stored order title into a clean human heading — replacing synthetic voice/file
+     * wrapper prompts (including older mid-word truncated ones) and stripping raw attachment tags.
+     */
+    fun formatOrderTitle(rawTitle: String, source: String, locale: UiLocale): String {
+        val stripped = ATTACHED_FILES_BLOCK_RE.replace(rawTitle.trim(), "").trim()
+        if (stripped.isEmpty()) {
+            return if (source.equals("voice", ignoreCase = true)) {
+                pick(locale, de = "🎙 Sprachnachricht", en = "🎙 Voice message")
+            } else {
+                pick(locale, de = "Chat", en = "Chat")
+            }
+        }
+        if (isSyntheticPrompt(stripped, SYNTHETIC_VOICE_PROMPTS)) {
+            return pick(locale, de = "🎙 Sprachnachricht", en = "🎙 Voice message")
+        }
+        if (isSyntheticPrompt(stripped, SYNTHETIC_FILE_PROMPTS)) {
+            return pick(locale, de = "📎 Anhang", en = "📎 Attachment")
+        }
+        return stripped
+    }
+
+    private fun isSyntheticPrompt(text: String, candidates: List<String>): Boolean {
+        val norm = text.trim()
+        if (norm.length < 16) return false
+        return candidates.any { full ->
+            full.equals(norm, ignoreCase = true) ||
+                (norm.length <= full.length && full.startsWith(norm, ignoreCase = true))
+        }
+    }
+
+    private fun parseAttachmentLabels(rawList: String, locale: UiLocale): List<String> {
+        // Entries are separated by ", " after a closing ")" or between bare paths.
+        val parts = rawList.split(Regex("(?<=\\)),\\s*"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return parts.map { entry ->
+            val m = ATTACHMENT_ENTRY_RE.matchEntire(entry)
+            val fileName = if (m != null) {
+                m.groupValues[2].trim()
+            } else {
+                entry.substringAfterLast('/').substringAfterLast('\\').trim().ifEmpty { entry }
+            }
+            val mime = m?.groupValues?.get(3)?.trim()?.lowercase().orEmpty()
+            val isVoiceClip = fileName.equals("voice-input.wav", ignoreCase = true) ||
+                (mime.startsWith("audio/") && fileName.contains("voice", ignoreCase = true))
+            when {
+                isVoiceClip -> pick(locale, de = "🎙 Sprachnachricht", en = "🎙 Voice message")
+                mime.startsWith("audio/") -> "🎙 $fileName"
+                mime.startsWith("image/") -> "🖼 $fileName"
+                else -> "📎 $fileName"
+            }
+        }
     }
 
     private fun sanitize(value: String, maxChars: Int): String {

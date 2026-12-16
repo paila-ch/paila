@@ -2565,7 +2565,10 @@ class MainActivity : Activity() {
                 val sourceLabel = formatOrderSource(order.source)
                 headerChip.update("$sourceLabel · $statusLabel")
                 headerChip.setTextColor(statusColor)
-                titleView.update(order.title.ifBlank { tr("Chat", "Chat") })
+                titleView.update(
+                    PailaHumanFormatter.formatOrderTitle(order.title, order.source, locale)
+                        .ifBlank { tr("Chat", "Chat") }
+                )
 
                 val arrow = if (orderStepsExpanded) "▴" else "▾"
                 stepsToggle.visibility = View.VISIBLE
@@ -2616,7 +2619,9 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
         }
-        val titleView = ui.text(order.title.ifBlank { tr("Auftrag", "Order") }, 15f, bold = true).apply {
+        val displayTitle = PailaHumanFormatter.formatOrderTitle(order.title, order.source, locale)
+            .ifBlank { tr("Auftrag", "Order") }
+        val titleView = ui.text(displayTitle, 15f, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, 0, ui.dp(8), 0)
@@ -2630,7 +2635,16 @@ class MainActivity : Activity() {
         }
         rowCard.addView(header)
 
-        val preview = PailaHumanFormatter.stripMarkdownForPreview(order.summary.ifBlank { order.prompt })
+        val fallbackPrompt = if (order.summary.isBlank()) {
+            val formatted = PailaHumanFormatter.formatUserMessageForDisplay(order.prompt, locale)
+            listOfNotNull(
+                formatted.text.takeIf { it.isNotBlank() },
+                formatted.attachments.joinToString(" · ").takeIf { it.isNotBlank() }
+            ).joinToString(" ")
+        } else {
+            order.summary
+        }
+        val preview = PailaHumanFormatter.stripMarkdownForPreview(fallbackPrompt)
         if (preview.isNotBlank()) {
             rowCard.addView(ui.text(preview, 13f, palette.textMuted).apply {
                 maxLines = 2
@@ -2714,10 +2728,45 @@ class MainActivity : Activity() {
                     ui.text("$who$timeStr", 12f, if (isUser) palette.accent else palette.textMuted, bold = true),
                     ui.blockParams(bottomMarginDp = 4)
                 )
-                bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
+                val formattedUser = if (isUser) {
+                    PailaHumanFormatter.formatUserMessageForDisplay(msg.text, locale)
+                } else {
+                    null
+                }
+                if (formattedUser != null) {
+                    if (formattedUser.text.isNotBlank()) {
+                        bubble.addView(ui.text(renderSimpleMarkdown(formattedUser.text), 14f, palette.textPrimary))
+                    }
+                    if (formattedUser.attachments.isNotEmpty()) {
+                        val attachRow = LinearLayout(this).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            layoutParams = ui.blockParams(
+                                topMarginDp = if (formattedUser.text.isNotBlank()) 6 else 0,
+                                bottomMarginDp = 0
+                            )
+                        }
+                        formattedUser.attachments.forEachIndexed { attachIdx, label ->
+                            val chip = ui.chip(label, palette.textPrimary).apply {
+                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                                setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+                            }
+                            attachRow.addView(chip, LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                if (attachIdx > 0) leftMargin = ui.dp(6)
+                            })
+                        }
+                        bubble.addView(attachRow)
+                    }
+                } else {
+                    bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
+                }
 
                 val lastUserIdx = messages.indexOfLast { it.role.equals("user", ignoreCase = true) }
-                if (isUser && index == lastUserIdx && !isRunningOrderStatus(order.status) && !anyRunning) {
+                val editableText = formattedUser?.text?.takeIf { it.isNotBlank() }
+                if (isUser && index == lastUserIdx && editableText != null && !isRunningOrderStatus(order.status) && !anyRunning) {
                     val editRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.END
@@ -2730,7 +2779,7 @@ class MainActivity : Activity() {
                         setOnClickListener {
                             editingLastPrompt = true
                             activeReplyInputRef?.let { inp ->
-                                inp.setText(msg.text)
+                                inp.setText(editableText)
                                 focusInputWithKeyboard(inp)
                             }
                             refreshCurrentScreen()
