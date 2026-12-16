@@ -1284,6 +1284,30 @@ class MainActivity : Activity() {
             addView(keySaveBtn)
         }
 
+        val googleAccountBtn = ui.pill(
+            tr("Eigenes Google-Konto für PAILA erstellen / anmelden", "Create / sign in PAILA's own Google account"),
+            PillStyle.SECONDARY
+        ) {
+            if (!SetupCompanionHelper.openAddGoogleAccount(this@MainActivity)) {
+                toast(tr("Google-Kontoeinrichtung konnte nicht geöffnet werden.", "Couldn't open Google account setup."))
+            }
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("PAILAs eigenes Google-Konto (DIY, gratis)", "PAILA's own Google account (DIY, free)")))
+            addView(
+                ui.text(
+                    tr(
+                        "Erstelle ein eigenes @gmail.com-Konto nur für PAILA (nie dein privates Konto) und hinterlege dein privates Konto als Wiederherstellung.",
+                        "Create a dedicated @gmail.com account just for PAILA (never your personal one) and set your personal email as recovery."
+                    ),
+                    14f,
+                    palette.textMuted
+                ),
+                ui.blockParams(bottomMarginDp = 10)
+            )
+            addView(googleAccountBtn)
+        })
+
         column.addView(ui.card().apply {
             addView(statusView, ui.blockParams(bottomMarginDp = 6))
             addView(detailView, ui.blockParams(bottomMarginDp = 12))
@@ -1630,6 +1654,11 @@ class MainActivity : Activity() {
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("PAILAs Zugänge", "PAILA's access")))
             addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
+            addView(ui.pill(tr("PAILAs Google-Konto einrichten", "Set up PAILA's Google account"), PillStyle.SECONDARY) {
+                if (!SetupCompanionHelper.openAddGoogleAccount(this@MainActivity)) {
+                    toast(tr("Google-Kontoeinrichtung konnte nicht geöffnet werden.", "Couldn't open Google account setup."))
+                }
+            }, ui.blockParams(bottomMarginDp = 8))
             addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) {
                 openWizard(fromSettings = true, step = 1)
             })

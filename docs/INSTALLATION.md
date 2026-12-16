@@ -32,7 +32,12 @@ Pass `--dry-run` to inspect commands without modifying the device, or `--termux-
    - Configures `~/.termux/boot/start-paila.sh` on Termux for automatic start on reboot.
    - Registers the global `paila-phone` MCP server (`bridge-client/src/mcp-stdio.mjs`) in `~/.gemini/config/mcp_config.json` so `agy` can call all 19 `phone.*` hardware tools through `PolicyGate` without storing tokens in `mcp_config.json`. Other servers are kept; an unparseable existing file is left untouched (warning, no registration). Skip with `--no-mcp`.
 
-## 3. AI Backend (`agy` or Zero-`agy` Gemini API)
+## 3. PAILA's Own Google Account (DIY, Free)
+- During onboarding Step 3 (**My brain**) or in **Settings → PAILA's access**, tap **Create / sign in PAILA's own Google account** to open Android's native Google account flow.
+- Create a dedicated `@gmail.com` account **exclusively for PAILA** (never sign into the boss's personal Google account on PAILA's device).
+- Set the **boss's** email/phone as one-way recovery on PAILA's Google account, and enable 2FA prompt on PAILA's device. PAILA gets full control over *its own* Gmail, Calendar, and Drive while the boss's accounts stay completely isolated.
+
+## 4. AI Backend (`agy` or Zero-`agy` Gemini API)
 PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
 - **Full `agy` mode (Google AI / Antigravity subscription OAuth):** Run `agy` in on-phone Linux (Pixel AVF or Termux `proot-distro` Debian) or on a remote Linux host (Variant 1).
 - **Zero-`agy` API mode:** Paste a Gemini API key directly in **Settings → AI backend (no agy)** (calls `POST /setup/llm`, stored in `~/.paila/state/llm.json` with mode `0600`) or pass `--gemini-key` to `bootstrap.sh`. Uses a plain Gemini API key (sent as `x-goog-api-key`); OAuth is not supported in this mode. A key saved via the app (`llm.json`) takes precedence over `PAILA_GEMINI_API_KEY` in `paila.env`.

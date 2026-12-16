@@ -81,4 +81,16 @@ object SetupCompanionHelper {
     } catch (_: Exception) {
         false
     }
+
+    /** Opens Android's native "Add Google Account / Create Account" flow for DIY PAILA setup. */
+    fun openAddGoogleAccount(context: Context): Boolean = try {
+        val intent = Intent(android.provider.Settings.ACTION_ADD_ACCOUNT).apply {
+            putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google"))
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    } catch (_: Exception) {
+        openUrl(context, "https://accounts.google.com/signup")
+    }
 }
