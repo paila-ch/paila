@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { PailaDevOpsService } from '../brain/src/devops-service.mjs';
 import { PailaSkillManager, PAILA_SKILL_CATALOG } from '../brain/src/skill-manager.mjs';
 import { OrderStore } from '../brain/src/order-store.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
+import { createBrainRuntime } from '../brain/src/index.mjs';
+import { loadConfig } from '../brain/src/config.mjs';
+
+const execFileAsync = promisify(execFile);
 
 test('PailaSkillManager manages 17 skills across 5 variants and syncs symlinks', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-skills-'));
@@ -26,86 +32,188 @@ test('PailaSkillManager manages 17 skills across 5 variants and syncs symlinks',
     assert.equal(toggled.ok, true);
     assert.ok(fs.lstatSync(path.join(activeDir, 'paila-room-eyes')).isSymbolicLink());
 
+    const disabled = mgr.setSkillEnabled('paila-room-eyes', false);
+    assert.equal(disabled.ok, true);
+    assert.equal(fs.existsSync(path.join(activeDir, 'paila-room-eyes')), false);
+
     const variantOn = mgr.setVariantEnabled('care', true);
     assert.equal(variantOn.ok, true);
     assert.ok(fs.lstatSync(path.join(activeDir, 'paila-letter-reader')).isSymbolicLink());
+
+    const reloaded = new PailaSkillManager({ stateDir, activeSkillsDir: activeDir });
+    assert.equal(reloaded.listSkills().find((s) => s.id === 'paila-letter-reader')?.enabled, true);
+
+    assert.equal(mgr.setSkillEnabled('nonexistent-skill', true).ok, false);
+    assert.equal(mgr.setVariantEnabled('nonexistent-variant', true).ok, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('PailaDevOpsService prunes stale captures and writes report', async () => {
+test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals MCP config, and writes report', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-devops-'));
   const stateDir = path.join(tmpDir, 'state');
   const capturesDir = path.join(tmpDir, 'captures');
+  const logsDir = path.join(tmpDir, 'logs');
+  const mcpConfigPath = path.join(tmpDir, 'mcp_config.json');
+  const fakeRepoRoot = path.join(tmpDir, 'repo');
   fs.mkdirSync(capturesDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.mkdirSync(path.join(fakeRepoRoot, 'bridge-client', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(fakeRepoRoot, 'bridge-client', 'src', 'mcp-stdio.mjs'), '// stub\n');
+
   const oldFile = path.join(capturesDir, 'old.jpg');
   fs.writeFileSync(oldFile, Buffer.alloc(4096, 1));
   const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
   fs.utimesSync(oldFile, oldTime, oldTime);
 
+  const bigLog = path.join(logsDir, 'brain.log');
+  fs.writeFileSync(bigLog, Buffer.alloc(6 * 1024 * 1024, 65));
+
   try {
     const devops = new PailaDevOpsService({
       stateDir,
       pailaHome: tmpDir,
-      repoRoot: tmpDir, // no .git
+      repoRoot: fakeRepoRoot,
+      mcpConfigPath,
       bridgeClient: {
         async health() { return { ok: true }; },
-        async callTool() { return { ok: true, batteryPct: 82, charging: false }; },
+        async callTool() { return { ok: true, data: { batteryPct: 14, charging: false } }; },
       },
     });
     const report = await devops.runCheck({ applyUpdates: false, pruneArtifacts: true });
-    assert.equal(report.ok, true);
+    assert.equal(report.ok, false);
     assert.equal(report.bridgeOk, true);
-    assert.equal(report.batteryPct, 82);
-    assert.ok(report.bytesFreed >= 4096);
+    assert.equal(report.batteryPct, 14);
+    assert.equal(report.charging, false);
+    assert.ok(report.warnings.some((w) => w.includes('Low battery (14%')));
+    assert.ok(report.bytesFreed >= 4096 + 5 * 1024 * 1024);
     assert.equal(fs.existsSync(oldFile), false);
+    assert.equal(fs.statSync(bigLog).size, 512 * 1024);
     assert.ok(fs.existsSync(path.join(stateDir, 'devops-report.json')));
+    const mcpDoc = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+    assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('mcp-stdio.mjs'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('OrderStore.editLastUserMessage and CompanionApiServer single-flight 409 lock', async () => {
+test('OrderStore.editLastUserMessage resets conversationId/summary and CompanionApiServer enforces atomic single-flight 409 lock + uploads + skills validation', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-lock-'));
-  const store = new OrderStore({ stateDir: tmpDir });
-  const order = store.createOrder({ prompt: 'First prompt', source: 'app' });
-  store.appendMessage(order.id, { role: 'assistant', text: 'First reply' });
+  const prevPailaHome = process.env.PAILA_HOME;
+  process.env.PAILA_HOME = tmpDir;
 
-  let busy = true;
-  const api = new CompanionApiServer({
-    host: '127.0.0.1',
-    port: 0,
-    bridgeToken: 'tok123',
-    orderStore: store,
-    isOrderBusy: () => busy,
-  });
-  const { url } = await api.start();
+  let releaseRunner;
+  const runnerGate = new Promise((resolve) => { releaseRunner = resolve; });
+  const cfg = loadConfig({ env: { PAILA_STATE_DIR: path.join(tmpDir, 'state'), PAILA_BRIDGE_TOKEN: 'tok123' } });
+  const rt = createBrainRuntime(
+    { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+    {
+      agyRunner: {
+        async checkAvailable() { return { installed: true, loggedIn: true }; },
+        async runPrompt(prompt) {
+          await runnerGate;
+          return { ok: true, text: `Reply:${prompt}`, summary: `Reply:${prompt}`, conversationId: 'conv_1' };
+        },
+      },
+    }
+  );
+  const { url } = await rt.companionApi.start();
+  const headers = { Authorization: 'Bearer tok123', 'Content-Type': 'application/json' };
 
   try {
-    // 1. Blocked with 409 while busy
-    const blocked = await fetch(`${url}/orders/${order.id}/reply`, {
+    // 1. Concurrent POST /orders burst: first gets 202, second immediately gets 409 (no race window)
+    const [r1, r2] = await Promise.all([
+      fetch(`${url}/orders`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'First prompt', source: 'app' }) }),
+      fetch(`${url}/orders`, { method: 'POST', headers, body: JSON.stringify({ prompt: 'Second prompt', source: 'app' }) }),
+    ]);
+    const statuses = [r1.status, r2.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [202, 409]);
+    const createdJson = await (r1.status === 202 ? r1 : r2).json();
+    const orderId = createdJson.order.id;
+
+    // Reply also blocked with 409 while busy
+    const blocked = await fetch(`${url}/orders/${orderId}/reply`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer tok123', 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ text: 'Concurrent message' }),
     });
     assert.equal(blocked.status, 409);
 
-    // 2. Edit last prompt succeeds once idle
-    busy = false;
-    const editedRes = await fetch(`${url}/orders/${order.id}/edit-last`, {
+    releaseRunner();
+    for (let i = 0; i < 40; i++) {
+      const st = await (await fetch(`${url}/orders/${orderId}`, { headers })).json();
+      if (st.order.status === 'done') break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // 2. /reply synchronously marks order as running
+    const replyRes = await fetch(`${url}/orders/${orderId}/reply`, {
       method: 'POST',
-      headers: { Authorization: 'Bearer tok123', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: 'Edited first prompt' }),
+      headers,
+      body: JSON.stringify({ text: 'Follow-up' }),
+    });
+    assert.equal(replyRes.status, 202);
+    const replyJson = await replyRes.json();
+    assert.equal(replyJson.order.status, 'running');
+    for (let i = 0; i < 40; i++) {
+      const st = await (await fetch(`${url}/orders/${orderId}`, { headers })).json();
+      if (st.order.status === 'done' && st.order.messages.length >= 4) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    // 3. /uploads + /orders/:id/edit-last resets conversationId/summary and attaches uploaded file
+    const uploadRes = await fetch(`${url}/uploads`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        filename: 'note.txt',
+        mimeType: 'text/plain',
+        dataBase64: Buffer.from('hello file').toString('base64'),
+      }),
+    });
+    assert.equal(uploadRes.status, 200);
+    const uploadJson = await uploadRes.json();
+    assert.equal(uploadJson.ok, true);
+    assert.ok(fs.existsSync(uploadJson.path));
+
+    const editedRes = await fetch(`${url}/orders/${orderId}/edit-last`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text: 'Edited follow-up', attachments: [uploadJson] }),
     });
     assert.equal(editedRes.status, 202);
     const editedJson = await editedRes.json();
     assert.equal(editedJson.ok, true);
-    assert.equal(editedJson.order.messages.length, 1);
-    assert.equal(editedJson.order.messages[0].text, 'Edited first prompt');
-    assert.equal(editedJson.order.title, 'Edited first prompt');
+    assert.equal(editedJson.order.conversationId, null);
+    assert.equal(editedJson.order.summary, '');
+    assert.equal(editedJson.order.messages.length, 3);
+    assert.match(editedJson.order.messages[2].text, /Edited follow-up/);
+    assert.match(editedJson.order.messages[2].text, /note\.txt/);
+
+    // 4. /skills toggle requires explicit boolean enabled
+    const badToggle = await fetch(`${url}/skills/paila-room-eyes/toggle`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(badToggle.status, 400);
   } finally {
-    await api.stop();
+    if (prevPailaHome === undefined) delete process.env.PAILA_HOME;
+    else process.env.PAILA_HOME = prevPailaHome;
+    await rt.telegramChannel.stop();
+    await rt.companionApi.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('provision-adb.mjs CLI accepts standalone --adb-tunnel-apk with --dry-run', async () => {
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    ['provisioning/src/provision-adb.mjs', '--adb-tunnel-apk', '/tmp/adb-tunnel.apk', '--dry-run'],
+    { cwd: path.resolve('.') }
+  );
+  const parsed = JSON.parse(stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.actions.some((a) => a.label === 'install-adb-tunnel-apk'), true);
 });

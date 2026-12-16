@@ -203,7 +203,7 @@ export function parseCliArgs(argv) {
 
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
-  if (opts.help || (!opts.apk && !opts.termuxApk && !opts.termuxBootApk && !opts.setDeviceOwner && !opts.launch && !opts.verify)) {
+  if (opts.help || (!opts.apk && !opts.termuxApk && !opts.termuxBootApk && !opts.adbTunnelApk && !opts.setDeviceOwner && !opts.launch && !opts.verify)) {
     console.log(USAGE);
     return;
   }

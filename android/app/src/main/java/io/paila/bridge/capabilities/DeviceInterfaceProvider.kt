@@ -154,7 +154,10 @@ class DeviceInterfaceProvider(private val context: Context) {
             override fun onSensorChanged(event: SensorEvent?) {
                 val ev = event ?: return
                 val arr = JSONArray()
-                ev.values.forEach { v -> arr.put(String.format(Locale.US, "%.4f", v).toDouble()) }
+                ev.values.forEach { v ->
+                    val safe = if (v.isFinite()) String.format(Locale.US, "%.4f", v).toDouble() else 0.0
+                    arr.put(safe)
+                }
                 readings[ev.sensor.type] = arr
             }
 
@@ -183,8 +186,8 @@ class DeviceInterfaceProvider(private val context: Context) {
                 .put("type", s.type)
                 .put("name", s.name)
                 .put("vendor", s.vendor)
-                .put("maxRange", s.maximumRange.toDouble())
-                .put("powerMa", s.power.toDouble())
+                .put("maxRange", if (s.maximumRange.isFinite()) s.maximumRange.toDouble() else 0.0)
+                .put("powerMa", if (s.power.isFinite()) s.power.toDouble() else 0.0)
             readings[s.type]?.let { obj.put("values", it) }
             inventory.put(obj)
         }
@@ -518,7 +521,9 @@ class DeviceInterfaceProvider(private val context: Context) {
                 "phone.content_query",
                 "paila_google_api",
                 "paila_google_gmail_send",
-                "paila_telegram_send"
+                "paila_telegram_send",
+                "paila_devops_check",
+                "paila_skills_manage"
             )))
     }
 

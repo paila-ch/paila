@@ -78,57 +78,61 @@ class UiAutomationBridge : AccessibilityService() {
             val safeQ = quality.coerceIn(30, 95)
             val latch = CountDownLatch(1)
             val outRef = AtomicReference<JSONObject?>(null)
-            svc.takeScreenshot(
-                Display.DEFAULT_DISPLAY,
-                svc.mainExecutor,
-                object : TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: ScreenshotResult) {
-                        try {
-                            val hwBuf = screenshot.hardwareBuffer
-                            val colorSpace = screenshot.colorSpace
-                            val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, colorSpace)
-                            hwBuf.close()
-                            if (hwBmp == null) {
-                                outRef.set(JSONObject().put("ok", false).put("error", "Failed to wrap screenshot buffer"))
-                            } else {
-                                val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                                hwBmp.recycle()
-                                try {
-                                    val scale = if (soft.width > safeMaxW) safeMaxW.toFloat() / soft.width.toFloat() else 1f
-                                    val tw = max(1, (soft.width * scale).roundToInt())
-                                    val th = max(1, (soft.height * scale).roundToInt())
-                                    val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(soft, tw, th, true) else soft
-                                    val baos = ByteArrayOutputStream()
-                                    scaled.compress(Bitmap.CompressFormat.JPEG, safeQ, baos)
-                                    if (scaled !== soft) scaled.recycle()
-                                    val bytes = baos.toByteArray()
-                                    outRef.set(
-                                        JSONObject()
-                                            .put("ok", true)
-                                            .put("width", tw)
-                                            .put("height", th)
-                                            .put("bytes", bytes.size)
-                                            .put("mimeType", "image/jpeg")
-                                            .put("imageBase64", Base64.getEncoder().encodeToString(bytes))
-                                            .put("timestampMs", System.currentTimeMillis())
-                                    )
-                                } finally {
-                                    soft.recycle()
+            try {
+                svc.takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    svc.mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            try {
+                                val hwBuf = screenshot.hardwareBuffer
+                                val colorSpace = screenshot.colorSpace
+                                val hwBmp = Bitmap.wrapHardwareBuffer(hwBuf, colorSpace)
+                                hwBuf.close()
+                                if (hwBmp == null) {
+                                    outRef.set(JSONObject().put("ok", false).put("error", "Failed to wrap screenshot buffer"))
+                                } else {
+                                    val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                    hwBmp.recycle()
+                                    try {
+                                        val scale = if (soft.width > safeMaxW) safeMaxW.toFloat() / soft.width.toFloat() else 1f
+                                        val tw = max(1, (soft.width * scale).roundToInt())
+                                        val th = max(1, (soft.height * scale).roundToInt())
+                                        val scaled = if (scale < 0.99f) Bitmap.createScaledBitmap(soft, tw, th, true) else soft
+                                        val baos = ByteArrayOutputStream()
+                                        scaled.compress(Bitmap.CompressFormat.JPEG, safeQ, baos)
+                                        if (scaled !== soft) scaled.recycle()
+                                        val bytes = baos.toByteArray()
+                                        outRef.set(
+                                            JSONObject()
+                                                .put("ok", true)
+                                                .put("width", tw)
+                                                .put("height", th)
+                                                .put("bytes", bytes.size)
+                                                .put("mimeType", "image/jpeg")
+                                                .put("imageBase64", Base64.getEncoder().encodeToString(bytes))
+                                                .put("timestampMs", System.currentTimeMillis())
+                                        )
+                                    } finally {
+                                        soft.recycle()
+                                    }
                                 }
+                            } catch (e: Exception) {
+                                outRef.set(JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName))
+                            } finally {
+                                latch.countDown()
                             }
-                        } catch (e: Exception) {
-                            outRef.set(JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName))
-                        } finally {
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            outRef.set(JSONObject().put("ok", false).put("error", "takeScreenshot failed (code=$errorCode)"))
                             latch.countDown()
                         }
                     }
-
-                    override fun onFailure(errorCode: Int) {
-                        outRef.set(JSONObject().put("ok", false).put("error", "takeScreenshot failed (code=$errorCode)"))
-                        latch.countDown()
-                    }
-                }
-            )
+                )
+            } catch (e: Exception) {
+                return JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+            }
             if (!latch.await(6, TimeUnit.SECONDS)) {
                 return JSONObject().put("ok", false).put("error", "Timed out waiting for screenshot")
             }

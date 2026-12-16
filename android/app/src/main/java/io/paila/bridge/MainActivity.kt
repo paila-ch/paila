@@ -43,6 +43,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -73,6 +74,7 @@ import io.paila.bridge.ui.QrView
 import io.paila.bridge.ui.SetupCompanionHelper
 import io.paila.bridge.ui.UiLocale
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.text.DateFormat
 import java.time.Instant
 import java.time.LocalDate
@@ -308,10 +310,18 @@ class MainActivity : Activity() {
                         existingInput.setText(if (cur.isEmpty()) spoken else "$cur $spoken")
                         existingInput.setSelection(existingInput.text?.length ?: 0)
                     } else if (selectedOrderId != null) {
+                        if (isAnyOrderRunning()) {
+                            toast(tr("PAILA arbeitet noch…", "PAILA is still working…"))
+                            return
+                        }
                         orderApiClient.replyOrderAsync(selectedOrderId!!, spoken) { updated ->
-                            if (updated != null && !isFinishing && !isDestroyed) {
-                                upsertCachedOrder(updated)
-                                if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                            if (!isFinishing && !isDestroyed) {
+                                if (updated != null) {
+                                    upsertCachedOrder(updated)
+                                    if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                } else {
+                                    toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
+                                }
                                 refreshCurrentScreen()
                             }
                         }
@@ -463,6 +473,8 @@ class MainActivity : Activity() {
         screen == Screen.ORDER_DETAIL -> {
             selectedOrderId = null
             selectedOrderDetail = null
+            editingLastPrompt = false
+            activeReplyInputRef = null
             showScreen(Screen.FACE)
             true
         }
@@ -604,8 +616,9 @@ class MainActivity : Activity() {
         val faceAttachmentsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        val faceAttachmentsScroll = horizontalChipStrip(faceAttachmentsRow, bottomMarginDp = 8).apply {
             visibility = View.GONE
-            layoutParams = ui.blockParams(bottomMarginDp = 8)
         }
         lateinit var sendOrderButton: Button
         val triggerFaceSend = {
@@ -629,7 +642,6 @@ class MainActivity : Activity() {
         }
         val quickRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = ui.blockParams(bottomMarginDp = 0)
         }
         listOf(
             tr("📷 Foto", "📷 Photo") to tr("Mach ein Foto und beschreibe was du siehst.", "Take a photo and describe what you see."),
@@ -650,11 +662,12 @@ class MainActivity : Activity() {
                 if (idx > 0) leftMargin = ui.dp(6)
             })
         }
+        val quickScroll = horizontalChipStrip(quickRow, bottomMarginDp = 0)
         val typeCard = ui.card().apply {
             visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
-            addView(faceAttachmentsRow)
+            addView(faceAttachmentsScroll)
             addView(faceComposerRow)
-            addView(quickRow)
+            addView(quickScroll)
         }
         val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
             typeBoxExpanded = !typeBoxExpanded
@@ -731,7 +744,7 @@ class MainActivity : Activity() {
             hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             todayCard.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
-            renderAttachmentChips(faceAttachmentsRow)
+            renderAttachmentChips(faceAttachmentsRow, faceAttachmentsScroll)
             val busy = isAnyOrderRunning()
             sendOrderButton.isEnabled = !busy
             sendOrderButton.alpha = if (busy) 0.4f else 1f
@@ -2286,8 +2299,9 @@ class MainActivity : Activity() {
         val detailAttachmentsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        val detailAttachmentsScroll = horizontalChipStrip(detailAttachmentsRow, topMarginDp = 6, bottomMarginDp = 6).apply {
             visibility = View.GONE
-            layoutParams = ui.blockParams(topMarginDp = 6, bottomMarginDp = 6)
         }
 
         val replyInput = styledChatInput(tr("Nachricht an PAILA…", "Message PAILA…"))
@@ -2335,14 +2349,14 @@ class MainActivity : Activity() {
             addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
             addView(activityRow)
             addView(editBanner)
-            addView(detailAttachmentsRow)
+            addView(detailAttachmentsScroll)
             addView(composerRow)
         })
 
         return {
             val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
                 ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
-            renderAttachmentChips(detailAttachmentsRow)
+            renderAttachmentChips(detailAttachmentsRow, detailAttachmentsScroll)
             editBanner.visibility = if (editingLastPrompt) View.VISIBLE else View.GONE
             val anyRunning = isAnyOrderRunning() || (order != null && isRunningOrderStatus(order.status))
             replyButton.isEnabled = !anyRunning
@@ -2395,6 +2409,10 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             setOnClickListener {
+                if (selectedOrderId != order.id) {
+                    editingLastPrompt = false
+                    orderStepsExpanded = false
+                }
                 selectedOrderId = order.id
                 selectedOrderDetail = order
                 showScreen(Screen.ORDER_DETAIL)
@@ -2469,8 +2487,9 @@ class MainActivity : Activity() {
 
     private fun renderOrderMessages(container: LinearLayout, order: PailaOrder) {
         val messages = order.messages
+        val anyRunning = isAnyOrderRunning()
         val signature = buildString {
-            append(locale.name).append('|').append(order.status).append('|')
+            append(locale.name).append('|').append(order.status).append('|').append(anyRunning).append('|')
             messages.forEach { append(it.ts).append(':').append(it.role).append(':').append(it.text).append('|') }
         }
         renderIfChanged("detail_messages", signature) {
@@ -2506,7 +2525,7 @@ class MainActivity : Activity() {
                 bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
 
                 val lastUserIdx = messages.indexOfLast { it.role.equals("user", ignoreCase = true) }
-                if (isUser && index == lastUserIdx && !isRunningOrderStatus(order.status) && !isAnyOrderRunning()) {
+                if (isUser && index == lastUserIdx && !isRunningOrderStatus(order.status) && !anyRunning) {
                     val editRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.END
@@ -2558,16 +2577,28 @@ class MainActivity : Activity() {
                     actionsRow.addView(copyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = ui.dp(6) })
                     actionsRow.addView(speakBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = ui.dp(6) })
 
-                    if (index == messages.lastIndex && lastUserMsg.isNotBlank() && !isRunningOrderStatus(order.status)) {
+                    if (index == messages.lastIndex && lastUserMsg.isNotBlank() && !isRunningOrderStatus(order.status) && !anyRunning) {
                         val retryBtn = ui.chip(tr("↻ Erneut", "↻ Retry")).apply {
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                             setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
                             isClickable = true
                             setOnClickListener {
+                                if (isAnyOrderRunning()) {
+                                    toast(tr("PAILA arbeitet noch…", "PAILA is still working…"))
+                                    return@setOnClickListener
+                                }
+                                isEnabled = false
+                                alpha = 0.4f
                                 orderApiClient.replyOrderAsync(order.id, lastUserMsg) { updated ->
-                                    if (updated != null && !isFinishing && !isDestroyed) {
-                                        upsertCachedOrder(updated)
-                                        if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                    if (!isFinishing && !isDestroyed) {
+                                        isEnabled = true
+                                        alpha = 1f
+                                        if (updated != null) {
+                                            upsertCachedOrder(updated)
+                                            if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                        } else {
+                                            toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
+                                        }
                                         refreshCurrentScreen()
                                     }
                                 }
@@ -2640,15 +2671,30 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun renderAttachmentChips(container: LinearLayout) {
+    private fun horizontalChipStrip(row: LinearLayout, topMarginDp: Int = 0, bottomMarginDp: Int = 0): HorizontalScrollView =
+        HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = false
+            layoutParams = ui.blockParams(topMarginDp = topMarginDp, bottomMarginDp = bottomMarginDp)
+            addView(row, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+    private fun renderAttachmentChips(container: LinearLayout, scrollHost: HorizontalScrollView? = null) {
         container.removeAllViews()
         if (pendingAttachments.isEmpty() && !attachmentUploadBusy) {
             container.visibility = View.GONE
+            scrollHost?.visibility = View.GONE
             return
         }
         container.visibility = View.VISIBLE
+        scrollHost?.visibility = View.VISIBLE
         if (attachmentUploadBusy) {
-            container.addView(ui.chip(tr("⏳ Lädt hoch…", "⏳ Uploading…"), palette.accent))
+            container.addView(ui.chip(tr("⏳ Lädt hoch…", "⏳ Uploading…"), palette.accent).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = ui.dp(6)
+            })
         }
         pendingAttachments.toList().forEach { att ->
             val chip = ui.chip("📎 ${att.filename}  ×", palette.accent).apply {
@@ -2680,44 +2726,86 @@ class MainActivity : Activity() {
     }
 
     private fun handlePickedAttachment(uri: Uri) {
+        if (attachmentUploadBusy) {
+            toast(tr("Es läuft bereits ein Upload.", "An upload is already in progress."))
+            return
+        }
+        val maxBytes = 10 * 1024 * 1024
         val mime = contentResolver.getType(uri) ?: "application/octet-stream"
         var filename = "attachment"
+        var reportedSize = -1L
         try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        c.getString(idx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        c.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    }
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
+                        reportedSize = c.getLong(sizeIdx)
                     }
                 }
             }
         } catch (_: Exception) {
         }
-        val bytes = try {
-            contentResolver.openInputStream(uri)?.use { it.readBytes() }
-        } catch (_: Exception) {
-            null
-        }
-        if (bytes == null || bytes.isEmpty()) {
-            toast(tr("Datei konnte nicht gelesen werden.", "Could not read file."))
-            return
-        }
-        if (bytes.size > 10 * 1024 * 1024) {
+        if (reportedSize > maxBytes) {
             toast(tr("Datei ist größer als 10 MB.", "File exceeds 10 MB limit."))
             return
         }
         attachmentUploadBusy = true
         refreshCurrentScreen()
-        orderApiClient.uploadFileAsync(filename, mime, bytes) { uploaded ->
-            attachmentUploadBusy = false
-            if (isFinishing || isDestroyed) return@uploadFileAsync
-            if (uploaded != null) {
-                pendingAttachments.add(uploaded)
-                toast(tr("Angehängt: ${uploaded.filename}", "Attached: ${uploaded.filename}"))
-            } else {
-                toast(tr("Upload fehlgeschlagen.", "Upload failed."))
+        Thread({
+            var tooLarge = false
+            val bytes = try {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(32 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = stream.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            tooLarge = true
+                            break
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    if (tooLarge) null else out.toByteArray()
+                }
+            } catch (_: Exception) {
+                null
             }
-            refreshCurrentScreen()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (tooLarge) {
+                    attachmentUploadBusy = false
+                    toast(tr("Datei ist größer als 10 MB.", "File exceeds 10 MB limit."))
+                    refreshCurrentScreen()
+                    return@runOnUiThread
+                }
+                if (bytes == null || bytes.isEmpty()) {
+                    attachmentUploadBusy = false
+                    toast(tr("Datei konnte nicht gelesen werden.", "Could not read file."))
+                    refreshCurrentScreen()
+                    return@runOnUiThread
+                }
+                orderApiClient.uploadFileAsync(filename, mime, bytes) { uploaded ->
+                    attachmentUploadBusy = false
+                    if (isFinishing || isDestroyed) return@uploadFileAsync
+                    if (uploaded != null) {
+                        pendingAttachments.add(uploaded)
+                        toast(tr("Angehängt: ${uploaded.filename}", "Attached: ${uploaded.filename}"))
+                    } else {
+                        toast(tr("Upload fehlgeschlagen.", "Upload failed."))
+                    }
+                    refreshCurrentScreen()
+                }
+            }
+        }, "paila-read-attachment").apply {
+            isDaemon = true
+            start()
         }
     }
 
@@ -2783,6 +2871,10 @@ class MainActivity : Activity() {
             (selectedOrderDetail?.let { isRunningOrderStatus(it.status) } == true)
 
     private fun submitOrder(rawText: String, source: String, inputToClear: EditText?, sendButton: Button?) {
+        if (attachmentUploadBusy) {
+            showWhisper(tr("Anhang wird noch hochgeladen…", "Attachment is still uploading…"))
+            return
+        }
         if (isAnyOrderRunning()) {
             showWhisper(tr("PAILA arbeitet noch an der laufenden Anfrage…", "PAILA is still processing the current request…"))
             return
@@ -2818,6 +2910,10 @@ class MainActivity : Activity() {
 
     private fun submitOrderReply(input: EditText, replyButton: Button) {
         val id = selectedOrderId ?: return
+        if (attachmentUploadBusy) {
+            toast(tr("Anhang wird noch hochgeladen…", "Attachment is still uploading…"))
+            return
+        }
         if (isAnyOrderRunning()) {
             toast(tr("PAILA arbeitet noch — Text bleibt erhalten.", "PAILA is still working — your draft is kept."))
             return

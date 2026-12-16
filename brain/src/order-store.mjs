@@ -151,6 +151,8 @@ export class OrderStore {
       order.prompt = cleanText;
       order.title = makeTitle(cleanText);
     }
+    order.summary = '';
+    order.conversationId = null;
     order.status = 'running';
     order.updatedAt = now;
     this.#save();

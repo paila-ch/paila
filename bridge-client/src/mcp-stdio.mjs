@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
 const DEFAULT_COMPANION_URL = 'http://127.0.0.1:8780';
 const DEFAULT_TIMEOUT_MS = 45_000;
+let captureSeq = 0;
 
 const BRAIN_META_TOOLS = [
   {
@@ -153,9 +154,12 @@ export function resolveBridgeConfig({ env = process.env } = {}) {
     throw new TypeError(`PAILA_BRIDGE_URL must use http: or https:, got "${rawUrl}"`);
   }
   const bridgeUrl = parsed.toString().replace(/\/+$/, '');
-  const companionUrl = String(env.PAILA_COMPANION_URL || fileVars.PAILA_COMPANION_URL || DEFAULT_COMPANION_URL)
-    .trim()
-    .replace(/\/+$/, '');
+  const rawCompanionUrl = String(env.PAILA_COMPANION_URL || fileVars.PAILA_COMPANION_URL || DEFAULT_COMPANION_URL).trim();
+  const parsedCompanion = new URL(rawCompanionUrl);
+  if (parsedCompanion.protocol !== 'http:' && parsedCompanion.protocol !== 'https:') {
+    throw new TypeError(`PAILA_COMPANION_URL must use http: or https:, got "${rawCompanionUrl}"`);
+  }
+  const companionUrl = parsedCompanion.toString().replace(/\/+$/, '');
   const bridgeToken = String(env.PAILA_BRIDGE_TOKEN || fileVars.PAILA_BRIDGE_TOKEN || '').trim();
   const timeoutMs = Math.max(1_000, Number(env.PAILA_MCP_TIMEOUT_MS || DEFAULT_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS);
   const capturesDir = env.PAILA_CAPTURES_DIR || path.join(pailaHome, 'captures');
@@ -178,7 +182,8 @@ function materializeMediaInObject(obj, capturesDir, prefix = 'capture') {
       try {
         fs.mkdirSync(capturesDir, { recursive: true, mode: 0o700 });
         const safeLabel = String(label || prefix).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32);
-        const filename = `${Date.now()}-${safeLabel}.${ext}`;
+        captureSeq = (captureSeq + 1) % 1_000_000;
+        const filename = `${Date.now()}-${captureSeq}-${safeLabel}.${ext}`;
         const outPath = path.join(capturesDir, filename);
         fs.writeFileSync(outPath, Buffer.from(obj[field], 'base64'), { mode: 0o600 });
         obj.savedPath = outPath;
@@ -231,16 +236,32 @@ async function callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fe
   let payload = args;
   if (toolName === 'paila_skills_manage') {
     const action = String(args.action || 'list').trim().toLowerCase();
-    if (action === 'toggle' && args.skillId) {
-      route = `/skills/${encodeURIComponent(String(args.skillId).trim())}/toggle`;
-      payload = { enabled: Boolean(args.enabled) };
-    } else if (action === 'variant' && args.variant) {
+    const skillError = (message) => ({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message }) }],
+        isError: true,
+      },
+    });
+    if (action === 'toggle') {
+      const skillId = String(args.skillId || '').trim();
+      if (!skillId) return skillError('skillId is required when action=toggle');
+      if (typeof args.enabled !== 'boolean') return skillError('enabled boolean is required when action=toggle');
+      route = `/skills/${encodeURIComponent(skillId)}/toggle`;
+      payload = { enabled: args.enabled };
+    } else if (action === 'variant') {
+      const variant = String(args.variant || '').trim();
+      if (!variant) return skillError('variant is required when action=variant');
+      if (typeof args.enabled !== 'boolean') return skillError('enabled boolean is required when action=variant');
       route = '/skills/variant';
-      payload = { variant: String(args.variant).trim(), enabled: Boolean(args.enabled) };
-    } else {
+      payload = { variant, enabled: args.enabled };
+    } else if (action === 'list') {
       route = '/skills';
       method = 'GET';
       payload = null;
+    } else {
+      return skillError(`Unknown action: ${action} (expected list, toggle, or variant)`);
     }
   }
   const controller = new AbortController();

@@ -346,20 +346,44 @@ export class TelegramChannel {
     }
     const isPhoto = Boolean(String(photoPath || '').trim());
     const filePath = String(isPhoto ? photoPath : documentPath || '').trim();
-    if (!filePath || !fs.existsSync(filePath)) {
-      return { ok: false, error: `File not found: ${filePath || '(empty)'}` };
+    if (!filePath) {
+      return { ok: false, error: 'File not found: (empty)' };
+    }
+    let resolved = path.resolve(filePath);
+    // Resolve symlinks so a link with an innocent name cannot smuggle out credentials.
+    try { resolved = fs.realpathSync(resolved); } catch { /* missing file is reported below */ }
+    const protectedFiles = new Set([
+      'google-account.json',
+      'google-oauth-client.json',
+      'telegram.json',
+      'llm.json',
+      'paila.env',
+    ]);
+    if (protectedFiles.has(path.basename(resolved))) {
+      return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };
     }
     const method = isPhoto ? 'sendPhoto' : 'sendDocument';
     const fieldName = isPhoto ? 'photo' : 'document';
-    const form = new FormData();
-    form.append('chat_id', this.#ownerChatId);
-    if (caption) {
-      form.append('caption', String(caption).slice(0, 1024));
-    }
-    const buf = fs.readFileSync(filePath);
-    form.append(fieldName, new Blob([buf]), path.basename(filePath));
+    const maxBytes = isPhoto ? 10 * 1024 * 1024 : 50 * 1024 * 1024;
     const url = `https://api.telegram.org/bot${this.#botToken}/${method}`;
     try {
+      if (!fs.existsSync(resolved)) {
+        return { ok: false, error: `File not found: ${filePath}` };
+      }
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) {
+        return { ok: false, error: `Not a regular file: ${filePath}` };
+      }
+      if (stat.size > maxBytes) {
+        return { ok: false, error: `File exceeds ${Math.round(maxBytes / (1024 * 1024))} MB Telegram limit` };
+      }
+      const form = new FormData();
+      form.append('chat_id', this.#ownerChatId);
+      if (caption) {
+        form.append('caption', String(caption).slice(0, 1024));
+      }
+      const buf = fs.readFileSync(resolved);
+      form.append(fieldName, new Blob([buf]), path.basename(resolved));
       const res = await this.#fetchFn(url, {
         method: 'POST',
         body: form,

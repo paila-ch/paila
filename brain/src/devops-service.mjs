@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -24,9 +25,14 @@ function readJsonSafe(filePath) {
 
 function writeJsonAtomic(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 /**
@@ -38,6 +44,7 @@ export class PailaDevOpsService {
   #stateDir;
   #pailaHome;
   #repoRoot;
+  #mcpConfigPath;
   #reportFile;
   #bridgeClient;
   #orderStore;
@@ -57,6 +64,7 @@ export class PailaDevOpsService {
     stateDir,
     pailaHome = '',
     repoRoot = '',
+    mcpConfigPath = '',
     bridgeClient = null,
     orderStore = null,
     googleAccount = null,
@@ -72,6 +80,7 @@ export class PailaDevOpsService {
     this.#stateDir = stateDir;
     this.#pailaHome = pailaHome || path.dirname(stateDir);
     this.#repoRoot = repoRoot || path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+    this.#mcpConfigPath = mcpConfigPath;
     this.#reportFile = path.join(stateDir, 'devops-report.json');
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
@@ -130,7 +139,13 @@ export class PailaDevOpsService {
           const health = await this.#bridgeClient.health();
           bridgeOk = Boolean(health?.ok);
           if (bridgeOk) {
-            deviceStatus = await this.#bridgeClient.callTool('phone.device_status', {}, { source: 'trusted' });
+            const statusRes = await this.#bridgeClient.callTool('phone.device_status', {}, { source: 'trusted' });
+            if (statusRes?.ok === false) {
+              warnings.push(`Bridge phone.device_status failed: ${statusRes?.data?.error || 'unknown error'}`);
+            }
+            deviceStatus = statusRes?.data && typeof statusRes.data === 'object'
+              ? statusRes.data
+              : (statusRes?.batteryPct != null ? statusRes : null);
           }
         } catch (err) {
           warnings.push(`Bridge unreachable: ${err?.message || err}`);
@@ -239,7 +254,7 @@ export class PailaDevOpsService {
         .map((name) => {
           const full = path.join(dirPath, name);
           try {
-            const st = fs.statSync(full);
+            const st = fs.lstatSync(full);
             return st.isFile() ? { full, size: st.size, mtimeMs: st.mtimeMs } : null;
           } catch {
             return null;
@@ -273,12 +288,20 @@ export class PailaDevOpsService {
       if (!fs.existsSync(logPath)) return 0;
       const st = fs.statSync(logPath);
       if (st.size <= MAX_LOG_BYTES) return 0;
-      const fd = fs.openSync(logPath, 'r');
       const tail = Buffer.alloc(KEEP_LOG_BYTES);
-      fs.readSync(fd, tail, 0, KEEP_LOG_BYTES, st.size - KEEP_LOG_BYTES);
-      fs.closeSync(fd);
-      fs.writeFileSync(logPath, tail);
-      return st.size - KEEP_LOG_BYTES;
+      const fd = fs.openSync(logPath, 'r');
+      let readBytes = 0;
+      try {
+        while (readBytes < KEEP_LOG_BYTES) {
+          const n = fs.readSync(fd, tail, readBytes, KEEP_LOG_BYTES - readBytes, st.size - KEEP_LOG_BYTES + readBytes);
+          if (n <= 0) break;
+          readBytes += n;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.writeFileSync(logPath, readBytes === KEEP_LOG_BYTES ? tail : tail.subarray(0, readBytes));
+      return st.size - readBytes;
     } catch {
       return 0;
     }
@@ -311,7 +334,7 @@ export class PailaDevOpsService {
 
   #ensureMcpRegistration() {
     try {
-      const cfgPath = process.env.PAILA_MCP_CONFIG_PATH || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+      const cfgPath = this.#mcpConfigPath || process.env.PAILA_MCP_CONFIG_PATH || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
       const stdioScript = path.join(this.#repoRoot, 'bridge-client', 'src', 'mcp-stdio.mjs');
       if (!fs.existsSync(stdioScript)) return false;
       let doc = {};

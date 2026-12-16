@@ -467,7 +467,7 @@ export class GoogleAccountManager {
     } catch {
       return { ok: false, status: 400, error: 'Invalid URL' };
     }
-    if (parsed.protocol !== 'https:' || !(parsed.hostname === 'googleapis.com' || parsed.hostname.endsWith('.googleapis.com'))) {
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !(parsed.hostname === 'googleapis.com' || parsed.hostname.endsWith('.googleapis.com'))) {
       return { ok: false, status: 400, error: 'Only https://*.googleapis.com endpoints are allowed' };
     }
     const cleanMethod = String(method || 'GET').trim().toUpperCase();
@@ -542,21 +542,30 @@ export class GoogleAccountManager {
       return 'application/octet-stream';
     };
 
+    const PROTECTED_STATE_FILES = new Set([
+      'google-account.json',
+      'google-oauth-client.json',
+      'telegram.json',
+      'llm.json',
+      'paila.env',
+    ]);
+
     let rawMime;
+    const cleanFrom = String(status.email).replace(/[\r\n]+/g, '').trim();
     if (paths.length === 0) {
       rawMime = [
-        `From: ${status.email}`,
+        `From: ${cleanFrom}`,
         `To: ${cleanTo}`,
         `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, 'utf8').toString('base64')}?=`,
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
         '',
-        cleanBody,
+        cleanBody.replace(/\r?\n/g, '\r\n'),
       ].join('\r\n');
     } else {
       const boundary = `paila_${crypto.randomBytes(12).toString('hex')}`;
       const parts = [
-        `From: ${status.email}`,
+        `From: ${cleanFrom}`,
         `To: ${cleanTo}`,
         `Subject: =?UTF-8?B?${Buffer.from(cleanSubject, 'utf8').toString('base64')}?=`,
         'MIME-Version: 1.0',
@@ -572,15 +581,26 @@ export class GoogleAccountManager {
         if (!fs.existsSync(filePath)) {
           return { ok: false, status: 400, error: `Attachment not found: ${filePath}` };
         }
-        const stat = fs.statSync(filePath);
+        // Resolve symlinks so a link named e.g. photo.jpg cannot smuggle out credentials.
+        const resolved = fs.realpathSync(path.resolve(filePath));
+        let stateReal = '';
+        try { stateReal = fs.realpathSync(this.#stateDir); } catch { stateReal = path.resolve(this.#stateDir); }
+        if (PROTECTED_STATE_FILES.has(path.basename(resolved))
+          || resolved === stateReal || resolved.startsWith(stateReal + path.sep)) {
+          return { ok: false, status: 400, error: `Refusing to attach protected credential file: ${path.basename(resolved)}` };
+        }
+        const stat = fs.statSync(resolved);
+        if (!stat.isFile()) {
+          return { ok: false, status: 400, error: `Attachment is not a regular file: ${filePath}` };
+        }
         if (stat.size > 12 * 1024 * 1024) {
           return { ok: false, status: 400, error: `Attachment exceeds 12MB limit: ${filePath}` };
         }
-        const fileBuf = fs.readFileSync(filePath);
-        const filename = path.basename(filePath).replace(/["\r\n]/g, '_');
+        const fileBuf = fs.readFileSync(resolved);
+        const filename = path.basename(resolved).replace(/["\\\r\n;]/g, '_');
         parts.push(
           `--${boundary}`,
-          `Content-Type: ${guessMime(filePath)}; name="${filename}"`,
+          `Content-Type: ${guessMime(resolved)}; name="${filename}"`,
           `Content-Disposition: attachment; filename="${filename}"`,
           'Content-Transfer-Encoding: base64',
           '',

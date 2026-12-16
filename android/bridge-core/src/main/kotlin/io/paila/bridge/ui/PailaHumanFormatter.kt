@@ -160,6 +160,9 @@ object PailaHumanFormatter {
                 }
                 pick(locale, de = "Vollbild-Status-Modus umschalten?", en = "Switch Live-Face kiosk mode?") to detail
             }
+            "phone.device_reboot" ->
+                pick(locale, de = "Darf ich dieses Gerät neu starten?", en = "May I reboot this device?") to
+                    pick(locale, de = "Startet PAILAs eigenes Gerät sauber neu.", en = "Cleanly restarts PAILA's dedicated device.")
             "phone.device_owner_clear" ->
                 pick(locale, de = "Device-Owner-Verwaltung auf diesem Gerät beenden?", en = "Release Device Owner on this device?") to
                     pick(locale, de = "Entfernt Richtlinien und Lock-Task ohne Zurücksetzen.", en = "Clears policies and Lock-Task without a factory reset.")
@@ -169,6 +172,8 @@ object PailaHumanFormatter {
             "phone.camera_snap" -> {
                 val rawLens = args.value("lens")
                 val detail = when {
+                    rawLens.equals("both", ignoreCase = true) ->
+                        pick(locale, de = "Objektiv: Front- & Rückkamera", en = "Lens: front & back cameras")
                     rawLens.equals("front", ignoreCase = true) ->
                         pick(locale, de = "Objektiv: Frontkamera", en = "Lens: front camera")
                     rawLens != null || !args.truncated || "lens" in args.fields ->

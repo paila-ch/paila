@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PailaMcpClient } from '../../bridge-client/src/mcp-client.mjs';
@@ -142,79 +143,87 @@ export function createBrainRuntime(
   }
 
   let inFlightOrderId = null;
+  let inFlightPromise = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
 
-  async function runOrderTurn(orderId, promptText, source) {
+  function runOrderTurn(orderId, promptText, source) {
     const current = orderStore.getOrder(orderId);
     if (!current) {
-      throw new Error(`Order not found: ${orderId}`);
+      return Promise.reject(new Error(`Order not found: ${orderId}`));
     }
     inFlightOrderId = orderId;
-    orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
-
-    let effectivePrompt = promptText;
-    if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
-      const prior = current.messages.slice(0, -1).slice(-8);
-      const transcript = prior
-        .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
-        .join('\n\n');
-      effectivePrompt = `${promptText}\n\n[Previous conversation in this order:\n${transcript}]`;
-    }
-
-    let res;
-    try {
-      const activeRunner = await selectOrderRunner();
-      res = await activeRunner.runPrompt(effectivePrompt, { conversationId: current.conversationId });
-    } catch (err) {
-      res = {
-        ok: false,
-        text: '',
-        summary: err?.message || String(err),
-        conversationId: current.conversationId,
-        error: err?.message || String(err),
-      };
-    } finally {
-      if (inFlightOrderId === orderId) {
-        inFlightOrderId = null;
-      }
-    }
-
-    const replyText = String(res.text || res.summary || res.error || '').trim();
-    if (res.ok) {
-      orderStore.addStep(orderId, { label: 'Reply received', ok: true });
-    } else {
-      orderStore.addStep(orderId, { label: res.error || 'Execution failed', ok: false });
-    }
-    if (replyText) {
-      orderStore.appendMessage(orderId, { role: 'assistant', text: replyText });
-    }
-
-    const updated = orderStore.updateOrder(orderId, {
-      status: res.ok ? 'done' : 'error',
-      summary: res.summary || res.error || replyText,
-      conversationId: res.conversationId ?? current.conversationId ?? null,
-    });
-
-    if (source === 'voice' && (updated.summary || replyText)) {
+    const turnPromise = (async () => {
+      let res;
       try {
-        await voice.speak(updated.summary || replyText, { source: 'trusted' });
-      } catch {
-        // Ignore bridge TTS errors when Android bridge is unavailable
+        orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
+
+        let effectivePrompt = promptText;
+        if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
+          const prior = current.messages.slice(0, -1).slice(-8);
+          const transcript = prior
+            .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
+            .join('\n\n');
+          effectivePrompt = `${promptText}\n\n[Previous conversation in this order:\n${transcript}]`;
+        }
+
+        const activeRunner = await selectOrderRunner();
+        res = await activeRunner.runPrompt(effectivePrompt, { conversationId: current.conversationId });
+      } catch (err) {
+        res = {
+          ok: false,
+          text: '',
+          summary: err?.message || String(err),
+          conversationId: current.conversationId,
+          error: err?.message || String(err),
+        };
+      } finally {
+        if (inFlightOrderId === orderId) {
+          inFlightOrderId = null;
+          inFlightPromise = null;
+        }
       }
-    }
-    if ((source === 'app' || source === 'voice') && updated.summary) {
-      try {
-        memory.remember({
-          kind: 'order',
-          source: 'trusted',
-          text: `${updated.title}: ${updated.summary}`.slice(0, 500),
-          metadata: { orderId: updated.id, source },
-        });
-      } catch {
-        // Best-effort memory log
+
+      const replyText = String(res.text || res.summary || res.error || '').trim();
+      if (res.ok) {
+        orderStore.addStep(orderId, { label: 'Reply received', ok: true });
+      } else {
+        orderStore.addStep(orderId, { label: res.error || 'Execution failed', ok: false });
       }
-    }
-    return updated;
+      if (replyText) {
+        orderStore.appendMessage(orderId, { role: 'assistant', text: replyText });
+      }
+
+      const updated = orderStore.updateOrder(orderId, {
+        status: res.ok ? 'done' : 'error',
+        summary: res.summary || res.error || replyText,
+        conversationId: res.conversationId ?? current.conversationId ?? null,
+      });
+
+      if (source === 'voice' && (updated.summary || replyText)) {
+        try {
+          await voice.speak(updated.summary || replyText, { source: 'trusted' });
+        } catch {
+          // Ignore bridge TTS errors when Android bridge is unavailable
+        }
+      }
+      if ((source === 'app' || source === 'voice') && updated.summary) {
+        try {
+          memory.remember({
+            kind: 'order',
+            source: 'trusted',
+            text: `${updated.title}: ${updated.summary}`.slice(0, 500),
+            metadata: { orderId: updated.id, source },
+          });
+        } catch {
+          // Best-effort memory log
+        }
+      }
+      return updated;
+    })();
+    // Only publish the promise if the turn has not already finished synchronously
+    // (otherwise Telegram's wait loop would spin on a settled promise forever).
+    if (inFlightOrderId === orderId) inFlightPromise = turnPromise;
+    return turnPromise;
   }
 
   async function executeOrder(order) {
@@ -276,6 +285,9 @@ export function createBrainRuntime(
     stateDir: cfg.stateDir,
     fetchFn,
     onOrder: async ({ prompt, source }) => {
+      while (inFlightPromise) {
+        await inFlightPromise.catch(() => {});
+      }
       const order = orderStore.createOrder({ prompt, source: source || 'telegram' });
       return executeOrder(order);
     },
@@ -294,8 +306,15 @@ export function createBrainRuntime(
     fetchFn,
   });
 
+  const resolvedTmpDir = path.resolve(os.tmpdir());
+  const resolvedStateDir = path.resolve(cfg.stateDir);
+  const isolatedSkillsDir = process.env.PAILA_ACTIVE_SKILLS_DIR
+    || (resolvedStateDir === resolvedTmpDir || resolvedStateDir.startsWith(resolvedTmpDir + path.sep)
+      ? path.join(cfg.stateDir, 'skills')
+      : '');
   const skillManager = new PailaSkillManager({
     stateDir: cfg.stateDir,
+    ...(isolatedSkillsDir ? { activeSkillsDir: isolatedSkillsDir } : {}),
   });
 
   const devopsService = new PailaDevOpsService({

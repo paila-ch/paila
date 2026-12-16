@@ -425,7 +425,7 @@ class PailaBridgeService : Service() {
                 name = "phone.vibrate",
                 description = "Trigger device haptic vibration (single durationMs or custom patternMs array).",
                 tier = CapabilityTier.TIER_1_BOUNDED,
-                inputSchema = schemaOf("durationMs" to "integer", "amplitude" to "integer"),
+                inputSchema = schemaOf("durationMs" to "integer", "patternMs" to "array:integer", "amplitude" to "integer"),
                 handler = { args ->
                     val pat = mutableListOf<Long>()
                     val arr = args.optJSONArray("patternMs")
@@ -624,7 +624,7 @@ class PailaBridgeService : Service() {
                 inputSchema = JSONObject()
                     .put("type", "object")
                     .put("properties", JSONObject()
-                        .put("calls", JSONObject().put("type", "array"))
+                        .put("calls", JSONObject().put("type", "array").put("items", JSONObject().put("type", "object")))
                         .put("stopOnError", JSONObject().put("type", "boolean")))
                     .put("required", JSONArray(listOf("calls"))),
                 handler = { args ->
@@ -637,7 +637,13 @@ class PailaBridgeService : Service() {
                         var allOk = true
                         val count = minOf(calls.length(), 8)
                         for (i in 0 until count) {
-                            val item = calls.optJSONObject(i) ?: continue
+                            val item = calls.optJSONObject(i)
+                            if (item == null) {
+                                allOk = false
+                                results.put(JSONObject().put("tool", "").put("ok", false).put("error", "Each call must be a JSON object"))
+                                if (stopOnError) break
+                                continue
+                            }
                             val subTool = item.optNonNullString("tool", "").trim()
                             if (subTool.isEmpty() || subTool == "phone.batch") {
                                 allOk = false
@@ -661,7 +667,7 @@ class PailaBridgeService : Service() {
                 name = "phone.intent_dispatch",
                 description = "META-INTERFACE: Dispatch an arbitrary Android Activity or Broadcast Intent (Tier 2: always requires owner approval).",
                 tier = CapabilityTier.TIER_2_APPROVAL,
-                inputSchema = schemaOf("action" to "string", "uri" to "string", "mimeType" to "string", "packageName" to "string", "mode" to "string"),
+                inputSchema = schemaOf("action" to "string", "uri" to "string", "mimeType" to "string", "packageName" to "string", "mode" to "string", "extras" to "object"),
                 handler = { args -> deviceInterfaces.dispatchIntent(args) }
             )
         )
@@ -670,7 +676,7 @@ class PailaBridgeService : Service() {
                 name = "phone.content_query",
                 description = "META-INTERFACE: Query allowlisted read-only Android ContentProviders (contacts, calendar, media, sms, call_log, settings).",
                 tier = CapabilityTier.TIER_0_AUTONOMOUS,
-                inputSchema = schemaOf("uri" to "string", "selection" to "string", "sortOrder" to "string", "limit" to "integer", required = listOf("uri")),
+                inputSchema = schemaOf("uri" to "string", "projection" to "array:string", "selection" to "string", "sortOrder" to "string", "limit" to "integer", required = listOf("uri")),
                 handler = { args -> deviceInterfaces.queryContent(args) }
             )
         )
@@ -771,7 +777,15 @@ class PailaBridgeService : Service() {
 
     private fun schemaOf(vararg props: Pair<String, String>, required: List<String> = emptyList()): JSONObject {
         val properties = JSONObject()
-        props.forEach { (k, t) -> properties.put(k, JSONObject().put("type", t)) }
+        props.forEach { (k, t) ->
+            // "array:<itemType>" -> typed array; Gemini function declarations reject arrays without `items`.
+            if (t == "array" || t.startsWith("array:")) {
+                val itemType = t.substringAfter("array:", "string")
+                properties.put(k, JSONObject().put("type", "array").put("items", JSONObject().put("type", itemType)))
+            } else {
+                properties.put(k, JSONObject().put("type", t))
+            }
+        }
         val schema = JSONObject()
             .put("type", "object")
             .put("properties", properties)

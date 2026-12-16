@@ -50,6 +50,23 @@ async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return parsed;
 }
 
+function formatPromptWithAttachments(rawText, rawAttachments, fallbackText) {
+  const attachments = Array.isArray(rawAttachments)
+    ? rawAttachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
+    : [];
+  const baseText = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!baseText && attachments.length === 0) return '';
+  const attachNote = attachments.length > 0
+    ? `\n[Attached files: ${attachments.map((a) => {
+        const p = a.path.replace(/[\r\n]+/g, ' ').trim();
+        const name = String(a.filename || path.basename(p)).replace(/[\r\n]+/g, ' ').trim();
+        const mime = String(a.mimeType || 'file').replace(/[\r\n]+/g, ' ').trim();
+        return `${p} (${name}, ${mime})`;
+      }).join(', ')}]`
+    : '';
+  return `${baseText || fallbackText}${attachNote}`;
+}
+
 function sendJson(res, status, payload) {
   if (res.writableEnded) return;
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -246,7 +263,7 @@ export class CompanionApiServer {
       const pailaHome = process.env.PAILA_HOME || path.join(os.homedir(), '.paila');
       const uploadsDir = path.join(pailaHome, 'uploads');
       fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
-      const outPath = path.join(uploadsDir, `${Date.now()}-${safeName}`);
+      const outPath = path.join(uploadsDir, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`);
       fs.writeFileSync(outPath, buf, { mode: 0o600 });
       return sendJson(res, 200, {
         ok: true,
@@ -262,17 +279,14 @@ export class CompanionApiServer {
         return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
       }
       const body = await readJsonBody(req);
-      const attachments = Array.isArray(body.attachments)
-        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
-        : [];
-      const basePrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!basePrompt && attachments.length === 0) {
+      // Re-check after the body await: a concurrent request may have started a turn meanwhile.
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
+      const prompt = formatPromptWithAttachments(body.prompt, body.attachments, 'Please inspect the attached file(s).');
+      if (!prompt) {
         return sendJson(res, 400, { ok: false, error: 'prompt is required' });
       }
-      const attachNote = attachments.length > 0
-        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
-        : '';
-      const prompt = `${basePrompt || 'Please inspect the attached file(s).'}${attachNote}`;
       const source = body.source !== undefined ? body.source : 'app';
       let order;
       try {
@@ -295,18 +309,16 @@ export class CompanionApiServer {
         return sendJson(res, 404, { ok: false, error: 'Order not found' });
       }
       const body = await readJsonBody(req);
-      const attachments = Array.isArray(body.attachments)
-        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
-        : [];
-      const baseText = typeof body.text === 'string' ? body.text.trim() : '';
-      if (!baseText && attachments.length === 0) {
+      // Re-check after the body await: a concurrent request may have started a turn meanwhile.
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
+      const text = formatPromptWithAttachments(body.text, body.attachments, 'Please inspect the attached file(s).');
+      if (!text) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
-      const attachNote = attachments.length > 0
-        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
-        : '';
-      const text = `${baseText || 'Please inspect the attached file(s).'}${attachNote}`;
-      const updated = this.#orderStore.appendMessage(id, { role: 'user', text });
+      this.#orderStore.appendMessage(id, { role: 'user', text });
+      const updated = this.#orderStore.updateOrder(id, { status: 'running' });
       this.#dispatchAsync(() => this.#onReplyOrder?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });
     }
@@ -322,17 +334,14 @@ export class CompanionApiServer {
         return sendJson(res, 404, { ok: false, error: 'Order not found' });
       }
       const body = await readJsonBody(req);
-      const attachments = Array.isArray(body.attachments)
-        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
-        : [];
-      const baseText = typeof body.text === 'string' ? body.text.trim() : '';
-      if (!baseText && attachments.length === 0) {
+      // Re-check after the body await: a concurrent request may have started a turn meanwhile.
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
+      const text = formatPromptWithAttachments(body.text, body.attachments, 'Please inspect the attached file(s).');
+      if (!text) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
-      const attachNote = attachments.length > 0
-        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
-        : '';
-      const text = `${baseText || 'Please inspect the attached file(s).'}${attachNote}`;
       const updated = this.#orderStore.editLastUserMessage(id, text);
       this.#dispatchAsync(() => (this.#onEditLastOrder || this.#onReplyOrder)?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });
@@ -569,7 +578,10 @@ export class CompanionApiServer {
         return sendJson(res, 500, { ok: false, error: 'Skill manager not available' });
       }
       const body = await readJsonBody(req);
-      const result = this.#skillManager.setVariantEnabled(body.variant, Boolean(body.enabled));
+      if (typeof body.enabled !== 'boolean') {
+        return sendJson(res, 400, { ok: false, error: 'enabled boolean is required' });
+      }
+      const result = this.#skillManager.setVariantEnabled(body.variant, body.enabled);
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
@@ -580,7 +592,10 @@ export class CompanionApiServer {
       }
       const skillId = this.#decodeParam(skillToggleMatch[1]);
       const body = await readJsonBody(req);
-      const result = this.#skillManager.setSkillEnabled(skillId, Boolean(body.enabled));
+      if (typeof body.enabled !== 'boolean') {
+        return sendJson(res, 400, { ok: false, error: 'enabled boolean is required' });
+      }
+      const result = this.#skillManager.setSkillEnabled(skillId, body.enabled);
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
@@ -596,10 +611,10 @@ export class CompanionApiServer {
   }
 
   #dispatchAsync(fn) {
-    Promise.resolve()
-      .then(() => fn?.())
-      .catch((err) => {
-        console.error(`[paila-companion-api] async order error: ${err?.message || err}`);
-      });
+    (async () => {
+      await fn?.();
+    })().catch((err) => {
+      console.error(`[paila-companion-api] async order error: ${err?.message || err}`);
+    });
   }
 }
