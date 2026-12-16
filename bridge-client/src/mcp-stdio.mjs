@@ -175,17 +175,22 @@ function materializeMediaInObject(obj, capturesDir, prefix = 'capture') {
 
 function materializeMcpResponseMedia(parsed, capturesDir) {
   if (!capturesDir || !Array.isArray(parsed?.result?.content)) return parsed;
+  let materializedInner = null;
   for (const item of parsed.result.content) {
     if (item?.type === 'text' && typeof item.text === 'string' && (item.text.includes('imageBase64') || item.text.includes('audioBase64'))) {
       try {
         const inner = JSON.parse(item.text);
         if (materializeMediaInObject(inner, capturesDir)) {
           item.text = JSON.stringify(inner);
+          materializedInner = inner;
         }
       } catch {
         // Non-JSON text content; leave untouched.
       }
     }
+  }
+  if (materializedInner && parsed.result.structuredContent && typeof parsed.result.structuredContent === 'object') {
+    parsed.result.structuredContent = materializedInner;
   }
   return parsed;
 }
