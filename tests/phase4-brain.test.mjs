@@ -344,6 +344,49 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     }
   });
 
+  it('support Hub request still goes out when the local status probe fails', async () => {
+    const stateDir = path.join(tmpDir, 'support-rt-probe-state');
+    const cfg = loadConfig({
+      env: {
+        PAILA_STATE_DIR: stateDir,
+        PAILA_SUPPORT_HUB_URL: 'https://hub.example.test',
+        PAILA_SUPPORT_TOKEN: 'support_secret_tok',
+      },
+    });
+    const hubCalls = [];
+    const sent = [];
+    const fetchFn = async (url, init = {}) => {
+      if (url.includes('/sendMessage')) {
+        sent.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }) };
+      }
+      if (url === 'https://hub.example.test/api/paila/support') {
+        hubCalls.push(init);
+        return { ok: true, status: 200, json: async () => ({ ok: true, summary: 'Still triaged.' }) };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+    const agyRunner = {
+      checkAvailable: () => { throw new Error('probe exploded'); },
+      runPrompt: async () => ({ ok: false, text: '', summary: '', error: 'unused' }),
+    };
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '1:TG', ownerChatId: '4242' } },
+      { fetchFn, agyRunner }
+    );
+    try {
+      await rt.telegramChannel.handleUpdate({ update_id: 1, message: { chat: { id: 4242 }, text: '/support help' } });
+      assert.equal(hubCalls.length, 1);
+      const hubBody = JSON.parse(hubCalls[0].body);
+      assert.equal(hubBody.localSnapshot.agyInstalled, false);
+      assert.equal(hubBody.localSnapshot.agyLoggedIn, false);
+      assert.equal(JSON.stringify(hubBody).includes('support_secret_tok'), false);
+      assert.equal(sent.at(-1).text, 'Still triaged.');
+    } finally {
+      await rt.telegramChannel.stop();
+    }
+  });
+
   it('CompanionApiServer enforces Bearer auth, handles orders/reply/setup endpoints, and rejects bad payloads', async () => {
     const stateDir = path.join(tmpDir, 'api-state');
     const cfg = loadConfig({

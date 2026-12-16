@@ -212,16 +212,21 @@ export function createBrainRuntime(
     if (!hubUrl || !token) {
       return 'Support Hub is not configured (set PAILA_SUPPORT_HUB_URL and PAILA_SUPPORT_TOKEN).';
     }
-    const agyStatus = await runner.checkAvailable().catch(() => ({ installed: false, loggedIn: false }));
-    const llmStatus = httpAgent.getStatus();
-    const tgStatus = telegramChannel.getStatus();
+    // Best-effort: a failing status probe must never block the Hub request itself.
+    const agyStatus = await Promise.resolve()
+      .then(() => runner.checkAvailable())
+      .catch(() => null);
+    let llmStatus = null;
+    let tgStatus = null;
+    try { llmStatus = httpAgent.getStatus(); } catch { /* ignore */ }
+    try { tgStatus = telegramChannel.getStatus(); } catch { /* ignore */ }
     const localSnapshot = {
       model: process.platform === 'android' ? 'Android-Termux' : process.platform,
       brainOk: true,
-      agyInstalled: Boolean(agyStatus.installed),
-      agyLoggedIn: Boolean(agyStatus.loggedIn),
-      llmConfigured: Boolean(llmStatus.configured),
-      telegramPaired: Boolean(tgStatus.paired),
+      agyInstalled: Boolean(agyStatus?.installed),
+      agyLoggedIn: Boolean(agyStatus?.loggedIn),
+      llmConfigured: Boolean(llmStatus?.configured),
+      telegramPaired: Boolean(tgStatus?.paired),
     };
     try {
       const res = await fetchFn(`${hubUrl}/api/paila/support`, {

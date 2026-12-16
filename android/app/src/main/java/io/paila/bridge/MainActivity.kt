@@ -739,9 +739,13 @@ class MainActivity : Activity() {
             addView(tempTunnelBtn)
         })
 
-        // Automatically run the initial Hub check when entering Support with an empty thread
-        if (supportThread.isEmpty() && !supportCheckBusy) {
-            startHubSupport("")
+        // Automatically run the initial Hub check when entering Support with an empty thread.
+        // Posted so it runs after render() has installed this screen's refresher, and with
+        // autoCheck=true so merely opening Support never starts the remote-access tunnel.
+        column.post {
+            if (screen == Screen.SUPPORT && supportThread.isEmpty() && !supportCheckBusy) {
+                startHubSupport("", autoCheck = true)
+            }
         }
 
         return {
@@ -796,7 +800,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startHubSupport(rawNote: String) {
+    private fun startHubSupport(rawNote: String, autoCheck: Boolean = false) {
         if (supportCheckBusy) return
         val hubUrl = PailaTheme.supportHubUrl(this)
         val token = PailaTheme.supportToken(this)
@@ -806,7 +810,8 @@ class MainActivity : Activity() {
             lastSupportUpdatedAt = System.currentTimeMillis()
         }
         if (token.isBlank()) {
-            val tunnelStarted = SetupCompanionHelper.startSupportTunnel(this)
+            // Remote access needs an explicit tap; the automatic on-open check never opens the tunnel.
+            val tunnelStarted = !autoCheck && SetupCompanionHelper.startSupportTunnel(this)
             supportThread.add(
                 "assistant" to if (tunnelStarted) {
                     tr(
@@ -820,6 +825,7 @@ class MainActivity : Activity() {
                     )
                 }
             )
+            lastSupportUpdatedAt = System.currentTimeMillis()
             refreshCurrentScreen()
             return
         }

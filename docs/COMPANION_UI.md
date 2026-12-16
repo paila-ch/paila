@@ -8,7 +8,7 @@
    - Center hero: `PailaHaloView` + human headline in five states — `LIVE`, `WORKING` (shows running order title, orbiting dot on Night / 3-segment arc on Paper), `WAITING_APPROVAL` (full-screen approval takeover with 64 dp Yes/No buttons), `PAUSED`, and `OFFLINE` (dashed ring + *"Wake up"* button).
    - E-Ink-safe inline **whisper status line** replaces toasts on the Face (fades after 4 s on OLED Night; stays quietly until the next event on Paper E-Ink).
    - Voice-first bottom bar (**🎤 Talk to me** primary button + collapsible **⌨ Type** box) and a merged **Today** list (up to 4 rows) with a paged **All** screen (`Screen.ALL_TODAY`, no E-Ink scrolling).
-   - **Support** pill next to *Say Hi* / pause opens `Screen.SUPPORT`: optional note, **Connect to Support Hub** (`POST <hub>/api/paila/support`, Markdown reply rendered inline) and **Open support tunnel**. Without a token it only opens the tunnel.
+   - **Support** pill next to *Say Hi* / pause opens `Screen.SUPPORT`: an automatic device check runs on open (`POST <hub>/api/paila/support` with `history` + `localSnapshot`), replies render as a Markdown chat thread with **Send to Support** for follow-ups, and a quiet **Allow temporary remote access** button opens the support tunnel only on an explicit tap (the automatic check never does). An active Support thread is pinned as the first Today row.
 2. **4-Step Onboarding Wizard (in PAILA's voice)** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
    - Step 1 *Hello*: pre-filled language & theme, one *"Looks good →"* tap.
    - Step 2 *My senses*: auto-grants runtime permissions on Device Owner; otherwise walks through each permission.
@@ -16,7 +16,7 @@
    - Step 4 *Connect with your phone*: renders a crisp black-on-white QR code (`QrView` + pure-Kotlin `SimpleQrEncoder`) of `https://t.me/<bot>?start=<code>` plus the 6-digit code in 36 sp monospace, polls live, speaks *"We're connected!"* on pairing, and auto-detects `@BotFather` tokens on clipboard when returning from Telegram.
      - *LAN quick setup* (before a bot exists): the app calls `POST /setup/lan-session` on the Companion API, which starts `brain/src/lan-setup-server.mjs` on `0.0.0.0:8781` for 10 minutes behind a 192-bit `?t=` token. The QR then encodes `http://<lan-ip>:8781/setup?t=<token>`, so the bot token is pasted on the personal phone instead of typed on PAILA. `/setup/status` reports the live session as `lanSetup {active,url,expiresAt}`; once Telegram is paired the LAN form refuses to replace the bot (409). Falls back to the plain `@BotFather` QR when no LAN IPv4 is found (the app retries at most every 30 s).
 3. **Everyday Settings + Hidden Developer Drawer**
-   - **Settings**: Look, language, *"Connected to your phone ✓ / Re-pair"*, green checklist of PAILA's access, *"Get help"* (support tunnel), and version footer.
+   - **Settings**: Look, language, *"Connected to your phone ✓ / Re-pair"*, green checklist of PAILA's access (plus *Set up PAILA's Google account*, also offered in wizard Step 3, opening Android's add-account flow for `com.google`), *"Get help"* (support tunnel), and version footer.
    - **Developer Drawer** (`Screen.DEVELOPER`, unlocked by tapping the version footer 7 times, persisted in `dev_unlocked`): MCP endpoint, Bridge/Owner tokens, bootstrap command, Termux launcher, Gemini API key, Support Hub URL + token, `agy` status, Device-Owner Lock-Task, policy apply, and two-tap Device-Owner release.
 
 ## Themes
