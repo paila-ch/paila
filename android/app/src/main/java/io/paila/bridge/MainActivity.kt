@@ -55,6 +55,7 @@ import io.paila.bridge.admin.DeviceOwnerController
 import io.paila.bridge.capabilities.DeviceStatusProvider
 import io.paila.bridge.capabilities.NotificationBridge
 import io.paila.bridge.capabilities.SensorRadioProvider
+import io.paila.bridge.capabilities.SherpaVoiceManager
 import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
 import io.paila.bridge.ui.CompanionSetupStatus
@@ -165,6 +166,10 @@ class MainActivity : Activity() {
     private var orderStepsExpanded = false
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
+    private var voiceSwitchStatus = ""
+    private var sttInstallStatus = ""
+    private var inAppRecordingForReply = false
+    private var voiceUploadInFlight = false
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -252,6 +257,10 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         isActivityStarted = false
+        if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+            PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
+            inAppRecordingForReply = false
+        }
         stopPolling()
         PailaBridgeService.removeStateListener(bridgeStateListener)
         super.onStop()
@@ -387,19 +396,24 @@ class MainActivity : Activity() {
 
         val screenWidthDp = resources.configuration.screenWidthDp
         val maxColPx = if (screenWidthDp >= TABLET_MIN_WIDTH_DP) ui.dp(TABLET_MAX_CONTENT_DP) else LinearLayout.LayoutParams.MATCH_PARENT
+        val stickyHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(20), ui.dp(14), ui.dp(20), ui.dp(10))
+            layoutParams = FrameLayout.LayoutParams(maxColPx, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
+        }
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(28))
             layoutParams = FrameLayout.LayoutParams(maxColPx, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
         }
         refreshCurrentScreen = when (screen) {
-            Screen.WIZARD -> buildWizard(column)
+            Screen.WIZARD -> buildWizard(column, stickyHeader)
             Screen.FACE -> buildFace(column)
-            Screen.ALL_TODAY -> buildAllToday(column)
-            Screen.SUPPORT -> buildSupport(column)
-            Screen.SETTINGS -> buildSettings(column)
-            Screen.DEVELOPER -> buildDeveloper(column)
-            Screen.ORDER_DETAIL -> buildOrderDetail(column)
+            Screen.ALL_TODAY -> buildAllToday(column, stickyHeader)
+            Screen.SUPPORT -> buildSupport(column, stickyHeader)
+            Screen.SETTINGS -> buildSettings(column, stickyHeader)
+            Screen.DEVELOPER -> buildDeveloper(column, stickyHeader)
+            Screen.ORDER_DETAIL -> buildOrderDetail(column, stickyHeader)
         }
 
         val frame = FrameLayout(this).apply {
@@ -411,16 +425,37 @@ class MainActivity : Activity() {
             setBackgroundColor(palette.bg)
             addView(frame)
         }
+        val rootView: View = if (stickyHeader.childCount > 0) {
+            column.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(28))
+            val headerFrame = FrameLayout(this).apply {
+                setBackgroundColor(palette.bg)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                addView(stickyHeader)
+            }
+            val divider = View(this).apply {
+                setBackgroundColor(palette.cardBorder)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(1))
+            }
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(palette.bg)
+                addView(headerFrame)
+                addView(divider)
+                addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            }
+        } else {
+            scroll
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            scroll.setOnApplyWindowInsetsListener { view, insets ->
+            rootView.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
             }
         }
-        setContentView(scroll)
+        setContentView(rootView)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            scroll.requestApplyInsets()
+            rootView.requestApplyInsets()
         }
         window.setBackgroundDrawable(ColorDrawable(palette.bg))
         applySystemBarColors()
@@ -454,6 +489,14 @@ class MainActivity : Activity() {
     }
 
     private fun showScreen(next: Screen) {
+        if (next != screen && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+            PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
+            inAppRecordingForReply = false
+        }
+        if (screen == Screen.SETTINGS && next != Screen.SETTINGS && !SherpaVoiceManager.isBusy()) {
+            voiceSwitchStatus = ""
+            sttInstallStatus = ""
+        }
         screen = next
         render()
         startPolling()
@@ -740,6 +783,10 @@ class MainActivity : Activity() {
             modeChip.update("$mode · $battery")
 
             val approvalTakeover = !snap.paused && snap.pending.isNotEmpty()
+            if ((snap.paused || approvalTakeover) && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+                PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
+                inAppRecordingForReply = false
+            }
             approvalsContainer.visibility = if (approvalTakeover) View.VISIBLE else View.GONE
             hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
@@ -748,6 +795,15 @@ class MainActivity : Activity() {
             val busy = isAnyOrderRunning()
             sendOrderButton.isEnabled = !busy
             sendOrderButton.alpha = if (busy) 0.4f else 1f
+            val recActive = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && !inAppRecordingForReply
+            talkButton.update(
+                if (recActive) tr("⏹  Aufnahme senden", "⏹  Send recording")
+                else tr("🎤  Sprich mit mir", "🎤  Talk to me")
+            )
+            if (talkButton.tag != recActive) {
+                talkButton.tag = recActive
+                ui.stylePill(talkButton, if (recActive) PillStyle.ACCENT else PillStyle.PRIMARY)
+            }
 
             if (approvalTakeover) {
                 renderIfChanged("approvals_takeover", locale.name + "|" + snap.pending.joinToString(",") { it.id }) {
@@ -787,18 +843,16 @@ class MainActivity : Activity() {
                 typeCard.visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
                 typeToggleButton.update(if (typeBoxExpanded) tr("⌨  Schliessen", "⌨  Close") else tr("⌨  Tippen", "⌨  Type"))
                 pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
-                ui.setPillEnabled(talkButton, !snap.paused && state != CompanionState.OFFLINE)
+                ui.setPillEnabled(talkButton, (!snap.paused && state != CompanionState.OFFLINE && !voiceUploadInFlight) || recActive)
 
                 renderToday(todayList, allLink)
             }
         }
     }
 
-    private fun buildSupport(column: LinearLayout): () -> Unit {
+    private fun buildSupport(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
-        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = ui.dp(14)
-        })
+        stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(ui.text(tr("Hilfe & Support", "Help & Support"), 24f, bold = true), ui.blockParams(bottomMarginDp = 6))
         column.addView(
             ui.text(
@@ -975,18 +1029,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun buildAllToday(column: LinearLayout): () -> Unit {
+    private fun buildAllToday(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
         val pageChip = ui.chip("")
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 16)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(back)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
             addView(pageChip)
         }
-        column.addView(topBar)
+        stickyHeader.addView(topBar)
         column.addView(ui.text(tr("Heute — Alles", "Today — All"), 22f, bold = true), ui.blockParams(bottomMarginDp = 12))
 
         val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1229,13 +1283,11 @@ class MainActivity : Activity() {
     // Zone 2 — 4-Step Onboarding Wizard (in PAILA's voice)
     // ---------------------------------------------------------------------------------------
 
-    private fun buildWizard(column: LinearLayout): () -> Unit {
+    private fun buildWizard(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val standalone = wizardOpenedFromSettings && wizardMinStep == WIZARD_STEPS
         if (standalone) {
             val back = ui.pill(tr("← Einstellungen", "← Settings"), PillStyle.SECONDARY) { showScreen(Screen.SETTINGS) }
-            column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = ui.dp(14)
-            })
+            stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         } else {
             column.addView(ui.chip(tr("Schritt $wizardStep von $WIZARD_STEPS", "Step $wizardStep of $WIZARD_STEPS"), palette.accent).apply {
                 layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -1738,11 +1790,9 @@ class MainActivity : Activity() {
     // Zone 3a — Everyday Settings (clean, boss-friendly)
     // ---------------------------------------------------------------------------------------
 
-    private fun buildSettings(column: LinearLayout): () -> Unit {
+    private fun buildSettings(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.FACE) }
-        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = ui.dp(14)
-        })
+        stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(ui.text(tr("Einstellungen", "Settings"), 24f, bold = true), ui.blockParams(bottomMarginDp = 14))
 
         // Look & Language
@@ -1757,6 +1807,74 @@ class MainActivity : Activity() {
                 PailaTheme.setLanguagePreference(this@MainActivity, it)
                 render()
             })
+        })
+
+        // Voice & Speaking Speed
+        val voiceStatusView = ui.text("", 14f, palette.textMuted)
+        val hasNonSherpaEngine = SherpaVoiceManager.hasNonSherpaTtsEngine(this@MainActivity)
+        val voiceOptions = buildList {
+            if (hasNonSherpaEngine) add(PailaTheme.VOICE_SYSTEM to tr("System", "System"))
+            add(PailaTheme.VOICE_KERSTIN to "Kerstin")
+            add(PailaTheme.VOICE_THORSTEN to "Thorsten")
+            add(PailaTheme.VOICE_EVA to "Eva")
+        }
+        val currentVoiceId = SherpaVoiceManager.effectiveVoiceId(this@MainActivity)
+        val speedOptions = listOf(
+            "0.7" to "0.7×",
+            "0.85" to "0.85×",
+            "1.0" to "1.0×",
+            "1.15" to "1.15×",
+            "1.3" to "1.3×"
+        )
+        val currentRate = PailaTheme.ttsRate(this@MainActivity)
+        val selectedSpeedKey = speedOptions.minByOrNull { kotlin.math.abs(it.first.toFloat() - currentRate) }?.first ?: "1.0"
+        val sttStatusView = ui.text("", 14f, palette.textMuted)
+        val futoInstallBtn = ui.pill(
+            tr("Offline-Spracherkennung installieren (FUTO)", "Install offline voice input (FUTO)"),
+            PillStyle.SECONDARY
+        ) {
+            handleFutoInstall()
+        }
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Stimme", "Voice")))
+            addView(ui.choiceRow(voiceOptions, currentVoiceId) { chosen ->
+                handleVoiceSelection(chosen)
+            })
+            addView(voiceStatusView, ui.blockParams(bottomMarginDp = 10))
+            addView(ui.sectionLabel(tr("Sprechtempo", "Speaking speed")))
+            addView(ui.choiceRow(speedOptions, selectedSpeedKey) { chosen ->
+                val newRate = chosen.toFloatOrNull() ?: PailaTheme.DEFAULT_TTS_RATE
+                PailaTheme.setTtsRate(this@MainActivity, newRate)
+                render()
+            })
+            addView(ui.pill(tr("🔊  Stimme testen", "🔊  Test voice"), PillStyle.SECONDARY) {
+                val media = PailaBridgeService.activeMediaProvider
+                if (media == null) {
+                    toast(tr("Stimme startet noch…", "Voice is still starting…"))
+                } else {
+                    val sample = tr(
+                        "Hallo! So klinge ich mit dieser Stimme und diesem Tempo.",
+                        "Hello! This is how I sound with this voice and speaking speed."
+                    )
+                    val res = media.speak(sample, javaLocale())
+                    if (!res.optBoolean("ok")) {
+                        toast(tr("Stimme ist noch nicht bereit — gleich nochmal tippen.", "Voice isn't ready yet — try again in a moment."))
+                    }
+                }
+            }, ui.blockParams(bottomMarginDp = 14))
+            addView(ui.sectionLabel(tr("Spracherkennung", "Voice input")))
+            val sttOptions = listOf(
+                PailaTheme.STT_AUTO to "Auto",
+                PailaTheme.STT_OFFLINE to "Offline",
+                PailaTheme.STT_SYSTEM to "System",
+                PailaTheme.STT_IN_APP to "In-App"
+            )
+            addView(ui.choiceRow(sttOptions, PailaTheme.sttMode(this@MainActivity)) { chosen ->
+                PailaTheme.setSttMode(this@MainActivity, chosen)
+                render()
+            })
+            addView(sttStatusView, ui.blockParams(bottomMarginDp = 8))
+            addView(futoInstallBtn)
         })
 
         // Personal phone pairing
@@ -1858,8 +1976,114 @@ class MainActivity : Activity() {
                     (if (SetupCompanionHelper.hasTtsEngine(this)) yes else no) + "  " + tr("Stimme", "Voice")
                 ).joinToString("\n")
             )
+            val activeVoiceLabel = when (SherpaVoiceManager.effectiveVoiceId(this)) {
+                PailaTheme.VOICE_KERSTIN -> "Kerstin"
+                PailaTheme.VOICE_THORSTEN -> "Thorsten"
+                PailaTheme.VOICE_EVA -> "Eva"
+                else -> tr("System", "System")
+            }
+            val rateLabel = String.format(Locale.US, "%.2f", PailaTheme.ttsRate(this))
+                .trimEnd('0').trimEnd('.') + "×"
+            voiceStatusView.update(
+                if (voiceSwitchStatus.isNotBlank()) {
+                    voiceSwitchStatus
+                } else {
+                    tr("Aktiv: $activeVoiceLabel · Tempo $rateLabel", "Active: $activeVoiceLabel · Speed $rateLabel")
+                }
+            )
+            val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
+            val futoInstalled = SherpaVoiceManager.isFutoVoiceInstalled(this)
+            val sttModeLabel = when (PailaTheme.sttMode(this)) {
+                PailaTheme.STT_OFFLINE -> tr("Offline (Android)", "Offline (Android)")
+                PailaTheme.STT_SYSTEM -> tr("System (Android)", "System (Android)")
+                PailaTheme.STT_IN_APP -> tr("In-App Mikrofon → PAILA", "In-App mic → PAILA")
+                else -> if (hasRecognizer) {
+                    tr("Auto (Android-Spracherkennung)", "Auto (Android speech input)")
+                } else {
+                    tr("Auto (In-App Mikrofon — kein Systemdienst)", "Auto (In-App mic — no system service)")
+                }
+            }
+            sttStatusView.update(
+                if (sttInstallStatus.isNotBlank()) {
+                    sttInstallStatus
+                } else {
+                    sttModeLabel
+                }
+            )
+            futoInstallBtn.visibility = if (futoInstalled) View.GONE else View.VISIBLE
             devOpenBtn.visibility = if (PailaTheme.isDeveloperUnlocked(this)) View.VISIBLE else View.GONE
         }
+    }
+
+    private fun launchInstallConfirmation(confirmIntent: Intent): Boolean {
+        if (isFinishing || isDestroyed) return false
+        return try {
+            startActivity(confirmIntent)
+            true
+        } catch (_: Exception) {
+            toast(tr("Installations-Dialog konnte nicht geöffnet werden.", "Couldn't open install confirmation."))
+            false
+        }
+    }
+
+    private fun handleFutoInstall() {
+        if (SherpaVoiceManager.isBusy()) {
+            toast(tr("Eine Installation läuft bereits…", "An installation is already in progress…"))
+            return
+        }
+        sttInstallStatus = tr("Starte FUTO-Installation…", "Starting FUTO install…")
+        if (screen == Screen.SETTINGS) refreshCurrentScreen()
+        SherpaVoiceManager.installFutoVoiceInputAsync(
+            context = this,
+            onStatus = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    sttInstallStatus = msg
+                    if (screen == Screen.SETTINGS) refreshCurrentScreen()
+                }
+            },
+            onUserConfirmation = { confirmIntent -> launchInstallConfirmation(confirmIntent) },
+            onDone = { ok, msg ->
+                if (!isFinishing && !isDestroyed) {
+                    sttInstallStatus = if (ok) "" else msg
+                    toast(msg)
+                    if (screen == Screen.SETTINGS) render()
+                }
+            }
+        )
+    }
+
+    private fun handleVoiceSelection(chosen: String) {
+        if (SherpaVoiceManager.isBusy()) {
+            toast(tr("Ein Stimmwechsel läuft bereits…", "A voice switch is already in progress…"))
+            return
+        }
+        if (chosen == PailaTheme.VOICE_SYSTEM) {
+            SherpaVoiceManager.switchToSystemVoice(this)
+            voiceSwitchStatus = ""
+            render()
+            return
+        }
+        val voice = SherpaVoiceManager.SherpaVoice.fromId(chosen) ?: return
+        voiceSwitchStatus = tr("Wechsle zu ${voice.displayName}…", "Switching to ${voice.displayName}…")
+        if (screen == Screen.SETTINGS) refreshCurrentScreen()
+        SherpaVoiceManager.switchVoiceAsync(
+            context = this,
+            voice = voice,
+            onStatus = { msg ->
+                if (!isFinishing && !isDestroyed) {
+                    voiceSwitchStatus = msg
+                    if (screen == Screen.SETTINGS) refreshCurrentScreen()
+                }
+            },
+            onUserConfirmation = { confirmIntent -> launchInstallConfirmation(confirmIntent) },
+            onDone = { ok, msg ->
+                if (!isFinishing && !isDestroyed) {
+                    voiceSwitchStatus = if (ok) "" else msg
+                    toast(msg)
+                    if (screen == Screen.SETTINGS) render()
+                }
+            }
+        )
     }
 
     private fun launchGoogleAccountConnect(button: Button? = null) {
@@ -1906,11 +2130,9 @@ class MainActivity : Activity() {
     // Zone 3b — Hidden Developer Drawer (concierge / power user)
     // ---------------------------------------------------------------------------------------
 
-    private fun buildDeveloper(column: LinearLayout): () -> Unit {
+    private fun buildDeveloper(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Einstellungen", "← Settings"), PillStyle.SECONDARY) { showScreen(Screen.SETTINGS) }
-        column.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = ui.dp(14)
-        })
+        stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(ui.text(tr("Entwickler-Bereich", "Developer drawer"), 24f, bold = true), ui.blockParams(bottomMarginDp = 14))
 
         val endpoint = ui.text("", 14f, palette.textPrimary).apply { setTextIsSelectable(true) }
@@ -2240,18 +2462,18 @@ class MainActivity : Activity() {
     // Order Detail & Companion API Helpers
     // ---------------------------------------------------------------------------------------
 
-    private fun buildOrderDetail(column: LinearLayout): () -> Unit {
+    private fun buildOrderDetail(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val headerChip = ui.chip("")
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 12)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(back)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
             addView(headerChip)
         }
-        column.addView(topBar)
+        stickyHeader.addView(topBar)
 
         val titleView = ui.text("", 20f, bold = true)
         val stepsToggle = ui.text("", 13f, palette.textMuted, bold = true).apply {
@@ -2358,11 +2580,13 @@ class MainActivity : Activity() {
                 ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
             renderAttachmentChips(detailAttachmentsRow, detailAttachmentsScroll)
             editBanner.visibility = if (editingLastPrompt) View.VISIBLE else View.GONE
-            val anyRunning = isAnyOrderRunning() || (order != null && isRunningOrderStatus(order.status))
+            val anyRunning = isAnyOrderRunning() || voiceUploadInFlight || (order != null && isRunningOrderStatus(order.status))
             replyButton.isEnabled = !anyRunning
             replyButton.alpha = if (anyRunning) 0.4f else 1f
-            micBtn.isEnabled = !anyRunning
-            micBtn.alpha = if (anyRunning) 0.4f else 1f
+            val replyRecActive = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && inAppRecordingForReply
+            micBtn.isEnabled = !anyRunning || replyRecActive
+            micBtn.alpha = if (anyRunning && !replyRecActive) 0.4f else 1f
+            micBtn.text = if (replyRecActive) "⏹" else "🎤"
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
@@ -2811,15 +3035,34 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun launchVoiceReply() {
+        if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+            toggleInAppVoiceRecording(forReply = true)
+            return
+        }
+        val mode = PailaTheme.sttMode(this)
+        val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
+        if (mode == PailaTheme.STT_IN_APP || (mode == PailaTheme.STT_AUTO && !hasRecognizer)) {
+            toggleInAppVoiceRecording(forReply = true)
+            return
+        }
         val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (locale == UiLocale.DE) "de-DE" else "en-US")
             putExtra(RecognizerIntent.EXTRA_PROMPT, tr("Antwort sprechen…", "Speak your reply…"))
+            if (mode == PailaTheme.STT_OFFLINE) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
         }
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_REPLY)
         } catch (_: Exception) {
-            toast(tr("Spracherkennung nicht verfügbar.", "Voice input unavailable."))
+            if (mode == PailaTheme.STT_AUTO) {
+                toggleInAppVoiceRecording(forReply = true)
+            } else if (mode == PailaTheme.STT_OFFLINE) {
+                toast(tr("Keine Offline-Spracherkennung installiert (siehe Einstellungen).", "No offline speech recognizer installed (see Settings)."))
+            } else {
+                toast(tr("Spracherkennung nicht verfügbar.", "Voice input unavailable."))
+            }
         }
     }
 
@@ -2950,18 +3193,140 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun launchVoiceOrder() {
+        if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+            toggleInAppVoiceRecording(forReply = false)
+            return
+        }
+        val mode = PailaTheme.sttMode(this)
+        val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
+        if (mode == PailaTheme.STT_IN_APP || (mode == PailaTheme.STT_AUTO && !hasRecognizer)) {
+            toggleInAppVoiceRecording(forReply = false)
+            return
+        }
         val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (locale == UiLocale.DE) "de-DE" else "en-US")
             putExtra(RecognizerIntent.EXTRA_PROMPT, tr("Sprich mit PAILA…", "Speak to PAILA…"))
+            if (mode == PailaTheme.STT_OFFLINE) {
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
         }
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_RECOGNITION)
         } catch (_: ActivityNotFoundException) {
-            showWhisper(tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device."))
+            if (mode == PailaTheme.STT_AUTO) {
+                toggleInAppVoiceRecording(forReply = false)
+            } else {
+                showWhisper(
+                    if (mode == PailaTheme.STT_OFFLINE) {
+                        tr("Keine Offline-Spracherkennung installiert — bitte in Einstellungen installieren oder In-App wählen.", "No offline speech recognizer installed — install in Settings or pick In-App.")
+                    } else {
+                        tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device.")
+                    }
+                )
+            }
         } catch (_: Exception) {
-            showWhisper(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
+            if (mode == PailaTheme.STT_AUTO) {
+                toggleInAppVoiceRecording(forReply = false)
+            } else {
+                showWhisper(tr("Spracherkennung konnte nicht gestartet werden.", "Couldn't start voice recognition."))
+            }
         }
+    }
+
+    private fun toggleInAppVoiceRecording(forReply: Boolean) {
+        if (voiceUploadInFlight) {
+            showWhisper(tr("Sprachnachricht wird noch gesendet…", "Voice message is still sending…"))
+            return
+        }
+        val media = PailaBridgeService.activeMediaProvider
+        if (media == null) {
+            showWhisper(tr("Mikrofon startet noch…", "Microphone is still starting…"))
+            return
+        }
+        if (media.isInteractiveRecording()) {
+            val wasReply = inAppRecordingForReply
+            val targetOrderId = selectedOrderId
+            inAppRecordingForReply = false
+            val wavBytes = media.stopInteractiveRecording()
+            refreshCurrentScreen()
+            if (wavBytes == null || wavBytes.isEmpty()) {
+                showWhisper(tr("Aufnahme zu kurz — nichts gesendet.", "Recording too short — nothing sent."))
+                return
+            }
+            if (isAnyOrderRunning()) {
+                toast(tr("PAILA arbeitet noch…", "PAILA is still working…"))
+                return
+            }
+            voiceUploadInFlight = true
+            refreshCurrentScreen()
+            showWhisper(tr("Sende Sprachnachricht an PAILA…", "Sending voice message to PAILA…"))
+            orderApiClient.uploadFileAsync("voice-input.wav", "audio/wav", wavBytes) { uploaded ->
+                if (isFinishing || isDestroyed) {
+                    voiceUploadInFlight = false
+                    return@uploadFileAsync
+                }
+                if (uploaded == null) {
+                    voiceUploadInFlight = false
+                    toast(tr("Sprachnachricht konnte nicht hochgeladen werden.", "Couldn't upload voice message."))
+                    refreshCurrentScreen()
+                    return@uploadFileAsync
+                }
+                val voicePrompt = tr(
+                    "Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.",
+                    "Please listen to this voice message and handle my request directly."
+                )
+                if (wasReply && targetOrderId != null) {
+                    orderApiClient.replyOrderAsync(targetOrderId, voicePrompt, listOf(uploaded)) { updated ->
+                        voiceUploadInFlight = false
+                        if (!isFinishing && !isDestroyed) {
+                            if (updated != null) {
+                                editingLastPrompt = false
+                                upsertCachedOrder(updated)
+                                if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                            } else {
+                                toast(tr("Antwort konnte nicht gesendet werden.", "Couldn't send voice reply."))
+                            }
+                            refreshCurrentScreen()
+                        }
+                    }
+                } else {
+                    orderApiClient.createOrderAsync(voicePrompt, "voice", listOf(uploaded)) { created ->
+                        voiceUploadInFlight = false
+                        if (!isFinishing && !isDestroyed) {
+                            if (created != null) {
+                                brainReachable = true
+                                pendingSubmittedOrderId = created.id
+                                upsertCachedOrder(created)
+                                showWhisper(tr("Sprachnachricht gesendet ✓", "Voice message sent ✓"))
+                                fetchOrders(force = true)
+                            } else {
+                                brainReachable = false
+                                toast(tr("Gehirn nicht erreichbar.", "Brain unreachable."))
+                            }
+                            refreshCurrentScreen()
+                        }
+                    }
+                }
+            }
+            return
+        }
+        if (isAnyOrderRunning()) {
+            showWhisper(tr("PAILA arbeitet noch an der laufenden Anfrage…", "PAILA is still processing the current request…"))
+            return
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), REQUEST_RUNTIME_PERMISSIONS)
+            showWhisper(tr("Bitte Mikrofon-Berechtigung erlauben und nochmal tippen.", "Please allow microphone permission and tap again."))
+            return
+        }
+        if (!media.startInteractiveRecording()) {
+            showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+            return
+        }
+        inAppRecordingForReply = forReply
+        showWhisper(tr("🔴 Aufnahme läuft — nochmal tippen zum Senden.", "🔴 Recording — tap again to send."))
+        refreshCurrentScreen()
     }
 
     private fun saveTelegramToken(input: EditText, saveButton: Button) {

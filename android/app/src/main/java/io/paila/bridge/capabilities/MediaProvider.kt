@@ -28,6 +28,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.speech.tts.TextToSpeech
 import android.util.Size
+import io.paila.bridge.ui.PailaTheme
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -59,30 +60,165 @@ class MediaProvider(private val context: Context) {
     private val ttsLock = Any()
     private val cameraLock = Any()
     private val micLock = Any()
+    private val interactiveMicLock = Any()
+    private val micStateLock = Any()
+    @Volatile private var interactiveRecording = false
+    @Volatile private var micToolBusy = false
+    @Volatile private var interactiveThread: Thread? = null
+    @Volatile private var interactivePcmOut: ByteArrayOutputStream? = null
+    @Volatile private var interactiveSampleRate: Int = 16_000
     @Volatile private var ttsReady = false
     @Volatile private var tts: TextToSpeech? = null
 
     fun initTts() {
         synchronized(ttsLock) {
             if (tts != null) return
-            tts = TextToSpeech(context.applicationContext) { status ->
-                synchronized(ttsLock) {
-                    ttsReady = (status == TextToSpeech.SUCCESS)
-                    if (ttsReady) {
-                        tts?.language = Locale.getDefault()
-                    }
-                }
-            }
+            createTtsLocked(SherpaVoiceManager.preferredEnginePackage(context))
         }
     }
 
+    /** Re-binds the TTS engine (e.g. after switching between System / Kerstin / Thorsten / Eva). */
+    fun reinitTts(enginePackage: String? = SherpaVoiceManager.preferredEnginePackage(context)) {
+        synchronized(ttsLock) {
+            try {
+                tts?.stop()
+                tts?.shutdown()
+            } catch (_: Exception) {
+            }
+            tts = null
+            ttsReady = false
+            createTtsLocked(enginePackage)
+        }
+    }
+
+    private fun createTtsLocked(enginePackage: String?) {
+        var instance: TextToSpeech? = null
+        val listener = TextToSpeech.OnInitListener { status ->
+            synchronized(ttsLock) {
+                val active = tts
+                if (active == null || active !== instance) return@OnInitListener
+                ttsReady = (status == TextToSpeech.SUCCESS)
+                if (ttsReady) {
+                    active.language = Locale.getDefault()
+                }
+            }
+        }
+        instance = if (!enginePackage.isNullOrBlank()) {
+            TextToSpeech(context.applicationContext, listener, enginePackage)
+        } else {
+            TextToSpeech(context.applicationContext, listener)
+        }
+        tts = instance
+    }
+
     fun shutdown() {
+        stopInteractiveRecording()
         synchronized(ttsLock) {
             tts?.stop()
             tts?.shutdown()
             tts = null
             ttsReady = false
         }
+    }
+
+    /**
+     * True while an in-app recording session is open: still capturing, or auto-stopped at
+     * maxDurationSec and waiting for [stopInteractiveRecording] to hand over the captured audio.
+     */
+    fun isInteractiveRecording(): Boolean = interactiveRecording || interactivePcmOut != null
+
+    /**
+     * Starts an in-app 16 kHz mono PCM16 microphone recording session until
+     * [stopInteractiveRecording] is called or [maxDurationSec] elapses.
+     */
+    @SuppressLint("MissingPermission")
+    fun startInteractiveRecording(maxDurationSec: Int = 60, sampleRate: Int = 16_000): Boolean =
+        synchronized(interactiveMicLock) {
+            synchronized(micStateLock) {
+                if (interactiveRecording || interactivePcmOut != null) return true
+                if (micToolBusy) return false
+            }
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                return false
+            }
+            val safeRate = if (sampleRate in listOf(8_000, 16_000, 22_050, 44_100)) sampleRate else 16_000
+            val safeMaxSec = maxDurationSec.coerceIn(5, 120)
+            val minBuf = AudioRecord.getMinBufferSize(safeRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) return false
+            val bufSize = max(minBuf * 2, safeRate * 2 / 4)
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.MIC,
+                    safeRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                )
+            } catch (_: Exception) {
+                return false
+            }
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                return false
+            }
+            val out = ByteArrayOutputStream(safeRate * 2 * 5)
+            synchronized(micStateLock) {
+                if (micToolBusy) {
+                    recorder.release()
+                    return false
+                }
+                interactivePcmOut = out
+                interactiveSampleRate = safeRate
+                interactiveRecording = true
+            }
+            val maxBytes = safeRate * 2 * safeMaxSec
+            val t = Thread({
+                val chunk = ByteArray(4096)
+                var totalBytes = 0
+                try {
+                    recorder.startRecording()
+                    while (interactiveRecording && totalBytes < maxBytes) {
+                        val read = recorder.read(chunk, 0, chunk.size)
+                        if (read > 0) {
+                            synchronized(out) { out.write(chunk, 0, read) }
+                            totalBytes += read
+                        } else if (read < 0) {
+                            break
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    synchronized(micStateLock) { interactiveRecording = false }
+                    try { recorder.stop() } catch (_: Exception) {}
+                    try { recorder.release() } catch (_: Exception) {}
+                }
+            }, "paila-inapp-voice-rec").apply { isDaemon = true }
+            interactiveThread = t
+            t.start()
+            true
+        }
+
+    /** Stops the active in-app recording session and returns the encoded WAV bytes (or null if empty). */
+    fun stopInteractiveRecording(): ByteArray? {
+        val thread: Thread?
+        val out: ByteArrayOutputStream?
+        val rate: Int
+        synchronized(interactiveMicLock) {
+            synchronized(micStateLock) { interactiveRecording = false }
+            thread = interactiveThread
+            out = interactivePcmOut
+            rate = interactiveSampleRate
+            interactiveThread = null
+            interactivePcmOut = null
+        }
+        try {
+            thread?.join(1500)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        val pcm = if (out != null) synchronized(out) { out.toByteArray() } else ByteArray(0)
+        if (pcm.size < 1600) return null
+        return wrapWavPcm16Mono(pcm, rate)
     }
 
     fun getMediaStatus(): JSONObject {
@@ -137,6 +273,8 @@ class MediaProvider(private val context: Context) {
         return JSONObject()
             .put("ok", true)
             .put("ttsReady", ttsReady)
+            .put("ttsRate", roundTwoDecimals(PailaTheme.ttsRate(context)))
+            .put("ttsVoice", SherpaVoiceManager.effectiveVoiceId(context))
             .put("cameraPermission", hasCameraPerm)
             .put("micPermission", hasMicPerm)
             .put("cameras", cameras)
@@ -156,7 +294,7 @@ class MediaProvider(private val context: Context) {
     fun speak(
         text: String,
         locale: Locale? = null,
-        rate: Float = 1.0f,
+        rate: Float? = null,
         pitch: Float = 1.0f,
         speakerphone: Boolean = true,
         volumePct: Int? = null
@@ -174,8 +312,9 @@ class MediaProvider(private val context: Context) {
             }
         }
         val utteranceId = UUID.randomUUID().toString()
-        val safeRate = rate.coerceIn(0.4f, 2.5f)
-        val safePitch = pitch.coerceIn(0.5f, 2.0f)
+        val rawRate = rate ?: PailaTheme.ttsRate(context)
+        val safeRate = (if (rawRate.isFinite()) rawRate else PailaTheme.DEFAULT_TTS_RATE).coerceIn(0.4f, 2.5f)
+        val safePitch = (if (pitch.isFinite()) pitch else 1.0f).coerceIn(0.5f, 2.0f)
         val result = synchronized(ttsLock) {
             val engine = tts
             if (!ttsReady || engine == null) {
@@ -212,8 +351,8 @@ class MediaProvider(private val context: Context) {
         return JSONObject()
             .put("ok", result == TextToSpeech.SUCCESS)
             .put("utteranceId", utteranceId)
-            .put("rate", safeRate.toDouble())
-            .put("pitch", safePitch.toDouble())
+            .put("rate", roundTwoDecimals(safeRate))
+            .put("pitch", roundTwoDecimals(safePitch))
     }
 
     /**
@@ -532,6 +671,13 @@ class MediaProvider(private val context: Context) {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return JSONObject().put("ok", false).put("missingPermission", Manifest.permission.RECORD_AUDIO)
         }
+        synchronized(micStateLock) {
+            if (interactiveRecording) {
+                return JSONObject().put("ok", false).put("error", "Microphone busy with interactive voice recording")
+            }
+            micToolBusy = true
+        }
+        try {
         val safeSec = durationSec.coerceIn(1, 30)
         val safeRate = if (sampleRate in listOf(8_000, 16_000, 22_050, 44_100)) sampleRate else 16_000
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
@@ -603,6 +749,9 @@ class MediaProvider(private val context: Context) {
             .put("mimeType", "audio/wav")
             .put("audioBase64", Base64.getEncoder().encodeToString(wavBytes))
             .put("timestampMs", System.currentTimeMillis())
+        } finally {
+            synchronized(micStateLock) { micToolBusy = false }
+        }
     }
 
     /**
@@ -613,6 +762,13 @@ class MediaProvider(private val context: Context) {
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             return JSONObject().put("ok", false).put("missingPermission", Manifest.permission.RECORD_AUDIO)
         }
+        synchronized(micStateLock) {
+            if (interactiveRecording) {
+                return JSONObject().put("ok", false).put("error", "Microphone busy with interactive voice recording")
+            }
+            micToolBusy = true
+        }
+        try {
         val safeMs = durationMs.coerceIn(100, 2000)
         val rate = 16_000
         val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -672,7 +828,13 @@ class MediaProvider(private val context: Context) {
             .put("isQuiet", rmsDb < -45.0)
             .put("isSpeechLikely", rmsDb >= -35.0)
             .put("timestampMs", System.currentTimeMillis())
+        } finally {
+            synchronized(micStateLock) { micToolBusy = false }
+        }
     }
+
+    private fun roundTwoDecimals(value: Float): Double =
+        (value.toDouble() * 100.0).roundToInt() / 100.0
 
     /**
      * Plays a synthesized tone ("chime", "alert", "ping", or custom freqHz+durationMs)

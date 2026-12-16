@@ -107,19 +107,26 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
 
     /** Single-choice pill selector; the selected option is filled with the accent colour. */
     fun choiceRow(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit): LinearLayout {
+        val compact = options.size >= 4
+        val minChoiceSp = if (compact) 9 else 12
+        val hPad = dp(if (options.size >= 5) 4 else if (compact) 6 else 8)
+        val gapDp = if (options.size >= 5) 4 else if (compact) 6 else 8
         val pills = options.map { (value, label) ->
             pill(label, if (value == selected) PillStyle.ACCENT else PillStyle.SECONDARY) {
                 if (value != selected) onSelect(value)
             }.apply {
                 val maxChoiceSp = if (palette.animate) 16 else 19
+                minWidth = 0
+                minimumWidth = 0
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, maxChoiceSp.toFloat())
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setPadding(hPad, dp(8), hPad, dp(8))
+                isSingleLine = true
                 maxLines = 1
-                setAutoSizeTextTypeUniformWithConfiguration(12, maxChoiceSp, 1, TypedValue.COMPLEX_UNIT_SP)
+                setAutoSizeTextTypeUniformWithConfiguration(minChoiceSp, maxChoiceSp, 1, TypedValue.COMPLEX_UNIT_SP)
                 isSelected = value == selected
             }
         }
-        return row(*pills.toTypedArray(), gapDp = 8)
+        return row(*pills.toTypedArray(), gapDp = gapDp)
     }
 
     fun sectionLabel(value: CharSequence): TextView = text(value, 13f, palette.textMuted, bold = true).apply {

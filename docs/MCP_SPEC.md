@@ -31,9 +31,9 @@ Enforced in native Kotlin code, never in prompts:
 10. `phone.nfc_last` (T0) — Most recently tapped NFC tag UID & technologies.
 11. `phone.ui_dump` (T0) — Bounded semantic UI tree via `AccessibilityService`.
 12. `phone.ui_act` (T1/T2) — Semantic UI actions (`click_text`, `set_text`, `scroll_forward/backward`, `global_back/home/recents`).
-13. `phone.media_status` (T0) — Camera lenses, audio mode/volume, TTS readiness.
+13. `phone.media_status` (T0) — Camera lenses, audio mode/volume, TTS readiness, `ttsVoice` and `ttsRate`.
 14. `phone.camera_snap` (T1) — Camera permission & lens verification only (returns `cameraId`; no image capture yet).
-15. `phone.audio_speak` (T1) — On-device TTS utterance.
+15. `phone.audio_speak` (T1) — On-device TTS utterance; `rate` defaults to the Settings speaking speed (`tts_rate`).
 16. `phone.approvals_list` (T0) — List pending/recent Tier-2 approval requests.
 17. `phone.device_owner_status` (T0) — Inspect Android Enterprise Device Owner provisioning, lock-task readiness, runtime permission grants, and physical `PolicyGate.paused` state.
 18. `phone.kiosk_mode` (T2) — Enable/disable Live-Face Lock-Task mode on a Device-Owner provisioned phone (requires explicit owner approval).

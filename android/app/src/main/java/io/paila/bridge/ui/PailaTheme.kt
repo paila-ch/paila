@@ -68,6 +68,9 @@ data class PailaPalette(
 object PailaTheme {
     const val KEY_THEME = "ui_theme"
     const val KEY_LANG = "ui_lang"
+    const val KEY_TTS_RATE = "tts_rate"
+    const val KEY_TTS_VOICE = "tts_voice"
+    const val KEY_STT_MODE = "stt_mode"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     const val KEY_DEV_UNLOCKED = "dev_unlocked"
     const val KEY_SUPPORT_HUB_URL = "support_hub_url"
@@ -82,8 +85,23 @@ object PailaTheme {
     const val LANG_DE = "de"
     const val LANG_EN = "en"
 
+    const val VOICE_SYSTEM = "system"
+    const val VOICE_KERSTIN = "kerstin"
+    const val VOICE_THORSTEN = "thorsten"
+    const val VOICE_EVA = "eva"
+    const val DEFAULT_TTS_RATE = 1.0f
+    const val MIN_TTS_RATE = 0.5f
+    const val MAX_TTS_RATE = 1.5f
+
+    const val STT_AUTO = "auto"
+    const val STT_OFFLINE = "offline"
+    const val STT_SYSTEM = "system"
+    const val STT_IN_APP = "in_app"
+
     private val THEME_VALUES = setOf(THEME_AUTO, THEME_PAPER, THEME_NIGHT)
     private val LANG_VALUES = setOf(LANG_AUTO, LANG_DE, LANG_EN)
+    private val VOICE_VALUES = setOf(VOICE_SYSTEM, VOICE_KERSTIN, VOICE_THORSTEN, VOICE_EVA)
+    private val STT_VALUES = setOf(STT_AUTO, STT_OFFLINE, STT_SYSTEM, STT_IN_APP)
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
@@ -102,6 +120,35 @@ object PailaTheme {
     fun setLanguagePreference(context: Context, value: String) {
         require(value in LANG_VALUES) { "Unknown language '$value'" }
         prefs(context).edit().putString(KEY_LANG, value).apply()
+    }
+
+    fun ttsRate(context: Context): Float =
+        sanitizeTtsRate(prefs(context).getFloat(KEY_TTS_RATE, DEFAULT_TTS_RATE))
+
+    fun setTtsRate(context: Context, rate: Float) {
+        prefs(context).edit().putFloat(KEY_TTS_RATE, sanitizeTtsRate(rate)).apply()
+    }
+
+    fun sanitizeTtsRate(rate: Float): Float =
+        (if (rate.isFinite()) rate else DEFAULT_TTS_RATE).coerceIn(MIN_TTS_RATE, MAX_TTS_RATE)
+
+    fun hasExplicitTtsVoice(context: Context): Boolean =
+        prefs(context).contains(KEY_TTS_VOICE)
+
+    fun ttsVoice(context: Context): String =
+        prefs(context).getString(KEY_TTS_VOICE, VOICE_SYSTEM)?.takeIf { it in VOICE_VALUES } ?: VOICE_SYSTEM
+
+    fun setTtsVoice(context: Context, value: String) {
+        require(value in VOICE_VALUES) { "Unknown voice '$value'" }
+        prefs(context).edit().putString(KEY_TTS_VOICE, value).apply()
+    }
+
+    fun sttMode(context: Context): String =
+        prefs(context).getString(KEY_STT_MODE, STT_AUTO)?.takeIf { it in STT_VALUES } ?: STT_AUTO
+
+    fun setSttMode(context: Context, value: String) {
+        require(value in STT_VALUES) { "Unknown STT mode '$value'" }
+        prefs(context).edit().putString(KEY_STT_MODE, value).apply()
     }
 
     /** Effective `"paper"` / `"night"` mode, resolving `"auto"` from the device's E-Ink fingerprint. */

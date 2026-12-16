@@ -336,11 +336,15 @@ class PailaBridgeService : Service() {
                     val locTag = args.optNonNullString("locale", "").trim()
                     val loc = if (locTag.isNotEmpty()) java.util.Locale.forLanguageTag(locTag) else null
                     val vol = if (args.has("volumePct") && !args.isNull("volumePct")) args.optInt("volumePct") else null
+                    val rateOverride = if (args.has("rate") && !args.isNull("rate")) {
+                        args.optDouble("rate", Double.NaN).takeIf { it.isFinite() }?.toFloat()
+                    } else null
+                    val pitchVal = args.optDouble("pitch", 1.0).takeIf { it.isFinite() }?.toFloat() ?: 1.0f
                     media.speak(
                         text = args.optNonNullString("text", ""),
                         locale = loc,
-                        rate = args.optDouble("rate", 1.0).toFloat(),
-                        pitch = args.optDouble("pitch", 1.0).toFloat(),
+                        rate = rateOverride,
+                        pitch = pitchVal,
                         speakerphone = args.optBoolean("speakerphone", true),
                         volumePct = vol
                     )
