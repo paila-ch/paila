@@ -59,6 +59,7 @@ fi
 
 # On Termux (Android), best-effort ensure local loopback ADB stays pinned to TCP 5555 on every daemon start.
 if [ -d "/data/data/com.termux/files/usr" ] && command -v adb >/dev/null 2>&1; then
+  export TMPDIR="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
   (
     adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
     if ! adb devices 2>/dev/null | grep -q "127.0.0.1:5555	device$"; then

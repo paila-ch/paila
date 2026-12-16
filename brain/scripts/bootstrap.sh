@@ -349,6 +349,7 @@ configure_paila_adb() {
 #!/data/data/com.termux/files/usr/bin/bash
 set -e
 export HOME="${HOME:-/data/data/com.termux/files/home}"
+export TMPDIR="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
 export PATH="/data/data/com.termux/files/usr/bin:$PATH"
 if ! adb devices 2>/dev/null | grep -q "	device$"; then
   PORT="${PAILA_ADB_PORT:-}"
