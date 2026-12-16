@@ -2645,7 +2645,7 @@ class MainActivity : Activity() {
             order.summary
         }
         val preview = PailaHumanFormatter.stripMarkdownForPreview(fallbackPrompt)
-        if (preview.isNotBlank()) {
+        if (preview.isNotBlank() && !preview.equals(displayTitle, ignoreCase = true)) {
             rowCard.addView(ui.text(preview, 13f, palette.textMuted).apply {
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END

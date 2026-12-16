@@ -294,7 +294,10 @@ object PailaHumanFormatter {
             )
         )
         CompanionState.WORKING -> {
-            val cleanTitle = runningOrderTitle?.let { sanitize(it, 44) }.orEmpty()
+            val cleanTitle = runningOrderTitle
+                ?.let { formatOrderTitle(it, "", locale) }
+                ?.let { sanitize(it, 44) }
+                .orEmpty()
             val head = if (cleanTitle.isNotBlank()) {
                 pick(locale, de = "Ich arbeite an „$cleanTitle“…", en = "Working on “$cleanTitle”…")
             } else {
