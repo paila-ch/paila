@@ -1291,20 +1291,18 @@ class MainActivity : Activity() {
         }
 
         val googleAccountBtn = ui.pill(
-            tr("Eigenes Google-Konto für PAILA erstellen / anmelden", "Create / sign in PAILA's own Google account"),
+            tr("PAILAs Google-Konto verbinden / erstellen", "Connect / create PAILA's Google account"),
             PillStyle.SECONDARY
         ) {
-            if (!SetupCompanionHelper.openAddGoogleAccount(this@MainActivity)) {
-                toast(tr("Google-Kontoeinrichtung konnte nicht geöffnet werden.", "Couldn't open Google account setup."))
-            }
+            launchGoogleAccountConnect()
         }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("PAILAs eigenes Google-Konto (DIY, gratis)", "PAILA's own Google account (DIY, free)")))
             addView(
                 ui.text(
                     tr(
-                        "Erstelle ein eigenes @gmail.com-Konto nur für PAILA (nie dein privates Konto) und hinterlege dein privates Konto als Wiederherstellung.",
-                        "Create a dedicated @gmail.com account just for PAILA (never your personal one) and set your personal email as recovery."
+                        "Erstelle oder wähle ein eigenes @gmail.com-Konto nur für PAILA (nie dein privates Konto) und erteile PAILA vollen Zugriff — alles in einem Schritt.",
+                        "Create or pick a dedicated @gmail.com account just for PAILA (never your personal one) and grant full access — all in one step."
                     ),
                     14f,
                     palette.textMuted
@@ -1657,14 +1655,13 @@ class MainActivity : Activity() {
 
         // Senses summary
         val senseStatus = ui.text("", 15f, palette.textMuted)
+        val googleSettingsBtn = ui.pill(tr("PAILAs Google-Konto verbinden", "Connect PAILA's Google account"), PillStyle.SECONDARY) {
+            launchGoogleAccountConnect()
+        }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("PAILAs Zugänge", "PAILA's access")))
             addView(senseStatus, ui.blockParams(bottomMarginDp = 12))
-            addView(ui.pill(tr("PAILAs Google-Konto einrichten", "Set up PAILA's Google account"), PillStyle.SECONDARY) {
-                if (!SetupCompanionHelper.openAddGoogleAccount(this@MainActivity)) {
-                    toast(tr("Google-Kontoeinrichtung konnte nicht geöffnet werden.", "Couldn't open Google account setup."))
-                }
-            }, ui.blockParams(bottomMarginDp = 8))
+            addView(googleSettingsBtn, ui.blockParams(bottomMarginDp = 8))
             addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) {
                 openWizard(fromSettings = true, step = 1)
             })
@@ -1722,8 +1719,21 @@ class MainActivity : Activity() {
             val yes = "✓"
             val no = "•"
             val missingPerms = deviceOwnerController.missingRuntimePermissions().size
+            val googleLine = if (setup?.googleConnected == true && setup.googleEmail.isNotBlank()) {
+                "$yes  Google: ${setup.googleEmail}"
+            } else {
+                "$no  " + tr("PAILAs Google-Konto", "PAILA's Google account")
+            }
+            googleSettingsBtn.update(
+                if (setup?.googleConnected == true) {
+                    tr("Google-Konto wechseln", "Switch Google account")
+                } else {
+                    tr("PAILAs Google-Konto verbinden", "Connect PAILA's Google account")
+                }
+            )
             senseStatus.update(
                 listOf(
+                    googleLine,
                     (if (isNotificationAccessGranted()) yes else no) + "  " + tr("Benachrichtigungen", "Notifications"),
                     (if (isAccessibilityEnabled()) yes else no) + "  " + tr("Bedienhilfe", "Accessibility helper"),
                     (if (missingPerms == 0) yes else no) + "  " + tr("Telefon, Kamera & Mikrofon", "Phone, camera & mic"),
@@ -1731,6 +1741,20 @@ class MainActivity : Activity() {
                 ).joinToString("\n")
             )
             devOpenBtn.visibility = if (PailaTheme.isDeveloperUnlocked(this)) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun launchGoogleAccountConnect() {
+        orderApiClient.startGoogleAuthAsync { authUrl ->
+            if (isFinishing || isDestroyed) return@startGoogleAuthAsync
+            val opened = if (!authUrl.isNullOrBlank()) {
+                SetupCompanionHelper.openUrl(this, authUrl)
+            } else {
+                SetupCompanionHelper.openAddGoogleAccount(this)
+            }
+            if (!opened) {
+                toast(tr("Google-Kontoeinrichtung konnte nicht geöffnet werden.", "Couldn't open Google account setup."))
+            }
         }
     }
 

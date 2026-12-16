@@ -51,6 +51,15 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
+function sendHtml(res, status, html) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(html);
+}
+
 /**
  * Localhost-only HTTP Companion API for the PAILA Android app.
  */
@@ -64,6 +73,7 @@ export class CompanionApiServer {
   #runnerBackend;
   #telegramChannel;
   #lanSetupServer;
+  #googleAccount;
   #onExecuteOrder;
   #onReplyOrder;
   #server = null;
@@ -78,6 +88,7 @@ export class CompanionApiServer {
     runnerBackend = 'auto',
     telegramChannel = null,
     lanSetupServer = null,
+    googleAccount = null,
     onExecuteOrder = null,
     onReplyOrder = null,
   } = {}) {
@@ -94,6 +105,7 @@ export class CompanionApiServer {
     this.#runnerBackend = String(runnerBackend || 'auto').trim().toLowerCase() || 'auto';
     this.#telegramChannel = telegramChannel;
     this.#lanSetupServer = lanSetupServer;
+    this.#googleAccount = googleAccount;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
   }
@@ -157,6 +169,19 @@ export class CompanionApiServer {
 
     if (method === 'GET' && pathname === '/health') {
       return sendJson(res, 200, { ok: true, service: 'paila-companion-api' });
+    }
+
+    // RFC 8252 loopback OAuth callback from Chrome: authenticated by single-use 192-bit state token.
+    if (method === 'GET' && pathname === '/setup/google/callback') {
+      if (!this.#googleAccount) {
+        return sendHtml(res, 500, '<h1>Google account setup not available</h1>');
+      }
+      const result = await this.#googleAccount.handleCallback({
+        code: parsedUrl.searchParams.get('code') || '',
+        state: parsedUrl.searchParams.get('state') || '',
+        error: parsedUrl.searchParams.get('error') || '',
+      });
+      return sendHtml(res, result.status || (result.ok ? 200 : 400), this.#googleAccount.renderCallbackHtml(result));
     }
 
     if (this.#bridgeToken) {
@@ -241,6 +266,9 @@ export class CompanionApiServer {
       const lanSetup = this.#lanSetupServer
         ? this.#lanSetupServer.getStatus()
         : { active: false, url: '', expiresAt: 0 };
+      const googleAccount = this.#googleAccount
+        ? this.#googleAccount.getStatus()
+        : { connected: false, email: '', name: '', scopes: [], rawScopes: [], connectedAt: '', oauthConfigured: false };
       return sendJson(res, 200, {
         ok: true,
         agy,
@@ -248,7 +276,40 @@ export class CompanionApiServer {
         runner: { backend: this.#runnerBackend, active, ready: active !== 'none' },
         telegram,
         lanSetup,
+        googleAccount,
       });
+    }
+
+    if (method === 'POST' && pathname === '/setup/google/start') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
+      }
+      const redirectUri = `${this.url}/setup/google/callback`;
+      const googleAuth = this.#googleAccount.startAuth({ redirectUri });
+      return sendJson(res, 200, { ok: true, googleAuth });
+    }
+
+    if (method === 'POST' && pathname === '/setup/google/client') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
+      }
+      const body = await readJsonBody(req);
+      if (typeof body.clientId !== 'string' || !body.clientId.trim()) {
+        return sendJson(res, 400, { ok: false, error: 'clientId is required' });
+      }
+      const googleAccount = this.#googleAccount.configureClient({
+        clientId: body.clientId,
+        clientSecret: typeof body.clientSecret === 'string' ? body.clientSecret : '',
+      });
+      return sendJson(res, 200, { ok: true, googleAccount });
+    }
+
+    if (method === 'POST' && pathname === '/setup/google/disconnect') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
+      }
+      const googleAccount = await this.#googleAccount.disconnect();
+      return sendJson(res, 200, { ok: true, googleAccount });
     }
 
     if (method === 'POST' && pathname === '/setup/lan-session') {

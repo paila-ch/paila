@@ -41,7 +41,10 @@ data class CompanionSetupStatus(
     val llmConfigured: Boolean = false,
     val llmProvider: String = "",
     val runnerActive: String = "",
-    val lanSetupUrl: String = ""
+    val lanSetupUrl: String = "",
+    val googleConnected: Boolean = false,
+    val googleEmail: String = "",
+    val googleOauthConfigured: Boolean = false
 )
 
 data class HubSupportResponse(
@@ -154,6 +157,19 @@ class OrderApiClient(
         }
     }
 
+    fun startGoogleAuth(): String? {
+        val res = request("POST", "/setup/google/start", JSONObject()) ?: return null
+        if (res.code !in 200..299) return null
+        return try {
+            val root = JSONObject(res.body.trim())
+            if (!root.optBoolean("ok", true)) return null
+            val authObj = root.optJSONObject("googleAuth") ?: return null
+            optCleanString(authObj, "authUrl").ifBlank { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun listOrdersAsync(limit: Int = 20, callback: (List<PailaOrder>?) -> Unit) {
         runAsync({ listOrders(limit) }, callback)
     }
@@ -184,6 +200,10 @@ class OrderApiClient(
 
     fun startLanSetupSessionAsync(callback: (String?) -> Unit) {
         runAsync({ startLanSetupSession() }, callback)
+    }
+
+    fun startGoogleAuthAsync(callback: (String?) -> Unit) {
+        runAsync({ startGoogleAuth() }, callback)
     }
 
     fun requestHubSupport(
@@ -417,6 +437,7 @@ class OrderApiClient(
             val llmObj = obj.optJSONObject("llm")
             val runnerObj = obj.optJSONObject("runner")
             val lanObj = obj.optJSONObject("lanSetup")
+            val googleObj = obj.optJSONObject("googleAccount")
             CompanionSetupStatus(
                 reachable = obj.optBoolean("reachable", true),
                 agyInstalled = agyObj?.optBoolean("installed", false)
@@ -458,7 +479,16 @@ class OrderApiClient(
                     optCleanString(lanObj, "url")
                 } else {
                     optCleanString(obj, "lanSetupUrl")
-                }
+                },
+                googleConnected = googleObj?.optBoolean("connected", false)
+                    ?: obj.optBoolean("googleConnected", false),
+                googleEmail = if (googleObj != null) {
+                    optCleanString(googleObj, "email")
+                } else {
+                    optCleanString(obj, "googleEmail")
+                },
+                googleOauthConfigured = googleObj?.optBoolean("oauthConfigured", false)
+                    ?: obj.optBoolean("googleOauthConfigured", false)
             )
         } catch (_: Exception) {
             null

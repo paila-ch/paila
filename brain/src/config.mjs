@@ -57,6 +57,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     hubUrl: 'https://hub.gentle-te.ch',
     token: '',
   }),
+  google: Object.freeze({
+    clientId: '',
+    clientSecret: '',
+  }),
   agy: Object.freeze({
     bin: 'agy',
     mode: 'auto',
@@ -275,6 +279,10 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
       ) || DEFAULT_CONFIG.support.hubUrl,
       token: String(env.PAILA_SUPPORT_TOKEN ?? fileCfg.support?.token ?? '').trim(),
     },
+    google: {
+      clientId: String(env.PAILA_GOOGLE_CLIENT_ID ?? fileCfg.google?.clientId ?? '').trim(),
+      clientSecret: String(env.PAILA_GOOGLE_CLIENT_SECRET ?? fileCfg.google?.clientSecret ?? '').trim(),
+    },
     agy: {
       bin: String(env.PAILA_AGY_BIN ?? fileCfg.agy?.bin ?? DEFAULT_CONFIG.agy.bin).trim() || 'agy',
       mode: String(env.PAILA_AGY_MODE ?? fileCfg.agy?.mode ?? DEFAULT_CONFIG.agy.mode).trim() || 'auto',
@@ -330,6 +338,10 @@ export function redactConfig(cfg) {
       ...cfg.support,
       hubUrl: redactUrlCredentials(cfg.support?.hubUrl),
       token: mask(cfg.support?.token),
+    },
+    google: {
+      ...cfg.google,
+      clientSecret: mask(cfg.google?.clientSecret),
     },
   };
 }

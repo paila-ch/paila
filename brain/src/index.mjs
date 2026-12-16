@@ -17,6 +17,7 @@ import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
 import { CompanionApiServer } from './companion-api.mjs';
 import { LanSetupServer } from './lan-setup-server.mjs';
+import { GoogleAccountManager } from './google-account.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -267,6 +268,13 @@ export function createBrainRuntime(
     httpRunner: httpAgent,
   });
 
+  const googleAccount = new GoogleAccountManager({
+    stateDir: cfg.stateDir,
+    clientId: cfg.google?.clientId || '',
+    clientSecret: cfg.google?.clientSecret || '',
+    fetchFn,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -277,6 +285,7 @@ export function createBrainRuntime(
     runnerBackend,
     telegramChannel,
     lanSetupServer,
+    googleAccount,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
   });
@@ -296,6 +305,7 @@ export function createBrainRuntime(
     httpRunner: httpAgent,
     telegramChannel,
     lanSetupServer,
+    googleAccount,
     companionApi,
     executeOrder,
     replyOrder,
