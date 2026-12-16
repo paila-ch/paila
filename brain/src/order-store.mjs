@@ -124,6 +124,44 @@ export class OrderStore {
     return structuredClone(order);
   }
 
+  /**
+   * Replaces the last user message in an order (dropping any trailing assistant reply after it)
+   * and marks the order as running so it can be re-executed cleanly.
+   */
+  editLastUserMessage(id, text) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText) {
+      throw new TypeError('Message text must be non-empty');
+    }
+    let lastUserIdx = -1;
+    for (let i = order.messages.length - 1; i >= 0; i--) {
+      if (order.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const now = Date.now();
+    if (lastUserIdx >= 0) {
+      order.messages = order.messages.slice(0, lastUserIdx);
+    }
+    order.messages.push({ role: 'user', text: cleanText, ts: now });
+    if (lastUserIdx <= 0) {
+      order.prompt = cleanText;
+      order.title = makeTitle(cleanText);
+    }
+    order.status = 'running';
+    order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  hasRunningOrder() {
+    this.load();
+    return this.#orders.some((o) => o.status === 'running' || o.status === 'pending');
+  }
+
   addStep(id, { label, ok = true } = {}) {
     this.load();
     const order = this.#findMutable(id);

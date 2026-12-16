@@ -65,12 +65,40 @@ const BRAIN_META_TOOLS = [
       },
     },
   },
+  {
+    name: 'paila_devops_check',
+    description:
+      'META-INTERFACE: Run PAILA Self-DevOps & Self-Optimization check (hardware, battery, disk/log pruning, local ADB 5555, MCP registration, Google/Telegram, and optional git auto-update).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        applyUpdates: { type: 'boolean', description: 'Fast-forward ~/paila from origin/main if clean and idle (default false)' },
+        pruneArtifacts: { type: 'boolean', description: 'Prune old captures/uploads and rotate large logs (default true)' },
+      },
+    },
+  },
+  {
+    name: 'paila_skills_manage',
+    description:
+      'META-INTERFACE: List, activate, or deactivate PAILA skills and variant packs (everyday, care, home, field, meta).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', description: 'list | toggle | variant (default list)' },
+        skillId: { type: 'string', description: 'Skill ID when action=toggle' },
+        variant: { type: 'string', description: 'Variant name when action=variant (everyday|care|home|field|meta)' },
+        enabled: { type: 'boolean', description: 'true to activate, false to deactivate' },
+      },
+    },
+  },
 ];
 
 const BRAIN_META_ROUTES = new Map([
   ['paila_google_gmail_send', '/tools/google/gmail/send'],
   ['paila_google_api', '/tools/google/api'],
   ['paila_telegram_send', '/tools/telegram/send'],
+  ['paila_devops_check', '/devops/run'],
+  ['paila_skills_manage', '/skills'],
 ]);
 
 /**
@@ -197,17 +225,35 @@ function materializeMcpResponseMedia(parsed, capturesDir) {
 
 async function callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fetchFn }) {
   const toolName = msg.params?.name;
-  const route = BRAIN_META_ROUTES.get(toolName);
+  const args = msg.params?.arguments || {};
+  let route = BRAIN_META_ROUTES.get(toolName);
+  let method = 'POST';
+  let payload = args;
+  if (toolName === 'paila_skills_manage') {
+    const action = String(args.action || 'list').trim().toLowerCase();
+    if (action === 'toggle' && args.skillId) {
+      route = `/skills/${encodeURIComponent(String(args.skillId).trim())}/toggle`;
+      payload = { enabled: Boolean(args.enabled) };
+    } else if (action === 'variant' && args.variant) {
+      route = '/skills/variant';
+      payload = { variant: String(args.variant).trim(), enabled: Boolean(args.enabled) };
+    } else {
+      route = '/skills';
+      method = 'GET';
+      payload = null;
+    }
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
   try {
-    const headers = { 'Content-Type': 'application/json', Accept: 'application/json' };
+    const headers = { Accept: 'application/json' };
+    if (payload !== null) headers['Content-Type'] = 'application/json';
     if (bridgeToken) headers.Authorization = `Bearer ${bridgeToken}`;
     const res = await fetchFn(`${companionUrl}${route}`, {
-      method: 'POST',
+      method,
       headers,
-      body: JSON.stringify(msg.params?.arguments || {}),
+      body: payload !== null ? JSON.stringify(payload) : undefined,
       signal: controller.signal,
     });
     const text = await res.text();

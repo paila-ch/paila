@@ -152,6 +152,22 @@ class OrderApiClient(
         return parseOrderResponse(res.body)
     }
 
+    fun editLastOrder(
+        id: String,
+        text: String,
+        attachments: List<UploadedAttachment> = emptyList()
+    ): PailaOrder? {
+        if (id.isBlank()) return null
+        val encoded = encodePathSegment(id)
+        val body = JSONObject().put("text", text)
+        if (attachments.isNotEmpty()) {
+            body.put("attachments", attachmentsToJson(attachments))
+        }
+        val res = request("POST", "/orders/$encoded/edit-last", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
     fun replyOrder(
         id: String,
         text: String,
@@ -240,6 +256,15 @@ class OrderApiClient(
         callback: (PailaOrder?) -> Unit
     ) {
         runAsync({ createOrder(prompt, source, attachments) }, callback)
+    }
+
+    fun editLastOrderAsync(
+        id: String,
+        text: String,
+        attachments: List<UploadedAttachment> = emptyList(),
+        callback: (PailaOrder?) -> Unit
+    ) {
+        runAsync({ editLastOrder(id, text, attachments) }, callback)
     }
 
     fun replyOrderAsync(

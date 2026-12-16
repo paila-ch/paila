@@ -162,6 +162,7 @@ class MainActivity : Activity() {
     private var attachmentUploadBusy = false
     private var orderStepsExpanded = false
     private var activeReplyInputRef: EditText? = null
+    private var editingLastPrompt = false
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -731,6 +732,9 @@ class MainActivity : Activity() {
             everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             todayCard.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             renderAttachmentChips(faceAttachmentsRow)
+            val busy = isAnyOrderRunning()
+            sendOrderButton.isEnabled = !busy
+            sendOrderButton.alpha = if (busy) 0.4f else 1f
 
             if (approvalTakeover) {
                 renderIfChanged("approvals_takeover", locale.name + "|" + snap.pending.joinToString(",") { it.id }) {
@@ -2314,9 +2318,23 @@ class MainActivity : Activity() {
             addView(replyButton, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
         }
 
+        val editBanner = ui.chip(tr("✎ Letzte Nachricht bearbeiten  ×", "✎ Editing last prompt  ×"), palette.accent).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = ui.blockParams(topMarginDp = 4, bottomMarginDp = 4)
+            setOnClickListener {
+                editingLastPrompt = false
+                replyInput.setText("")
+                refreshCurrentScreen()
+            }
+        }
+
         column.addView(ui.card().apply {
             addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
             addView(activityRow)
+            addView(editBanner)
             addView(detailAttachmentsRow)
             addView(composerRow)
         })
@@ -2325,6 +2343,12 @@ class MainActivity : Activity() {
             val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
                 ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
             renderAttachmentChips(detailAttachmentsRow)
+            editBanner.visibility = if (editingLastPrompt) View.VISIBLE else View.GONE
+            val anyRunning = isAnyOrderRunning() || (order != null && isRunningOrderStatus(order.status))
+            replyButton.isEnabled = !anyRunning
+            replyButton.alpha = if (anyRunning) 0.4f else 1f
+            micBtn.isEnabled = !anyRunning
+            micBtn.alpha = if (anyRunning) 0.4f else 1f
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
@@ -2480,6 +2504,30 @@ class MainActivity : Activity() {
                     ui.blockParams(bottomMarginDp = 4)
                 )
                 bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
+
+                val lastUserIdx = messages.indexOfLast { it.role.equals("user", ignoreCase = true) }
+                if (isUser && index == lastUserIdx && !isRunningOrderStatus(order.status) && !isAnyOrderRunning()) {
+                    val editRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END
+                        layoutParams = ui.blockParams(topMarginDp = 6, bottomMarginDp = 0)
+                    }
+                    val editBtn = ui.chip(tr("✎ Bearbeiten", "✎ Edit")).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
+                        isClickable = true
+                        setOnClickListener {
+                            editingLastPrompt = true
+                            activeReplyInputRef?.let { inp ->
+                                inp.setText(msg.text)
+                                focusInputWithKeyboard(inp)
+                            }
+                            refreshCurrentScreen()
+                        }
+                    }
+                    editRow.addView(editBtn)
+                    bubble.addView(editRow)
+                }
 
                 if (!isUser && msg.text.isNotBlank()) {
                     val actionsRow = LinearLayout(this).apply {
@@ -2730,7 +2778,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isAnyOrderRunning(): Boolean =
+        cachedOrders.any { isRunningOrderStatus(it.status) } ||
+            (selectedOrderDetail?.let { isRunningOrderStatus(it.status) } == true)
+
     private fun submitOrder(rawText: String, source: String, inputToClear: EditText?, sendButton: Button?) {
+        if (isAnyOrderRunning()) {
+            showWhisper(tr("PAILA arbeitet noch an der laufenden Anfrage…", "PAILA is still processing the current request…"))
+            return
+        }
         val text = rawText.trim()
         val attachments = pendingAttachments.toList()
         if (text.isEmpty() && attachments.isEmpty()) {
@@ -2745,6 +2801,7 @@ class MainActivity : Activity() {
                 brainReachable = true
                 inputToClear?.setText("")
                 pendingAttachments.clear()
+                editingLastPrompt = false
                 typeBoxExpanded = false
                 pendingSubmittedOrderId = created.id
                 upsertCachedOrder(created)
@@ -2761,25 +2818,37 @@ class MainActivity : Activity() {
 
     private fun submitOrderReply(input: EditText, replyButton: Button) {
         val id = selectedOrderId ?: return
+        if (isAnyOrderRunning()) {
+            toast(tr("PAILA arbeitet noch — Text bleibt erhalten.", "PAILA is still working — your draft is kept."))
+            return
+        }
         val text = input.text.toString().trim()
         val attachments = pendingAttachments.toList()
         if (text.isEmpty() && attachments.isEmpty()) {
             toast(tr("Bitte zuerst eine Nachricht eingeben.", "Please enter a message first."))
             return
         }
+        val isEdit = editingLastPrompt
         ui.setPillEnabled(replyButton, false)
-        orderApiClient.replyOrderAsync(id, text, attachments) { updated ->
+        val onDone: (PailaOrder?) -> Unit = { updated ->
             ui.setPillEnabled(replyButton, true)
-            if (isFinishing || isDestroyed) return@replyOrderAsync
-            if (updated != null) {
-                input.setText("")
-                pendingAttachments.clear()
-                upsertCachedOrder(updated)
-                if (updated.id == selectedOrderId) selectedOrderDetail = updated
-                refreshCurrentScreen()
-            } else {
-                toast(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
+            if (!isFinishing && !isDestroyed) {
+                if (updated != null) {
+                    input.setText("")
+                    pendingAttachments.clear()
+                    editingLastPrompt = false
+                    upsertCachedOrder(updated)
+                    if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                    refreshCurrentScreen()
+                } else {
+                    toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
+                }
             }
+        }
+        if (isEdit) {
+            orderApiClient.editLastOrderAsync(id, text, attachments, onDone)
+        } else {
+            orderApiClient.replyOrderAsync(id, text, attachments, onDone)
         }
     }
 

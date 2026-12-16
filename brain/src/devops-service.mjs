@@ -1,0 +1,392 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile as nodeExecFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(nodeExecFile);
+
+const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const KEEP_LOG_BYTES = 512 * 1024;
+const MAX_ARTIFACT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_ARTIFACT_DIR_BYTES = 100 * 1024 * 1024;
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * Autonomous on-device Self-DevOps & Self-Optimization Service for PAILA.
+ * Keeps hardware, OS state, local ADB, disk/logs, MCP registration, git repo,
+ * and Android APK clean, up to date, and self-healed.
+ */
+export class PailaDevOpsService {
+  #stateDir;
+  #pailaHome;
+  #repoRoot;
+  #reportFile;
+  #bridgeClient;
+  #orderStore;
+  #googleAccount;
+  #telegramChannel;
+  #agyRunner;
+  #intervalMs;
+  #autoUpdate;
+  #execFn;
+  #fetchFn;
+  #isBusyFn;
+  #timer = null;
+  #running = false;
+  #lastReport = null;
+
+  constructor({
+    stateDir,
+    pailaHome = '',
+    repoRoot = '',
+    bridgeClient = null,
+    orderStore = null,
+    googleAccount = null,
+    telegramChannel = null,
+    agyRunner = null,
+    intervalMs = DEFAULT_INTERVAL_MS,
+    autoUpdate = true,
+    execFn = (cmd, args, opts = {}) => execFileAsync(cmd, args, { timeout: 25_000, maxBuffer: 2 * 1024 * 1024, ...opts }),
+    fetchFn = fetch,
+    isBusyFn = () => false,
+  } = {}) {
+    if (!stateDir) throw new TypeError('stateDir is required');
+    this.#stateDir = stateDir;
+    this.#pailaHome = pailaHome || path.dirname(stateDir);
+    this.#repoRoot = repoRoot || path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+    this.#reportFile = path.join(stateDir, 'devops-report.json');
+    this.#bridgeClient = bridgeClient;
+    this.#orderStore = orderStore;
+    this.#googleAccount = googleAccount;
+    this.#telegramChannel = telegramChannel;
+    this.#agyRunner = agyRunner;
+    this.#intervalMs = Math.max(60_000, Number(intervalMs) || DEFAULT_INTERVAL_MS);
+    this.#autoUpdate = Boolean(autoUpdate);
+    this.#execFn = execFn;
+    this.#fetchFn = fetchFn;
+    this.#isBusyFn = isBusyFn;
+    this.#lastReport = readJsonSafe(this.#reportFile);
+  }
+
+  getStatus() {
+    return {
+      ok: true,
+      autoUpdate: this.#autoUpdate,
+      intervalMs: this.#intervalMs,
+      running: this.#running,
+      lastReport: this.#lastReport,
+    };
+  }
+
+  start() {
+    if (this.#timer) return;
+    this.#timer = setInterval(() => {
+      this.runCheck({ applyUpdates: this.#autoUpdate }).catch(() => {});
+    }, this.#intervalMs);
+    this.#timer.unref?.();
+  }
+
+  stop() {
+    if (this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  async runCheck({ applyUpdates = false, pruneArtifacts = true } = {}) {
+    if (this.#running) {
+      return { ok: true, skipped: true, reason: 'DevOps check already in progress', lastReport: this.#lastReport };
+    }
+    this.#running = true;
+    const startedAt = new Date().toISOString();
+    const actions = [];
+    const warnings = [];
+    const recommendations = [];
+
+    try {
+      // 1. Hardware & Bridge health
+      let bridgeOk = false;
+      let deviceStatus = null;
+      if (this.#bridgeClient) {
+        try {
+          const health = await this.#bridgeClient.health();
+          bridgeOk = Boolean(health?.ok);
+          if (bridgeOk) {
+            deviceStatus = await this.#bridgeClient.callTool('phone.device_status', {}, { source: 'trusted' });
+          }
+        } catch (err) {
+          warnings.push(`Bridge unreachable: ${err?.message || err}`);
+        }
+      }
+      if (deviceStatus?.batteryPct != null && deviceStatus.batteryPct < 20 && !deviceStatus.charging) {
+        warnings.push(`Low battery (${deviceStatus.batteryPct}%, unplugged)`);
+      }
+
+      // 2. Disk hygiene & log rotation
+      let bytesFreed = 0;
+      if (pruneArtifacts) {
+        bytesFreed += this.#pruneDir(path.join(this.#pailaHome, 'captures'));
+        bytesFreed += this.#pruneDir(path.join(this.#pailaHome, 'uploads'));
+        bytesFreed += this.#rotateLog(path.join(this.#pailaHome, 'logs', 'brain.log'));
+        if (bytesFreed > 0) {
+          actions.push(`Freed ${Math.round(bytesFreed / 1024)} KB of old captures/uploads/logs`);
+        }
+      }
+
+      // 3. Order performance & self-optimization metrics
+      const orderMetrics = this.#analyzeOrders();
+      if (orderMetrics.stuckRunning > 0) {
+        warnings.push(`${orderMetrics.stuckRunning} order(s) stuck in running state > 10m`);
+        recommendations.push('Review stuck orders or restart Brain daemon if runner is wedged');
+      }
+      if (orderMetrics.recentTimeoutCount >= 2) {
+        recommendations.push('Multiple recent agy timeouts detected — consider checking network or switching default model');
+      }
+
+      // 4. Verify agy MCP registration & auth
+      let agyStatus = null;
+      if (this.#agyRunner) {
+        try {
+          agyStatus = await this.#agyRunner.checkAvailable();
+          if (!agyStatus.installed) warnings.push('agy CLI not installed');
+          if (!agyStatus.loggedIn) warnings.push('agy CLI not logged in');
+        } catch {
+          // ignore
+        }
+      }
+      const mcpHealed = this.#ensureMcpRegistration();
+      if (mcpHealed) actions.push('Re-registered global paila-phone MCP server in ~/.gemini/config/mcp_config.json');
+
+      // 5. Google & Telegram health
+      const google = this.#googleAccount ? this.#googleAccount.getStatus() : null;
+      const telegram = this.#telegramChannel ? this.#telegramChannel.getStatus() : null;
+      if (google && !google.connected) recommendations.push('Connect PAILA Google account in Settings');
+      if (telegram && !telegram.paired) recommendations.push('Pair Telegram bot in Settings');
+
+      // 6. Software repo update check (and safe fast-forward if idle + applyUpdates)
+      const software = await this.#checkAndUpdateRepo({ applyUpdates });
+      if (software.updated) {
+        actions.push(`Updated PAILA repo ${software.previousCommit} -> ${software.currentCommit}`);
+      }
+      if (software.behind > 0 && !software.updated) {
+        recommendations.push(`PAILA repo is ${software.behind} commit(s) behind origin/main`);
+      }
+
+      // 7. Local Termux self-ADB check (only on Android Termux)
+      const adb = await this.#checkLocalAdb();
+      if (adb.reconnected) {
+        actions.push('Reconnected local loopback ADB on 127.0.0.1:5555');
+      }
+
+      const report = {
+        ok: warnings.length === 0,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        host: {
+          platform: process.platform,
+          arch: process.arch,
+          uptimeSec: Math.round(os.uptime()),
+          freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+          totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
+          load1m: Number(os.loadavg()[0].toFixed(2)),
+        },
+        bridgeOk,
+        batteryPct: deviceStatus?.batteryPct ?? null,
+        charging: deviceStatus?.charging ?? null,
+        agy: agyStatus,
+        googleConnected: Boolean(google?.connected),
+        telegramPaired: Boolean(telegram?.paired),
+        software,
+        adb,
+        orderMetrics,
+        bytesFreed,
+        actions,
+        warnings,
+        recommendations,
+      };
+      this.#lastReport = report;
+      writeJsonAtomic(this.#reportFile, report);
+      return report;
+    } finally {
+      this.#running = false;
+    }
+  }
+
+  #pruneDir(dirPath) {
+    if (!fs.existsSync(dirPath)) return 0;
+    let freed = 0;
+    try {
+      const now = Date.now();
+      const entries = fs.readdirSync(dirPath)
+        .map((name) => {
+          const full = path.join(dirPath, name);
+          try {
+            const st = fs.statSync(full);
+            return st.isFile() ? { full, size: st.size, mtimeMs: st.mtimeMs } : null;
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+      let totalSize = entries.reduce((sum, e) => sum + e.size, 0);
+      for (const item of entries) {
+        const tooOld = (now - item.mtimeMs) > MAX_ARTIFACT_AGE_MS;
+        const overQuota = totalSize > MAX_ARTIFACT_DIR_BYTES;
+        if (tooOld || overQuota) {
+          try {
+            fs.unlinkSync(item.full);
+            freed += item.size;
+            totalSize -= item.size;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return freed;
+  }
+
+  #rotateLog(logPath) {
+    try {
+      if (!fs.existsSync(logPath)) return 0;
+      const st = fs.statSync(logPath);
+      if (st.size <= MAX_LOG_BYTES) return 0;
+      const fd = fs.openSync(logPath, 'r');
+      const tail = Buffer.alloc(KEEP_LOG_BYTES);
+      fs.readSync(fd, tail, 0, KEEP_LOG_BYTES, st.size - KEEP_LOG_BYTES);
+      fs.closeSync(fd);
+      fs.writeFileSync(logPath, tail);
+      return st.size - KEEP_LOG_BYTES;
+    } catch {
+      return 0;
+    }
+  }
+
+  #analyzeOrders() {
+    if (!this.#orderStore) {
+      return { total: 0, done: 0, errors: 0, stuckRunning: 0, recentTimeoutCount: 0 };
+    }
+    const orders = this.#orderStore.listOrders({ limit: 50 });
+    const now = Date.now();
+    let done = 0;
+    let errors = 0;
+    let stuckRunning = 0;
+    let recentTimeoutCount = 0;
+    for (const o of orders) {
+      if (o.status === 'done') done++;
+      if (o.status === 'error') {
+        errors++;
+        if (String(o.summary || '').toLowerCase().includes('timed out')) {
+          recentTimeoutCount++;
+        }
+      }
+      if ((o.status === 'running' || o.status === 'pending') && (now - Number(o.updatedAt || 0)) > 10 * 60 * 1000) {
+        stuckRunning++;
+      }
+    }
+    return { total: orders.length, done, errors, stuckRunning, recentTimeoutCount };
+  }
+
+  #ensureMcpRegistration() {
+    try {
+      const cfgPath = process.env.PAILA_MCP_CONFIG_PATH || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+      const stdioScript = path.join(this.#repoRoot, 'bridge-client', 'src', 'mcp-stdio.mjs');
+      if (!fs.existsSync(stdioScript)) return false;
+      let doc = {};
+      if (fs.existsSync(cfgPath)) {
+        const raw = fs.readFileSync(cfgPath, 'utf8').trim();
+        if (raw) {
+          doc = JSON.parse(raw);
+        }
+      }
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
+      if (doc.mcpServers?.['paila-phone']?.args?.[0] === stdioScript) return false;
+      if (!doc.mcpServers || typeof doc.mcpServers !== 'object') doc.mcpServers = {};
+      doc.mcpServers['paila-phone'] = {
+        command: process.execPath,
+        args: [stdioScript],
+        env: { PAILA_ENV_FILE: path.join(this.#pailaHome, 'paila.env') },
+      };
+      writeJsonAtomic(cfgPath, doc);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async #checkAndUpdateRepo({ applyUpdates }) {
+    const out = { currentCommit: '', behind: 0, updated: false, error: '' };
+    if (!fs.existsSync(path.join(this.#repoRoot, '.git'))) return out;
+    try {
+      const head = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-parse', '--short', 'HEAD']);
+      out.currentCommit = String(head.stdout || '').trim();
+      await this.#execFn('git', ['-C', this.#repoRoot, 'fetch', '--quiet', 'origin', 'main']);
+      const behindRes = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-list', '--count', 'HEAD..origin/main']);
+      out.behind = Number(String(behindRes.stdout || '0').trim()) || 0;
+
+      if (applyUpdates && out.behind > 0 && !this.#isBusyFn()) {
+        const prev = out.currentCommit;
+        await this.#execFn('git', ['-C', this.#repoRoot, 'pull', '--ff-only', 'origin', 'main']);
+        if (fs.existsSync('/data/data/com.termux/files/usr/bin/termux-fix-shebang')) {
+          await this.#execFn('termux-fix-shebang', [
+            path.join(this.#repoRoot, 'brain/scripts/run-brain.sh'),
+            path.join(this.#repoRoot, 'brain/scripts/bootstrap.sh'),
+          ]).catch(() => {});
+        }
+        const nextHead = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-parse', '--short', 'HEAD']);
+        out.previousCommit = prev;
+        out.currentCommit = String(nextHead.stdout || '').trim();
+        out.behind = 0;
+        out.updated = out.currentCommit !== prev;
+      }
+    } catch (err) {
+      out.error = err?.message || String(err);
+    }
+    return out;
+  }
+
+  async #checkLocalAdb() {
+    const res = { available: false, connected5555: false, reconnected: false };
+    if (!fs.existsSync('/data/data/com.termux/files/usr/bin/adb')) return res;
+    res.available = true;
+    const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
+    try {
+      const list = await this.#execFn('adb', ['devices'], { env });
+      if (String(list.stdout || '').includes('127.0.0.1:5555\tdevice')) {
+        res.connected5555 = true;
+        return res;
+      }
+      await this.#execFn('adb', ['connect', '127.0.0.1:5555'], { env }).catch(() => {});
+      const list2 = await this.#execFn('adb', ['devices'], { env });
+      if (String(list2.stdout || '').includes('127.0.0.1:5555\tdevice')) {
+        res.connected5555 = true;
+        res.reconnected = true;
+      }
+    } catch {
+      // ignore
+    }
+    return res;
+  }
+}

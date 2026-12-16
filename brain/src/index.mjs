@@ -18,6 +18,8 @@ import { TelegramChannel } from './telegram-channel.mjs';
 import { CompanionApiServer } from './companion-api.mjs';
 import { LanSetupServer } from './lan-setup-server.mjs';
 import { GoogleAccountManager } from './google-account.mjs';
+import { PailaDevOpsService } from './devops-service.mjs';
+import { PailaSkillManager } from './skill-manager.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -139,11 +141,15 @@ export function createBrainRuntime(
     return runner;
   }
 
+  let inFlightOrderId = null;
+  const isOrderBusy = () => Boolean(inFlightOrderId);
+
   async function runOrderTurn(orderId, promptText, source) {
     const current = orderStore.getOrder(orderId);
     if (!current) {
       throw new Error(`Order not found: ${orderId}`);
     }
+    inFlightOrderId = orderId;
     orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
     let effectivePrompt = promptText;
@@ -167,6 +173,10 @@ export function createBrainRuntime(
         conversationId: current.conversationId,
         error: err?.message || String(err),
       };
+    } finally {
+      if (inFlightOrderId === orderId) {
+        inFlightOrderId = null;
+      }
     }
 
     const replyText = String(res.text || res.summary || res.error || '').trim();
@@ -284,6 +294,23 @@ export function createBrainRuntime(
     fetchFn,
   });
 
+  const skillManager = new PailaSkillManager({
+    stateDir: cfg.stateDir,
+  });
+
+  const devopsService = new PailaDevOpsService({
+    stateDir: cfg.stateDir,
+    bridgeClient,
+    orderStore,
+    googleAccount,
+    telegramChannel,
+    agyRunner: runner,
+    intervalMs: Number(process.env.PAILA_DEVOPS_INTERVAL_MS || 30 * 60 * 1000),
+    autoUpdate: String(process.env.PAILA_DEVOPS_AUTO_UPDATE || 'true').toLowerCase() !== 'false',
+    fetchFn,
+    isBusyFn: isOrderBusy,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -295,8 +322,12 @@ export function createBrainRuntime(
     telegramChannel,
     lanSetupServer,
     googleAccount,
+    devopsService,
+    skillManager,
+    isOrderBusy,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
+    onEditLastOrder: (order, text) => replyOrder(order, text),
   });
 
   return {
@@ -313,6 +344,8 @@ export function createBrainRuntime(
     agyRunner: runner,
     httpRunner: httpAgent,
     telegramChannel,
+    devopsService,
+    skillManager,
     lanSetupServer,
     googleAccount,
     companionApi,
@@ -420,6 +453,7 @@ async function main() {
       stopping = true;
       clearInterval(keepAlive);
       runtime.heartbeat.stop();
+      runtime.devopsService.stop();
       await runtime.telegramChannel.stop();
       await runtime.lanSetupServer.stop();
       await runtime.companionApi.stop();
@@ -429,6 +463,8 @@ async function main() {
     process.on('SIGTERM', shutdown);
     const apiInfo = await runtime.companionApi.start();
     console.log(`[paila-brain] companion api listening on ${apiInfo.url}`);
+    runtime.devopsService.start();
+    console.log('[paila-brain] self-devops service started');
     if (runtime.telegramChannel.getStatus().configured) {
       runtime.telegramChannel.start({
         onError: (err) => console.error(`[paila-brain] telegram error: ${err.message}`),

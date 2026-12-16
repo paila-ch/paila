@@ -82,8 +82,12 @@ export class CompanionApiServer {
   #telegramChannel;
   #lanSetupServer;
   #googleAccount;
+  #devopsService;
+  #skillManager;
+  #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
+  #onEditLastOrder;
   #server = null;
 
   constructor({
@@ -97,8 +101,12 @@ export class CompanionApiServer {
     telegramChannel = null,
     lanSetupServer = null,
     googleAccount = null,
+    devopsService = null,
+    skillManager = null,
+    isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
+    onEditLastOrder = null,
   } = {}) {
     const cleanHost = String(host || '127.0.0.1').trim();
     if (!LOOPBACK_HOSTS.has(cleanHost)) {
@@ -114,8 +122,12 @@ export class CompanionApiServer {
     this.#telegramChannel = telegramChannel;
     this.#lanSetupServer = lanSetupServer;
     this.#googleAccount = googleAccount;
+    this.#devopsService = devopsService;
+    this.#skillManager = skillManager;
+    this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
+    this.#onEditLastOrder = onEditLastOrder;
   }
 
   get host() {
@@ -246,6 +258,9 @@ export class CompanionApiServer {
     }
 
     if (method === 'POST' && pathname === '/orders') {
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
       const body = await readJsonBody(req);
       const attachments = Array.isArray(body.attachments)
         ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
@@ -271,6 +286,9 @@ export class CompanionApiServer {
 
     const replyMatch = pathname.match(/^\/orders\/([^/]+)\/reply$/);
     if (method === 'POST' && replyMatch) {
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
       const id = this.#decodeParam(replyMatch[1]);
       const existing = this.#orderStore?.getOrder(id);
       if (!existing) {
@@ -290,6 +308,33 @@ export class CompanionApiServer {
       const text = `${baseText || 'Please inspect the attached file(s).'}${attachNote}`;
       const updated = this.#orderStore.appendMessage(id, { role: 'user', text });
       this.#dispatchAsync(() => this.#onReplyOrder?.(updated, text));
+      return sendJson(res, 202, { ok: true, order: updated });
+    }
+
+    const editMatch = pathname.match(/^\/orders\/([^/]+)\/edit-last$/);
+    if (method === 'POST' && editMatch) {
+      if (this.#isOrderBusy?.()) {
+        return sendJson(res, 409, { ok: false, error: 'PAILA is still processing the current request. Please wait.' });
+      }
+      const id = this.#decodeParam(editMatch[1]);
+      const existing = this.#orderStore?.getOrder(id);
+      if (!existing) {
+        return sendJson(res, 404, { ok: false, error: 'Order not found' });
+      }
+      const body = await readJsonBody(req);
+      const attachments = Array.isArray(body.attachments)
+        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
+        : [];
+      const baseText = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!baseText && attachments.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'text is required' });
+      }
+      const attachNote = attachments.length > 0
+        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
+        : '';
+      const text = `${baseText || 'Please inspect the attached file(s).'}${attachNote}`;
+      const updated = this.#orderStore.editLastUserMessage(id, text);
+      this.#dispatchAsync(() => (this.#onEditLastOrder || this.#onReplyOrder)?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });
     }
 
@@ -491,6 +536,52 @@ export class CompanionApiServer {
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: err?.message || 'Telegram send failed' });
       }
+    }
+
+    if (method === 'GET' && pathname === '/devops/status') {
+      if (!this.#devopsService) {
+        return sendJson(res, 500, { ok: false, error: 'DevOps service not available' });
+      }
+      return sendJson(res, 200, this.#devopsService.getStatus());
+    }
+
+    if (method === 'POST' && pathname === '/devops/run') {
+      if (!this.#devopsService) {
+        return sendJson(res, 500, { ok: false, error: 'DevOps service not available' });
+      }
+      const body = await readJsonBody(req);
+      const report = await this.#devopsService.runCheck({
+        applyUpdates: Boolean(body.applyUpdates),
+        pruneArtifacts: body.pruneArtifacts !== false,
+      });
+      return sendJson(res, 200, report);
+    }
+
+    if (method === 'GET' && pathname === '/skills') {
+      if (!this.#skillManager) {
+        return sendJson(res, 500, { ok: false, error: 'Skill manager not available' });
+      }
+      return sendJson(res, 200, { ok: true, skills: this.#skillManager.listSkills() });
+    }
+
+    if (method === 'POST' && pathname === '/skills/variant') {
+      if (!this.#skillManager) {
+        return sendJson(res, 500, { ok: false, error: 'Skill manager not available' });
+      }
+      const body = await readJsonBody(req);
+      const result = this.#skillManager.setVariantEnabled(body.variant, Boolean(body.enabled));
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    const skillToggleMatch = pathname.match(/^\/skills\/([^/]+)\/toggle$/);
+    if (method === 'POST' && skillToggleMatch) {
+      if (!this.#skillManager) {
+        return sendJson(res, 500, { ok: false, error: 'Skill manager not available' });
+      }
+      const skillId = this.#decodeParam(skillToggleMatch[1]);
+      const body = await readJsonBody(req);
+      const result = this.#skillManager.setSkillEnabled(skillId, Boolean(body.enabled));
+      return sendJson(res, result.ok ? 200 : 400, result);
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });
