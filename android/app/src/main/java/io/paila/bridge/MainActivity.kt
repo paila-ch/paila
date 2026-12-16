@@ -148,6 +148,7 @@ class MainActivity : Activity() {
     private var orderPollInFlight = false
     private var setupPollInFlight = false
     private var lanSetupStartInFlight = false
+    private var googleAuthInFlight = false
     private var cachedLanSetupUrl: String = ""
     private var lanSetupLastAttemptMs = 0L
 
@@ -1290,11 +1291,15 @@ class MainActivity : Activity() {
             addView(keySaveBtn)
         }
 
-        val googleAccountBtn = ui.pill(
+        val googleStatusView = ui.text("", 14f, palette.live, bold = true).apply {
+            visibility = View.GONE
+        }
+        lateinit var googleAccountBtn: Button
+        googleAccountBtn = ui.pill(
             tr("PAILAs Google-Konto verbinden / erstellen", "Connect / create PAILA's Google account"),
             PillStyle.SECONDARY
         ) {
-            launchGoogleAccountConnect()
+            launchGoogleAccountConnect(googleAccountBtn)
         }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("PAILAs eigenes Google-Konto (DIY, gratis)", "PAILA's own Google account (DIY, free)")))
@@ -1309,6 +1314,7 @@ class MainActivity : Activity() {
                 ),
                 ui.blockParams(bottomMarginDp = 10)
             )
+            addView(googleStatusView, ui.blockParams(bottomMarginDp = 8))
             addView(googleAccountBtn)
         })
 
@@ -1356,6 +1362,14 @@ class MainActivity : Activity() {
                 }
             }
             keyBox.visibility = if (wizardKeyInputVisible) View.VISIBLE else View.GONE
+            if (setup?.googleConnected == true && setup.googleEmail.isNotBlank()) {
+                googleStatusView.visibility = View.VISIBLE
+                googleStatusView.update("✓  Google: ${setup.googleEmail}")
+                googleAccountBtn.update(tr("Google-Konto wechseln", "Switch Google account"))
+            } else {
+                googleStatusView.visibility = View.GONE
+                googleAccountBtn.update(tr("PAILAs Google-Konto verbinden / erstellen", "Connect / create PAILA's Google account"))
+            }
         }
     }
 
@@ -1655,8 +1669,9 @@ class MainActivity : Activity() {
 
         // Senses summary
         val senseStatus = ui.text("", 15f, palette.textMuted)
-        val googleSettingsBtn = ui.pill(tr("PAILAs Google-Konto verbinden", "Connect PAILA's Google account"), PillStyle.SECONDARY) {
-            launchGoogleAccountConnect()
+        lateinit var googleSettingsBtn: Button
+        googleSettingsBtn = ui.pill(tr("PAILAs Google-Konto verbinden", "Connect PAILA's Google account"), PillStyle.SECONDARY) {
+            launchGoogleAccountConnect(googleSettingsBtn)
         }
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("PAILAs Zugänge", "PAILA's access")))
@@ -1744,8 +1759,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchGoogleAccountConnect() {
+    private fun launchGoogleAccountConnect(button: Button? = null) {
+        if (googleAuthInFlight) return
+        googleAuthInFlight = true
+        button?.let { ui.setPillEnabled(it, false) }
         orderApiClient.startGoogleAuthAsync { authUrl ->
+            googleAuthInFlight = false
+            button?.let { ui.setPillEnabled(it, true) }
             if (isFinishing || isDestroyed) return@startGoogleAuthAsync
             val opened = if (!authUrl.isNullOrBlank()) {
                 SetupCompanionHelper.openUrl(this, authUrl)

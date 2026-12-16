@@ -73,11 +73,17 @@ object SetupCompanionHelper {
     }
 
     fun openUrl(context: Context, url: String): Boolean = try {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val uri = Uri.parse(url.trim())
+        val scheme = uri.scheme?.lowercase()
+        if ((scheme != "http" && scheme != "https") || uri.host.isNullOrBlank()) {
+            false
+        } else {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+            true
         }
-        context.startActivity(intent)
-        true
     } catch (_: Exception) {
         false
     }

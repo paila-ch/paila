@@ -22,6 +22,24 @@ const GOOGLE_REVOKE_ENDPOINT = 'https://oauth2.googleapis.com/revoke';
 const STATE_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING_STATES = 8;
 const TOKEN_REFRESH_MARGIN_MS = 60 * 1000;
+const OAUTH_HTTP_TIMEOUT_MS = 15_000;
+
+function validateRedirectUri(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) {
+    throw new TypeError('redirectUri is required');
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new TypeError('redirectUri must be a valid HTTP(S) URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new TypeError('redirectUri must use http: or https:');
+  }
+  return clean;
+}
 
 function base64Url(buf) {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -85,11 +103,13 @@ export class GoogleAccountManager {
   #stateDir;
   #accountFile;
   #clientFile;
-  #envClientId;
-  #envClientSecret;
+  #clientId;
+  #clientSecret;
   #fetchFn;
   #nowFn;
   #pending = new Map();
+  #accountGeneration = 0;
+  #refreshInFlight = null;
 
   constructor({
     stateDir,
@@ -104,8 +124,8 @@ export class GoogleAccountManager {
     this.#stateDir = stateDir;
     this.#accountFile = path.join(stateDir, 'google-account.json');
     this.#clientFile = path.join(stateDir, 'google-oauth-client.json');
-    this.#envClientId = String(clientId || '').trim();
-    this.#envClientSecret = String(clientSecret || '').trim();
+    this.#clientId = String(clientId || '').trim();
+    this.#clientSecret = String(clientSecret || '').trim();
     this.#fetchFn = fetchFn;
     this.#nowFn = nowFn;
   }
@@ -119,13 +139,16 @@ export class GoogleAccountManager {
   }
 
   #getClientConfig() {
-    if (this.#envClientId) {
-      return { clientId: this.#envClientId, clientSecret: this.#envClientSecret };
+    if (this.#clientId) {
+      return { clientId: this.#clientId, clientSecret: this.#clientSecret };
     }
     const stored = readJsonSafe(this.#clientFile);
+    const src = (stored?.installed && typeof stored.installed === 'object' ? stored.installed : null)
+      || (stored?.web && typeof stored.web === 'object' ? stored.web : null)
+      || stored;
     return {
-      clientId: String(stored?.clientId || stored?.client_id || '').trim(),
-      clientSecret: String(stored?.clientSecret || stored?.client_secret || '').trim(),
+      clientId: String(src?.clientId || src?.client_id || '').trim(),
+      clientSecret: String(src?.clientSecret || src?.client_secret || '').trim(),
     };
   }
 
@@ -140,6 +163,8 @@ export class GoogleAccountManager {
       clientSecret: cleanSecret,
       updatedAt: new Date(this.#nowFn()).toISOString(),
     });
+    this.#clientId = cleanId;
+    this.#clientSecret = cleanSecret;
     return this.getStatus();
   }
 
@@ -159,17 +184,19 @@ export class GoogleAccountManager {
     };
   }
 
-  #pruneExpiredPending() {
+  #pruneExpiredPending({ evictForNew = false } = {}) {
     const now = this.#nowFn();
     for (const [key, entry] of this.#pending.entries()) {
       if (entry.expiresAt <= now) {
         this.#pending.delete(key);
       }
     }
-    while (this.#pending.size >= MAX_PENDING_STATES) {
-      const oldestKey = this.#pending.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.#pending.delete(oldestKey);
+    if (evictForNew) {
+      while (this.#pending.size >= MAX_PENDING_STATES) {
+        const oldestKey = this.#pending.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.#pending.delete(oldestKey);
+      }
     }
   }
 
@@ -188,16 +215,16 @@ export class GoogleAccountManager {
         expiresAt: 0,
       };
     }
-    const cleanRedirect = String(redirectUri || '').trim();
-    if (!cleanRedirect) {
-      throw new TypeError('redirectUri is required');
-    }
+    const cleanRedirect = validateRedirectUri(redirectUri);
 
-    this.#pruneExpiredPending();
+    this.#pruneExpiredPending({ evictForNew: true });
     const state = crypto.randomBytes(24).toString('hex');
     const { verifier, challenge } = createPkcePair();
     const expiresAt = this.#nowFn() + STATE_TTL_MS;
-    const scopeList = Array.isArray(scopes) && scopes.length > 0 ? scopes : [...GOOGLE_FULL_SCOPES];
+    const normalizedScopes = Array.isArray(scopes)
+      ? scopes.map((s) => String(s || '').trim()).filter(Boolean)
+      : [];
+    const scopeList = normalizedScopes.length > 0 ? normalizedScopes : [...GOOGLE_FULL_SCOPES];
 
     this.#pending.set(state, {
       verifier,
@@ -229,13 +256,10 @@ export class GoogleAccountManager {
   }
 
   async handleCallback({ code = '', state = '', error = '' } = {}) {
-    if (error) {
-      return { ok: false, status: 400, error: `Google authorization cancelled: ${String(error)}` };
-    }
     const cleanState = String(state || '').trim();
     const cleanCode = String(code || '').trim();
-    if (!cleanState || !cleanCode) {
-      return { ok: false, status: 400, error: 'Missing authorization code or state' };
+    if (!cleanState) {
+      return { ok: false, status: 400, error: 'Missing authorization state' };
     }
 
     this.#pruneExpiredPending();
@@ -243,8 +267,15 @@ export class GoogleAccountManager {
     if (!pending) {
       return { ok: false, status: 400, error: 'Authorization link expired or already used. Please try again from PAILA.' };
     }
-    // Single-use: consume immediately before network calls.
+    // Single-use: consume immediately before network calls or error exit.
     this.#pending.delete(cleanState);
+
+    if (error) {
+      return { ok: false, status: 400, error: `Google authorization cancelled: ${String(error).slice(0, 200)}` };
+    }
+    if (!cleanCode) {
+      return { ok: false, status: 400, error: 'Missing authorization code' };
+    }
 
     const { clientId, clientSecret } = this.#getClientConfig();
     if (!clientId) {
@@ -262,21 +293,33 @@ export class GoogleAccountManager {
       body.set('client_secret', clientSecret);
     }
 
-    const tokenRes = await this.#fetchFn(GOOGLE_TOKEN_ENDPOINT, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: body.toString(),
-    });
+    let tokenRes;
+    try {
+      tokenRes = await this.#fetchFn(GOOGLE_TOKEN_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: body.toString(),
+        signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+      });
+    } catch (err) {
+      return { ok: false, status: 502, error: `Google token exchange failed: ${err?.message || 'network error'}` };
+    }
     const tokenJson = await tokenRes.json().catch(() => ({}));
     if (!tokenRes.ok || !tokenJson?.access_token) {
       const msg = tokenJson?.error_description || tokenJson?.error || `Token exchange HTTP ${tokenRes.status}`;
       return { ok: false, status: 502, error: String(msg) };
     }
 
-    const userRes = await this.#fetchFn(GOOGLE_USERINFO_ENDPOINT, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${tokenJson.access_token}`, Accept: 'application/json' },
-    });
+    let userRes;
+    try {
+      userRes = await this.#fetchFn(GOOGLE_USERINFO_ENDPOINT, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${tokenJson.access_token}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+      });
+    } catch (err) {
+      return { ok: false, status: 502, error: `Google userinfo request failed: ${err?.message || 'network error'}` };
+    }
     const userJson = await userRes.json().catch(() => ({}));
     const email = String(userJson?.email || '').trim();
     if (!userRes.ok || !email) {
@@ -290,7 +333,8 @@ export class GoogleAccountManager {
     const grantedScopes = typeof tokenJson.scope === 'string' && tokenJson.scope.trim()
       ? tokenJson.scope.trim().split(/\s+/)
       : pending.scopes;
-    const expiresInSec = Number(tokenJson.expires_in) || 3600;
+    const rawExpires = Number(tokenJson.expires_in);
+    const expiresInSec = Number.isFinite(rawExpires) && rawExpires > 0 ? rawExpires : 3600;
     const now = this.#nowFn();
 
     const record = {
@@ -303,6 +347,8 @@ export class GoogleAccountManager {
       expiresAt: now + expiresInSec * 1000,
       connectedAt: new Date(now).toISOString(),
     };
+    this.#accountGeneration++;
+    this.#refreshInFlight = null;
     writeJsonAtomic(this.#accountFile, record);
 
     return {
@@ -321,9 +367,27 @@ export class GoogleAccountManager {
       return String(account.accessToken);
     }
     if (!account.refreshToken) {
-      return String(account.accessToken || '');
+      if (account.accessToken && Number(account.expiresAt || 0) > now) {
+        return String(account.accessToken);
+      }
+      throw new Error('Google access token expired and no refresh token is available');
     }
 
+    if (this.#refreshInFlight) {
+      return this.#refreshInFlight;
+    }
+
+    const gen = this.#accountGeneration;
+    const refreshPromise = this.#refreshAccessToken(account, gen).finally(() => {
+      if (this.#refreshInFlight === refreshPromise) {
+        this.#refreshInFlight = null;
+      }
+    });
+    this.#refreshInFlight = refreshPromise;
+    return refreshPromise;
+  }
+
+  async #refreshAccessToken(account, gen) {
     const { clientId, clientSecret } = this.#getClientConfig();
     if (!clientId) {
       throw new Error('Google OAuth client is not configured');
@@ -342,6 +406,7 @@ export class GoogleAccountManager {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body: body.toString(),
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok || !json?.access_token) {
@@ -349,10 +414,18 @@ export class GoogleAccountManager {
       throw new Error(`Google token refresh failed: ${msg}`);
     }
 
-    const expiresInSec = Number(json.expires_in) || 3600;
+    if (gen !== this.#accountGeneration) {
+      const current = readJsonSafe(this.#accountFile);
+      return current?.accessToken ? String(current.accessToken) : '';
+    }
+
+    const now = this.#nowFn();
+    const rawExpires = Number(json.expires_in);
+    const expiresInSec = Number.isFinite(rawExpires) && rawExpires > 0 ? rawExpires : 3600;
     const updated = {
       ...account,
       accessToken: String(json.access_token),
+      refreshToken: String(json.refresh_token || account.refreshToken || '').trim(),
       expiresAt: now + expiresInSec * 1000,
       updatedAt: new Date(now).toISOString(),
     };
@@ -361,7 +434,10 @@ export class GoogleAccountManager {
   }
 
   async disconnect() {
+    this.#accountGeneration++;
+    this.#refreshInFlight = null;
     const account = readJsonSafe(this.#accountFile);
+    try { fs.unlinkSync(this.#accountFile); } catch { /* ignore */ }
     const tokenToRevoke = account?.refreshToken || account?.accessToken || '';
     if (tokenToRevoke) {
       try {
@@ -369,12 +445,12 @@ export class GoogleAccountManager {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
           body: new URLSearchParams({ token: tokenToRevoke }).toString(),
+          signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
         });
       } catch {
-        // Best-effort revoke; still remove local credentials.
+        // Best-effort revoke; local credentials already removed.
       }
     }
-    try { fs.unlinkSync(this.#accountFile); } catch { /* ignore */ }
     return this.getStatus();
   }
 

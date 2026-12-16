@@ -56,6 +56,9 @@ function sendHtml(res, status, html) {
   res.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'",
   });
   res.end(html);
 }
@@ -120,7 +123,8 @@ export class CompanionApiServer {
   }
 
   get url() {
-    return `http://${this.#host}:${this.port}`;
+    const hostForUrl = this.#host.includes(':') ? `[${this.#host}]` : this.#host;
+    return `http://${hostForUrl}:${this.port}`;
   }
 
   async start() {
@@ -176,12 +180,20 @@ export class CompanionApiServer {
       if (!this.#googleAccount) {
         return sendHtml(res, 500, '<h1>Google account setup not available</h1>');
       }
-      const result = await this.#googleAccount.handleCallback({
-        code: parsedUrl.searchParams.get('code') || '',
-        state: parsedUrl.searchParams.get('state') || '',
-        error: parsedUrl.searchParams.get('error') || '',
-      });
-      return sendHtml(res, result.status || (result.ok ? 200 : 400), this.#googleAccount.renderCallbackHtml(result));
+      try {
+        const result = await this.#googleAccount.handleCallback({
+          code: parsedUrl.searchParams.get('code') || '',
+          state: parsedUrl.searchParams.get('state') || '',
+          error: parsedUrl.searchParams.get('error') || '',
+        });
+        return sendHtml(res, result.status || (result.ok ? 200 : 400), this.#googleAccount.renderCallbackHtml(result));
+      } catch (err) {
+        return sendHtml(
+          res,
+          500,
+          this.#googleAccount.renderCallbackHtml({ ok: false, error: err?.message || 'Google setup failed unexpectedly.' })
+        );
+      }
     }
 
     if (this.#bridgeToken) {
@@ -297,9 +309,12 @@ export class CompanionApiServer {
       if (typeof body.clientId !== 'string' || !body.clientId.trim()) {
         return sendJson(res, 400, { ok: false, error: 'clientId is required' });
       }
+      if (body.clientSecret !== undefined && typeof body.clientSecret !== 'string') {
+        return sendJson(res, 400, { ok: false, error: 'clientSecret must be a string' });
+      }
       const googleAccount = this.#googleAccount.configureClient({
         clientId: body.clientId,
-        clientSecret: typeof body.clientSecret === 'string' ? body.clientSecret : '',
+        clientSecret: body.clientSecret ?? '',
       });
       return sendJson(res, 200, { ok: true, googleAccount });
     }
