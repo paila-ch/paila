@@ -57,6 +57,20 @@ if [ "$is_daemon" -eq 0 ]; then
   exec node "$REPO_ROOT/brain/src/index.mjs" "$@"
 fi
 
+# On Termux (Android), best-effort ensure local loopback ADB stays pinned to TCP 5555 on every daemon start.
+if [ -d "/data/data/com.termux/files/usr" ] && command -v adb >/dev/null 2>&1; then
+  (
+    adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+    if ! adb devices 2>/dev/null | grep -q "127.0.0.1:5555	device$"; then
+      if adb devices 2>/dev/null | grep -q "	device$"; then
+        adb tcpip 5555 >/dev/null 2>&1 || true
+        sleep 1
+        adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+      fi
+    fi
+  ) </dev/null >/dev/null 2>&1 &
+fi
+
 child_pid=""
 cleanup() {
   if [ -n "$child_pid" ] && kill -0 "$child_pid" 2>/dev/null; then
