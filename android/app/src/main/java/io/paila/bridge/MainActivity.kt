@@ -2283,10 +2283,16 @@ class MainActivity : Activity() {
                     minWidth = ui.dp(54)
                     setPadding(0, 0, ui.dp(8), 0)
                 })
-                line.addView(ui.text(step.label, 14f, palette.textPrimary), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                line.addView(ui.text(localizeStepLabel(step.label), 14f, palette.textPrimary), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 container.addView(line)
             }
         }
+    }
+
+    private fun localizeStepLabel(raw: String): String = when (raw.trim()) {
+        "Sent to PAILA", "Anfrage an PAILA gesendet" -> tr("An PAILA gesendet", "Sent to PAILA")
+        "Reply received", "Antwort erhalten" -> tr("Antwort erhalten", "Reply received")
+        else -> raw
     }
 
     private fun renderOrderMessages(container: LinearLayout, messages: List<OrderMessage>) {

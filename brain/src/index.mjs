@@ -144,7 +144,7 @@ export function createBrainRuntime(
     if (!current) {
       throw new Error(`Order not found: ${orderId}`);
     }
-    orderStore.addStep(orderId, { label: 'Anfrage an PAILA gesendet', ok: true });
+    orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
     let res;
     try {
@@ -162,7 +162,7 @@ export function createBrainRuntime(
 
     const replyText = String(res.text || res.summary || res.error || '').trim();
     if (res.ok) {
-      orderStore.addStep(orderId, { label: 'Antwort erhalten', ok: true });
+      orderStore.addStep(orderId, { label: 'Reply received', ok: true });
     } else {
       orderStore.addStep(orderId, { label: res.error || 'Ausführung fehlgeschlagen', ok: false });
     }

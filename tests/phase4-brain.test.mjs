@@ -496,7 +496,7 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       assert.ok(fetchedOrder);
       assert.equal(fetchedOrder.status, 'done');
       assert.match(fetchedOrder.summary, /Reply to Draft weekly status/);
-      assert.ok(fetchedOrder.steps.some((s) => s.label === 'Anfrage an PAILA gesendet'));
+      assert.ok(fetchedOrder.steps.some((s) => s.label === 'Sent to PAILA'));
 
       // GET /orders
       const listRes = await fetch(`${url}/orders?limit=5`, { headers: authHeaders });
