@@ -104,6 +104,35 @@ class DeviceOwnerController(private val context: Context) {
     }
 
     /**
+     * Reboots the dedicated device cleanly via Android Enterprise DevicePolicyManager.reboot().
+     * Waits [delayMs] on a daemon thread so the MCP caller can receive its JSON-RPC reply first.
+     */
+    fun rebootDevice(delayMs: Long = 2500L): JSONObject {
+        val manager = dpm ?: return JSONObject().put("ok", false).put("error", "DevicePolicyManager unavailable")
+        if (!isDeviceOwner()) {
+            return JSONObject()
+                .put("ok", false)
+                .put("isDeviceOwner", false)
+                .put("error", "Reboot requires Device Owner provisioning")
+        }
+        val safeDelay = delayMs.coerceIn(500L, 15_000L)
+        Thread({
+            try {
+                Thread.sleep(safeDelay)
+                manager.reboot(adminComponent)
+            } catch (_: Exception) {
+            }
+        }, "paila-do-reboot").apply {
+            isDaemon = true
+            start()
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("isDeviceOwner", true)
+            .put("rebootingInMs", safeDelay)
+    }
+
+    /**
      * Cleanly clears PAILA's managed policies and releases Android Device Owner so the device
      * can be handed back or switched to another DPC/signing key without a factory reset.
      */

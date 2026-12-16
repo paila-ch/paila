@@ -102,6 +102,7 @@ object PailaHumanFormatter {
         "phone.content_query" to ActivityCopy("Gerätedaten abgefragt", "Gerätedaten abfragen", "Queried device data", "query device data"),
         "phone.approvals_list" to ActivityCopy("Freigaben angeschaut", "Freigaben anschauen", "Checked approvals", "check approvals"),
         "phone.device_owner_status" to ActivityCopy("Einrichtung geprüft", "Einrichtung prüfen", "Checked setup", "check setup"),
+        "phone.device_reboot" to ActivityCopy("Gerät neu gestartet", "Gerät neu starten", "Rebooted device", "reboot the device"),
         "phone.kiosk_mode" to ActivityCopy("Vollbild-Modus umgeschaltet", "Vollbild-Modus umschalten", "Switched kiosk mode", "switch kiosk mode"),
         "phone.device_owner_clear" to ActivityCopy("Device Owner freigegeben", "Device Owner freigeben", "Released Device Owner", "release Device Owner")
     )

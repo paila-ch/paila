@@ -738,6 +738,17 @@ class PailaBridgeService : Service() {
         )
         registry.register(
             ToolDefinition(
+                name = "phone.device_reboot",
+                description = "Reboot PAILA's dedicated device cleanly via Android Device Owner (Tier 2: always requires explicit owner approval).",
+                tier = CapabilityTier.TIER_2_APPROVAL,
+                inputSchema = schemaOf("delayMs" to "integer"),
+                handler = { args ->
+                    deviceOwner.rebootDevice(args.optLong("delayMs", 2500L))
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
                 name = "phone.device_owner_clear",
                 description = "Release Android Device Owner and clear managed policies (Tier 2: always requires explicit owner approval).",
                 tier = CapabilityTier.TIER_2_APPROVAL,
