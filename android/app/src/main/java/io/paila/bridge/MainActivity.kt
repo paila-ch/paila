@@ -107,6 +107,7 @@ class MainActivity : Activity() {
     )
 
     private sealed class TodayRow(val timestampMs: Long) {
+        class SupportRow(val preview: String, val messageCount: Int, ts: Long) : TodayRow(ts)
         class OrderRow(val order: PailaOrder) : TodayRow(order.updatedAt)
         class MomentRow(val time: String, val label: String, val ok: Boolean, ts: Long) : TodayRow(ts)
     }
@@ -141,6 +142,7 @@ class MainActivity : Activity() {
     private var pendingSubmittedOrderId: String? = null
     private var supportCheckBusy = false
     private var supportTunnelConnected = false
+    private var lastSupportUpdatedAt = 0L
     private val supportThread = mutableListOf<Pair<String, String>>()
     private var isActivityStarted = false
     private var orderPollInFlight = false
@@ -801,6 +803,7 @@ class MainActivity : Activity() {
         val cleanNote = rawNote.trim()
         if (cleanNote.isNotEmpty()) {
             supportThread.add("user" to cleanNote)
+            lastSupportUpdatedAt = System.currentTimeMillis()
         }
         if (token.isBlank()) {
             val tunnelStarted = SetupCompanionHelper.startSupportTunnel(this)
@@ -857,6 +860,7 @@ class MainActivity : Activity() {
                 )
             }
             supportThread.add("assistant" to reply)
+            lastSupportUpdatedAt = System.currentTimeMillis()
             refreshCurrentScreen()
         }
     }
@@ -923,11 +927,23 @@ class MainActivity : Activity() {
                     ts = e.timestampMs
                 )
             }
-        return if (includeBackgroundPolls) {
-            (orderRows + momentRows).sortedByDescending { it.timestampMs }
+        val supportRows = if (supportThread.isNotEmpty()) {
+            val latest = supportThread.last().second
+            listOf(
+                TodayRow.SupportRow(
+                    preview = PailaHumanFormatter.stripMarkdownForPreview(latest),
+                    messageCount = supportThread.size,
+                    ts = if (lastSupportUpdatedAt > 0L) lastSupportUpdatedAt else System.currentTimeMillis()
+                )
+            )
         } else {
-            // On the Face, keep real Orders at the top, followed by non-poll moments.
-            orderRows + momentRows.sortedByDescending { it.timestampMs }
+            emptyList()
+        }
+        return if (includeBackgroundPolls) {
+            supportRows + (orderRows + momentRows).sortedByDescending { it.timestampMs }
+        } else {
+            // On the Face, highlight any active Support thread first, then real Orders, then non-poll moments.
+            supportRows + orderRows + momentRows.sortedByDescending { it.timestampMs }
         }
     }
 
@@ -935,6 +951,7 @@ class MainActivity : Activity() {
         append(locale.name).append('|')
         rows.forEach { r ->
             when (r) {
+                is TodayRow.SupportRow -> append("S:").append(r.messageCount).append(':').append(r.preview.take(60)).append('|')
                 is TodayRow.OrderRow -> append("O:").append(r.order.id).append(':').append(r.order.status)
                     .append(':').append(r.order.updatedAt).append(':').append(r.order.title)
                     .append(':').append(r.order.summary.take(60)).append('|')
@@ -967,6 +984,7 @@ class MainActivity : Activity() {
         rows.forEachIndexed { idx, row ->
             val gap = if (idx == rows.lastIndex) 0 else 8
             when (row) {
+                is TodayRow.SupportRow -> container.addView(buildSupportTodayRow(row, gap))
                 is TodayRow.OrderRow -> container.addView(buildOrderSummaryRow(row.order, gap))
                 is TodayRow.MomentRow -> {
                     val line = LinearLayout(this).apply {
@@ -989,6 +1007,40 @@ class MainActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun buildSupportTodayRow(row: TodayRow.SupportRow, bottomMarginDp: Int): LinearLayout {
+        val strokePx = ui.dp(2)
+        val fill = if (palette.animate) PailaTheme.withAlpha(palette.accent, 0.12f) else palette.card
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = PailaTheme.roundedBox(fill, palette.accent, strokePx, ui.dp(14).toFloat())
+            setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10))
+            layoutParams = ui.blockParams(bottomMarginDp = bottomMarginDp)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showScreen(Screen.SUPPORT) }
+        }
+        val badge = ui.chip(tr("Support", "Support"), palette.accent).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+        }
+        val title = ui.text(tr("🛠  Hilfe & Support", "🛠  Help & Support"), 15f, palette.accent, bold = true)
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 4)
+            addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(badge)
+        }
+        card.addView(header)
+        if (row.preview.isNotBlank()) {
+            card.addView(ui.text(row.preview, 13f, palette.textPrimary).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+        }
+        return card
     }
 
     private fun stateColor(state: CompanionState): Int = when (state) {
