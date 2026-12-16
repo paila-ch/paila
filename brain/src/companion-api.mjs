@@ -1,7 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
 class HttpError extends Error {
@@ -21,13 +26,13 @@ function constantTimeTokenMatch(headerValue, expectedToken) {
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > MAX_BODY_BYTES) {
-      throw new HttpError(413, 'Request body exceeds 64 KB limit');
+    if (total > maxBytes) {
+      throw new HttpError(413, `Request body exceeds ${Math.round(maxBytes / 1024)} KB limit`);
     }
     chunks.push(chunk);
   }
@@ -210,12 +215,49 @@ export class CompanionApiServer {
       return sendJson(res, 200, { ok: true, orders });
     }
 
+    if (method === 'POST' && pathname === '/uploads') {
+      const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
+      const rawB64 = typeof body.dataBase64 === 'string' ? body.dataBase64.trim() : '';
+      if (!rawB64) {
+        return sendJson(res, 400, { ok: false, error: 'dataBase64 is required' });
+      }
+      const buf = Buffer.from(rawB64, 'base64');
+      if (buf.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'Empty upload payload' });
+      }
+      if (buf.length > MAX_UPLOAD_FILE_BYTES) {
+        return sendJson(res, 413, { ok: false, error: 'Decoded file exceeds 10 MB limit' });
+      }
+      const rawName = String(body.filename || 'attachment.bin').trim();
+      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'attachment.bin';
+      const mimeType = String(body.mimeType || 'application/octet-stream').trim().slice(0, 120);
+      const pailaHome = process.env.PAILA_HOME || path.join(os.homedir(), '.paila');
+      const uploadsDir = path.join(pailaHome, 'uploads');
+      fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+      const outPath = path.join(uploadsDir, `${Date.now()}-${safeName}`);
+      fs.writeFileSync(outPath, buf, { mode: 0o600 });
+      return sendJson(res, 200, {
+        ok: true,
+        path: outPath,
+        filename: safeName,
+        mimeType,
+        bytes: buf.length,
+      });
+    }
+
     if (method === 'POST' && pathname === '/orders') {
       const body = await readJsonBody(req);
-      const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-      if (!prompt) {
+      const attachments = Array.isArray(body.attachments)
+        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
+        : [];
+      const basePrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      if (!basePrompt && attachments.length === 0) {
         return sendJson(res, 400, { ok: false, error: 'prompt is required' });
       }
+      const attachNote = attachments.length > 0
+        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
+        : '';
+      const prompt = `${basePrompt || 'Please inspect the attached file(s).'}${attachNote}`;
       const source = body.source !== undefined ? body.source : 'app';
       let order;
       try {
@@ -235,10 +277,17 @@ export class CompanionApiServer {
         return sendJson(res, 404, { ok: false, error: 'Order not found' });
       }
       const body = await readJsonBody(req);
-      const text = typeof body.text === 'string' ? body.text.trim() : '';
-      if (!text) {
+      const attachments = Array.isArray(body.attachments)
+        ? body.attachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
+        : [];
+      const baseText = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!baseText && attachments.length === 0) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
+      const attachNote = attachments.length > 0
+        ? `\n[Attached files: ${attachments.map((a) => `${a.path.trim()} (${a.filename || path.basename(a.path.trim())}, ${a.mimeType || 'file'})`).join(', ')}]`
+        : '';
+      const text = `${baseText || 'Please inspect the attached file(s).'}${attachNote}`;
       const updated = this.#orderStore.appendMessage(id, { role: 'user', text });
       this.#dispatchAsync(() => this.#onReplyOrder?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });

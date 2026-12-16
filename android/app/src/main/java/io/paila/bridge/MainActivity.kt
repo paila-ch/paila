@@ -14,6 +14,7 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
 import android.os.Build
@@ -22,6 +23,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import android.os.PowerManager
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.text.InputType
@@ -32,14 +34,17 @@ import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -53,6 +58,7 @@ import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
 import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
+import io.paila.bridge.ui.UploadedAttachment
 import io.paila.bridge.ui.OrderApiClient
 import io.paila.bridge.ui.OrderMessage
 import io.paila.bridge.ui.OrderStep
@@ -152,6 +158,10 @@ class MainActivity : Activity() {
     private var googleAuthInFlight = false
     private var cachedLanSetupUrl: String = ""
     private var lanSetupLastAttemptMs = 0L
+    private val pendingAttachments = mutableListOf<UploadedAttachment>()
+    private var attachmentUploadBusy = false
+    private var orderStepsExpanded = false
+    private var activeReplyInputRef: EditText? = null
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -278,11 +288,38 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_SPEECH_RECOGNITION && resultCode == RESULT_OK) {
-            val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()?.trim().orEmpty()
-            if (spoken.isNotEmpty()) {
-                submitOrder(spoken, source = "voice", inputToClear = null, sendButton = null)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQUEST_SPEECH_RECOGNITION -> {
+                val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()?.trim().orEmpty()
+                if (spoken.isNotEmpty()) {
+                    submitOrder(spoken, source = "voice", inputToClear = null, sendButton = null)
+                }
+            }
+            REQUEST_SPEECH_REPLY -> {
+                val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    ?.firstOrNull()?.trim().orEmpty()
+                if (spoken.isNotEmpty()) {
+                    val existingInput = activeReplyInputRef
+                    if (existingInput != null && screen == Screen.ORDER_DETAIL) {
+                        val cur = existingInput.text?.toString().orEmpty().trim()
+                        existingInput.setText(if (cur.isEmpty()) spoken else "$cur $spoken")
+                        existingInput.setSelection(existingInput.text?.length ?: 0)
+                    } else if (selectedOrderId != null) {
+                        orderApiClient.replyOrderAsync(selectedOrderId!!, spoken) { updated ->
+                            if (updated != null && !isFinishing && !isDestroyed) {
+                                upsertCachedOrder(updated)
+                                if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                refreshCurrentScreen()
+                            }
+                        }
+                    }
+                }
+            }
+            REQUEST_PICK_ATTACHMENT -> {
+                val uri = data?.data ?: return
+                handlePickedAttachment(uri)
             }
         }
     }
@@ -562,20 +599,61 @@ class MainActivity : Activity() {
         val talkButton = ui.pill(tr("🎤  Sprich mit mir", "🎤  Talk to me"), PillStyle.PRIMARY) {
             launchVoiceOrder()
         }
-        val orderInput = styledInput(
-            tr("Was soll ich für dich tun?", "What can I do for you?"),
-            minLinesCount = 2,
-            maxLinesCount = 4
-        )
+        val orderInput = styledChatInput(tr("Was soll ich für dich tun?", "What can I do for you?"))
+        val faceAttachmentsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = ui.blockParams(bottomMarginDp = 8)
+        }
         lateinit var sendOrderButton: Button
-        sendOrderButton = ui.pill(tr("Senden", "Send"), PillStyle.PRIMARY) {
+        val triggerFaceSend = {
             hideKeyboard(orderInput)
             submitOrder(orderInput.text.toString(), source = "app", inputToClear = orderInput, sendButton = sendOrderButton)
         }
+        bindEnterToSend(orderInput) { triggerFaceSend() }
+        val facePlusBtn = compactComposerIconButton("+", tr("Datei anhängen", "Attach file")) {
+            launchAttachmentPicker()
+        }
+        sendOrderButton = compactComposerIconButton("↑", tr("Senden", "Send"), primary = true) {
+            triggerFaceSend()
+        }
+        val faceComposerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            layoutParams = ui.blockParams(bottomMarginDp = 8)
+            addView(facePlusBtn, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)).apply { rightMargin = ui.dp(6) })
+            addView(orderInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = ui.dp(6) })
+            addView(sendOrderButton, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+        }
+        val quickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = ui.blockParams(bottomMarginDp = 0)
+        }
+        listOf(
+            tr("📷 Foto", "📷 Photo") to tr("Mach ein Foto und beschreibe was du siehst.", "Take a photo and describe what you see."),
+            tr("🎤 Zuhören", "🎤 Listen") to tr("Hör 5 Sekunden zu und sag mir was du hörst.", "Listen for 5 seconds and tell me what you hear."),
+            tr("📧 Mails", "📧 Mail") to tr("Prüfe meine neuesten E-Mails.", "Check my latest emails."),
+            tr("📅 Termine", "📅 Calendar") to tr("Was steht heute im Kalender?", "What is on my calendar today?")
+        ).forEachIndexed { idx, (label, prompt) ->
+            val chip = ui.chip(label).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(ui.dp(10), ui.dp(5), ui.dp(10), ui.dp(5))
+                isClickable = true
+                setOnClickListener {
+                    orderInput.setText(prompt)
+                    orderInput.setSelection(prompt.length)
+                }
+            }
+            quickRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                if (idx > 0) leftMargin = ui.dp(6)
+            })
+        }
         val typeCard = ui.card().apply {
             visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
-            addView(orderInput, ui.blockParams(bottomMarginDp = 10))
-            addView(sendOrderButton)
+            addView(faceAttachmentsRow)
+            addView(faceComposerRow)
+            addView(quickRow)
         }
         val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
             typeBoxExpanded = !typeBoxExpanded
@@ -652,6 +730,7 @@ class MainActivity : Activity() {
             hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
             todayCard.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            renderAttachmentChips(faceAttachmentsRow)
 
             if (approvalTakeover) {
                 renderIfChanged("approvals_takeover", locale.name + "|" + snap.pending.joinToString(",") { it.id }) {
@@ -2150,67 +2229,134 @@ class MainActivity : Activity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 16)
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
             addView(back)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
             addView(headerChip)
         }
         column.addView(topBar)
 
-        val titleView = ui.text("", 21f, bold = true)
-        val summaryView = ui.text("", 15f, palette.textPrimary)
-        val promptView = ui.text("", 13f, palette.textMuted)
+        val titleView = ui.text("", 20f, bold = true)
+        val stepsToggle = ui.text("", 13f, palette.textMuted, bold = true).apply {
+            setPadding(0, ui.dp(4), 0, ui.dp(4))
+            isClickable = true
+            setOnClickListener {
+                orderStepsExpanded = !orderStepsExpanded
+                refreshCurrentScreen()
+            }
+        }
+        val stepsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (orderStepsExpanded) View.VISIBLE else View.GONE
+            setPadding(0, ui.dp(8), 0, 0)
+        }
         column.addView(ui.card().apply {
-            addView(titleView, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.sectionLabel(tr("Zusammenfassung", "Summary")))
-            addView(summaryView, ui.blockParams(bottomMarginDp = 8))
-            addView(promptView)
-        })
-
-        val stepsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Was PAILA gemacht hat", "What PAILA did")))
+            addView(titleView, ui.blockParams(bottomMarginDp = 4))
+            addView(stepsToggle)
             addView(stepsContainer)
         })
 
+        // Modern AI Chat Thread + Live Activity Indicator + Single-Line Composer ([+] [Input] [🎤] [↑])
         val messagesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val replyInput = styledInput(tr("Rückfrage oder Ergänzung…", "Follow-up question or note…"), minLinesCount = 2, maxLinesCount = 4)
+
+        val activityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            background = PailaTheme.roundedBox(palette.bg, palette.accent, strokePx, ui.dp(12).toFloat())
+            setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+            layoutParams = ui.blockParams(topMarginDp = 8, bottomMarginDp = 8)
+        }
+        val activitySpinner: View = if (palette.animate) {
+            ProgressBar(this, null, android.R.attr.progressBarStyleSmall).apply {
+                isIndeterminate = true
+            }
+        } else {
+            ui.text("⏳", 16f, palette.accent, bold = true)
+        }
+        val activityText = ui.text("", 14f, palette.accent, bold = true)
+        activityRow.addView(activitySpinner, LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)).apply { rightMargin = ui.dp(10) })
+        activityRow.addView(activityText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val detailAttachmentsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = ui.blockParams(topMarginDp = 6, bottomMarginDp = 6)
+        }
+
+        val replyInput = styledChatInput(tr("Nachricht an PAILA…", "Message PAILA…"))
+        activeReplyInputRef = replyInput
         lateinit var replyButton: Button
-        replyButton = ui.pill(tr("Nachfragen", "Send follow-up"), PillStyle.PRIMARY) {
+        val triggerReplySend = {
+            hideKeyboard(replyInput)
             submitOrderReply(replyInput, replyButton)
         }
+        bindEnterToSend(replyInput) { triggerReplySend() }
+
+        val plusBtn = compactComposerIconButton("+", tr("Datei / Foto anhängen", "Attach file / photo")) {
+            launchAttachmentPicker()
+        }
+        val micBtn = compactComposerIconButton("🎤", tr("Spracheingabe", "Voice input")) {
+            launchVoiceReply()
+        }
+        replyButton = compactComposerIconButton("↑", tr("Senden", "Send"), primary = true) {
+            triggerReplySend()
+        }
+        val composerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            layoutParams = ui.blockParams(topMarginDp = 10, bottomMarginDp = 0)
+            addView(plusBtn, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)).apply { rightMargin = ui.dp(6) })
+            addView(replyInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = ui.dp(6) })
+            addView(micBtn, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)).apply { rightMargin = ui.dp(6) })
+            addView(replyButton, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+        }
+
         column.addView(ui.card().apply {
-            addView(ui.sectionLabel(tr("Verlauf & Rückfrage", "History & follow-up")))
-            addView(messagesContainer, ui.blockParams(bottomMarginDp = 12))
-            addView(replyInput, ui.blockParams(bottomMarginDp = 10))
-            addView(replyButton)
+            addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
+            addView(activityRow)
+            addView(detailAttachmentsRow)
+            addView(composerRow)
         })
 
         return {
             val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
                 ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
+            renderAttachmentChips(detailAttachmentsRow)
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
-                summaryView.update(tr("Einen kurzen Moment…", "Just a moment…"))
-                promptView.visibility = View.GONE
+                stepsToggle.visibility = View.GONE
+                activityRow.visibility = View.GONE
             } else {
                 val (statusLabel, statusColor) = formatOrderStatus(order.status)
                 val sourceLabel = formatOrderSource(order.source)
                 headerChip.update("$sourceLabel · $statusLabel")
                 headerChip.setTextColor(statusColor)
-                titleView.update(order.title.ifBlank { tr("Auftrag", "Order") })
-                summaryView.update(
-                    renderSimpleMarkdown(order.summary.ifBlank { tr("Wird bearbeitet…", "In progress…") })
-                )
-                if (order.prompt.isNotBlank() && order.prompt != order.summary) {
-                    promptView.visibility = View.VISIBLE
-                    promptView.update("${tr("Auftrag", "Request")}: ${order.prompt}")
-                } else {
-                    promptView.visibility = View.GONE
+                titleView.update(order.title.ifBlank { tr("Chat", "Chat") })
+
+                val arrow = if (orderStepsExpanded) "▴" else "▾"
+                stepsToggle.visibility = View.VISIBLE
+                stepsToggle.update("${tr("Aktivität & Schritte", "Activity & steps")} (${order.steps.size}) $arrow")
+                stepsContainer.visibility = if (orderStepsExpanded) View.VISIBLE else View.GONE
+                if (orderStepsExpanded) {
+                    renderOrderSteps(stepsContainer, order.steps)
                 }
-                renderOrderSteps(stepsContainer, order.steps)
-                renderOrderMessages(messagesContainer, order.messages)
+
+                renderOrderMessages(messagesContainer, order)
+
+                val running = isRunningOrderStatus(order.status)
+                if (running) {
+                    val elapsedSec = ((System.currentTimeMillis() - order.updatedAt).coerceAtLeast(0L) / 1000L)
+                    val lastStep = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }.orEmpty()
+                    val stepSuffix = if (lastStep.isNotEmpty()) " · $lastStep" else ""
+                    activityText.update("${tr("PAILA denkt nach…", "PAILA is thinking…")} (${elapsedSec}s)$stepSuffix")
+                    activityRow.visibility = View.VISIBLE
+                } else {
+                    activityRow.visibility = View.GONE
+                }
             }
         }
     }
@@ -2297,33 +2443,247 @@ class MainActivity : Activity() {
         else -> raw
     }
 
-    private fun renderOrderMessages(container: LinearLayout, messages: List<OrderMessage>) {
+    private fun renderOrderMessages(container: LinearLayout, order: PailaOrder) {
+        val messages = order.messages
         val signature = buildString {
-            append(locale.name).append('|')
+            append(locale.name).append('|').append(order.status).append('|')
             messages.forEach { append(it.ts).append(':').append(it.role).append(':').append(it.text).append('|') }
         }
         renderIfChanged("detail_messages", signature) {
             container.removeAllViews()
             if (messages.isEmpty()) {
-                container.addView(ui.text(tr("Noch keine Rückfragen.", "No follow-up messages yet."), 14f, palette.textMuted))
+                container.addView(ui.text(tr("Schreib eine Nachricht an PAILA.", "Send a message to PAILA."), 14f, palette.textMuted))
                 return@renderIfChanged
             }
             val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            val lastUserMsg = messages.lastOrNull { it.role.equals("user", ignoreCase = true) }?.text.orEmpty()
             messages.forEachIndexed { index, msg ->
                 val isUser = msg.role.equals("user", ignoreCase = true)
                 val border = if (isUser) palette.accent else palette.cardBorder
                 val bubble = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
-                    background = PailaTheme.roundedBox(palette.bg, border, strokePx, ui.dp(12).toFloat())
+                    background = PailaTheme.roundedBox(palette.bg, border, strokePx, ui.dp(14).toFloat())
                     setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
-                    layoutParams = ui.blockParams(bottomMarginDp = if (index == messages.lastIndex) 0 else 8)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        leftMargin = ui.dp(if (isUser) 36 else 0)
+                        rightMargin = ui.dp(if (isUser) 0 else 20)
+                        bottomMargin = ui.dp(if (index == messages.lastIndex) 0 else 10)
+                    }
                 }
                 val who = if (isUser) tr("Du", "You") else "PAILA"
                 val timeStr = if (msg.ts > 0L) " · ${formatShortTime(msg.ts)}" else ""
-                bubble.addView(ui.text("$who$timeStr", 12f, if (isUser) palette.accent else palette.textMuted, bold = true), ui.blockParams(bottomMarginDp = 4))
+                bubble.addView(
+                    ui.text("$who$timeStr", 12f, if (isUser) palette.accent else palette.textMuted, bold = true),
+                    ui.blockParams(bottomMarginDp = 4)
+                )
                 bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
+
+                if (!isUser && msg.text.isNotBlank()) {
+                    val actionsRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        layoutParams = ui.blockParams(topMarginDp = 8, bottomMarginDp = 0)
+                    }
+                    val copyBtn = ui.chip(tr("📋 Kopieren", "📋 Copy")).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
+                        isClickable = true
+                        setOnClickListener {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("PAILA", msg.text))
+                            toast(tr("Kopiert.", "Copied."))
+                        }
+                    }
+                    val speakBtn = ui.chip(tr("🔊 Vorlesen", "🔊 Speak")).apply {
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
+                        isClickable = true
+                        setOnClickListener {
+                            val clean = PailaHumanFormatter.stripMarkdownForPreview(msg.text)
+                            val loc = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
+                            PailaBridgeService.activeMediaProvider?.speak(clean.take(500), loc)
+                        }
+                    }
+                    actionsRow.addView(copyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = ui.dp(6) })
+                    actionsRow.addView(speakBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = ui.dp(6) })
+
+                    if (index == messages.lastIndex && lastUserMsg.isNotBlank() && !isRunningOrderStatus(order.status)) {
+                        val retryBtn = ui.chip(tr("↻ Erneut", "↻ Retry")).apply {
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
+                            isClickable = true
+                            setOnClickListener {
+                                orderApiClient.replyOrderAsync(order.id, lastUserMsg) { updated ->
+                                    if (updated != null && !isFinishing && !isDestroyed) {
+                                        upsertCachedOrder(updated)
+                                        if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                        refreshCurrentScreen()
+                                    }
+                                }
+                            }
+                        }
+                        actionsRow.addView(retryBtn)
+                    }
+                    bubble.addView(actionsRow)
+                }
                 container.addView(bubble)
             }
+        }
+    }
+
+    private fun styledChatInput(hintText: String): EditText = EditText(this).apply {
+        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        background = PailaTheme.roundedBox(palette.bg, palette.cardBorder, strokePx, ui.dp(18).toFloat())
+        hint = hintText
+        setTextColor(palette.textPrimary)
+        setHintTextColor(palette.textMuted)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        setPadding(ui.dp(14), ui.dp(10), ui.dp(14), ui.dp(10))
+        minLines = 1
+        maxLines = 4
+        isSingleLine = false
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+    }
+
+    private fun compactComposerIconButton(label: String, desc: String, primary: Boolean = false, onClick: () -> Unit): Button {
+        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        val fill = if (primary) palette.accent else palette.bg
+        val border = if (primary) palette.accent else palette.cardBorder
+        val textCol = if (primary) Color.WHITE else palette.textPrimary
+        return Button(this).apply {
+            text = label
+            contentDescription = desc
+            isAllCaps = false
+            setTextColor(textCol)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 0)
+            minWidth = 0
+            minHeight = 0
+            minimumWidth = 0
+            minimumHeight = 0
+            background = PailaTheme.roundedBox(fill, border, strokePx, ui.dp(22).toFloat())
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun bindEnterToSend(input: EditText, onSend: () -> Unit) {
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                onSend()
+                true
+            } else {
+                false
+            }
+        }
+        input.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN && !event.isShiftPressed) {
+                onSend()
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun renderAttachmentChips(container: LinearLayout) {
+        container.removeAllViews()
+        if (pendingAttachments.isEmpty() && !attachmentUploadBusy) {
+            container.visibility = View.GONE
+            return
+        }
+        container.visibility = View.VISIBLE
+        if (attachmentUploadBusy) {
+            container.addView(ui.chip(tr("⏳ Lädt hoch…", "⏳ Uploading…"), palette.accent))
+        }
+        pendingAttachments.toList().forEach { att ->
+            val chip = ui.chip("📎 ${att.filename}  ×", palette.accent).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4))
+                isClickable = true
+                setOnClickListener {
+                    pendingAttachments.remove(att)
+                    refreshCurrentScreen()
+                }
+            }
+            container.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = ui.dp(6)
+            })
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchAttachmentPicker() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            startActivityForResult(intent, REQUEST_PICK_ATTACHMENT)
+        } catch (_: Exception) {
+            toast(tr("Keine Dateiauswahl verfügbar.", "No file picker available."))
+        }
+    }
+
+    private fun handlePickedAttachment(uri: Uri) {
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        var filename = "attachment"
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) {
+                        c.getString(idx)?.takeIf { it.isNotBlank() }?.let { filename = it }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val bytes = try {
+            contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        }
+        if (bytes == null || bytes.isEmpty()) {
+            toast(tr("Datei konnte nicht gelesen werden.", "Could not read file."))
+            return
+        }
+        if (bytes.size > 10 * 1024 * 1024) {
+            toast(tr("Datei ist größer als 10 MB.", "File exceeds 10 MB limit."))
+            return
+        }
+        attachmentUploadBusy = true
+        refreshCurrentScreen()
+        orderApiClient.uploadFileAsync(filename, mime, bytes) { uploaded ->
+            attachmentUploadBusy = false
+            if (isFinishing || isDestroyed) return@uploadFileAsync
+            if (uploaded != null) {
+                pendingAttachments.add(uploaded)
+                toast(tr("Angehängt: ${uploaded.filename}", "Attached: ${uploaded.filename}"))
+            } else {
+                toast(tr("Upload fehlgeschlagen.", "Upload failed."))
+            }
+            refreshCurrentScreen()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchVoiceReply() {
+        val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (locale == UiLocale.DE) "de-DE" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_PROMPT, tr("Antwort sprechen…", "Speak your reply…"))
+        }
+        try {
+            startActivityForResult(speechIntent, REQUEST_SPEECH_REPLY)
+        } catch (_: Exception) {
+            toast(tr("Spracherkennung nicht verfügbar.", "Voice input unavailable."))
         }
     }
 
@@ -2372,21 +2732,25 @@ class MainActivity : Activity() {
 
     private fun submitOrder(rawText: String, source: String, inputToClear: EditText?, sendButton: Button?) {
         val text = rawText.trim()
-        if (text.isEmpty()) {
+        val attachments = pendingAttachments.toList()
+        if (text.isEmpty() && attachments.isEmpty()) {
             showWhisper(tr("Bitte zuerst etwas eingeben.", "Please enter a request first."))
             return
         }
         sendButton?.let { ui.setPillEnabled(it, false) }
-        orderApiClient.createOrderAsync(text, source) { created ->
+        orderApiClient.createOrderAsync(text, source, attachments) { created ->
             sendButton?.let { ui.setPillEnabled(it, true) }
             if (isFinishing || isDestroyed) return@createOrderAsync
             if (created != null) {
                 brainReachable = true
                 inputToClear?.setText("")
+                pendingAttachments.clear()
                 typeBoxExpanded = false
                 pendingSubmittedOrderId = created.id
                 upsertCachedOrder(created)
-                showWhisper(tr("Ich bin dran.", "I'm on it."))
+                selectedOrderId = created.id
+                selectedOrderDetail = created
+                showScreen(Screen.ORDER_DETAIL)
                 fetchOrders(force = true)
             } else {
                 brainReachable = false
@@ -2398,19 +2762,20 @@ class MainActivity : Activity() {
     private fun submitOrderReply(input: EditText, replyButton: Button) {
         val id = selectedOrderId ?: return
         val text = input.text.toString().trim()
-        if (text.isEmpty()) {
-            toast(tr("Bitte zuerst eine Rückfrage eingeben.", "Please enter a follow-up first."))
+        val attachments = pendingAttachments.toList()
+        if (text.isEmpty() && attachments.isEmpty()) {
+            toast(tr("Bitte zuerst eine Nachricht eingeben.", "Please enter a message first."))
             return
         }
         ui.setPillEnabled(replyButton, false)
-        orderApiClient.replyOrderAsync(id, text) { updated ->
+        orderApiClient.replyOrderAsync(id, text, attachments) { updated ->
             ui.setPillEnabled(replyButton, true)
             if (isFinishing || isDestroyed) return@replyOrderAsync
             if (updated != null) {
                 input.setText("")
+                pendingAttachments.clear()
                 upsertCachedOrder(updated)
                 if (updated.id == selectedOrderId) selectedOrderDetail = updated
-                toast(tr("Nachfrage gesendet.", "Follow-up sent."))
                 refreshCurrentScreen()
             } else {
                 toast(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
@@ -2704,6 +3069,8 @@ class MainActivity : Activity() {
         const val LAN_SETUP_RETRY_MS = 30_000L
         const val REQUEST_RUNTIME_PERMISSIONS = 4201
         const val REQUEST_SPEECH_RECOGNITION = 4202
+        const val REQUEST_PICK_ATTACHMENT = 4203
+        const val REQUEST_SPEECH_REPLY = 4204
         const val STATE_SCREEN = "paila_screen"
         const val STATE_WIZARD_STEP = "paila_wizard_step"
         const val STATE_WIZARD_MIN_STEP = "paila_wizard_min_step"

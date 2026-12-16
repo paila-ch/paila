@@ -8,6 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Base64
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -15,6 +16,13 @@ import java.util.concurrent.RejectedExecutionException
 data class OrderStep(val ts: Long, val label: String, val ok: Boolean)
 
 data class OrderMessage(val role: String, val text: String, val ts: Long)
+
+data class UploadedAttachment(
+    val path: String,
+    val filename: String,
+    val mimeType: String,
+    val bytes: Long
+)
 
 data class PailaOrder(
     val id: String,
@@ -104,19 +112,57 @@ class OrderApiClient(
         return parseOrderResponse(res.body)
     }
 
-    fun createOrder(prompt: String, source: String): PailaOrder? {
+    fun uploadFile(filename: String, mimeType: String, rawBytes: ByteArray): UploadedAttachment? {
+        if (rawBytes.isEmpty()) return null
+        val body = JSONObject()
+            .put("filename", filename)
+            .put("mimeType", mimeType)
+            .put("dataBase64", Base64.getEncoder().encodeToString(rawBytes))
+        val res = request("POST", "/uploads", body, timeoutMs = 20_000) ?: return null
+        if (res.code !in 200..299) return null
+        return try {
+            val obj = JSONObject(res.body)
+            if (!obj.optBoolean("ok", false)) return null
+            val savedPath = obj.optString("path", "").trim()
+            if (savedPath.isEmpty()) return null
+            UploadedAttachment(
+                path = savedPath,
+                filename = obj.optString("filename", filename),
+                mimeType = obj.optString("mimeType", mimeType),
+                bytes = obj.optLong("bytes", rawBytes.size.toLong())
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun createOrder(
+        prompt: String,
+        source: String,
+        attachments: List<UploadedAttachment> = emptyList()
+    ): PailaOrder? {
         val body = JSONObject()
             .put("prompt", prompt)
             .put("source", source)
+        if (attachments.isNotEmpty()) {
+            body.put("attachments", attachmentsToJson(attachments))
+        }
         val res = request("POST", "/orders", body) ?: return null
         if (res.code !in 200..299) return null
         return parseOrderResponse(res.body)
     }
 
-    fun replyOrder(id: String, text: String): PailaOrder? {
+    fun replyOrder(
+        id: String,
+        text: String,
+        attachments: List<UploadedAttachment> = emptyList()
+    ): PailaOrder? {
         if (id.isBlank()) return null
         val encoded = encodePathSegment(id)
         val body = JSONObject().put("text", text)
+        if (attachments.isNotEmpty()) {
+            body.put("attachments", attachmentsToJson(attachments))
+        }
         val res = request("POST", "/orders/$encoded/reply", body) ?: return null
         if (res.code !in 200..299) return null
         return parseOrderResponse(res.body)
@@ -178,12 +224,45 @@ class OrderApiClient(
         runAsync({ getOrder(id) }, callback)
     }
 
-    fun createOrderAsync(prompt: String, source: String, callback: (PailaOrder?) -> Unit) {
-        runAsync({ createOrder(prompt, source) }, callback)
+    fun uploadFileAsync(
+        filename: String,
+        mimeType: String,
+        rawBytes: ByteArray,
+        callback: (UploadedAttachment?) -> Unit
+    ) {
+        runAsync({ uploadFile(filename, mimeType, rawBytes) }, callback)
     }
 
-    fun replyOrderAsync(id: String, text: String, callback: (PailaOrder?) -> Unit) {
-        runAsync({ replyOrder(id, text) }, callback)
+    fun createOrderAsync(
+        prompt: String,
+        source: String,
+        attachments: List<UploadedAttachment> = emptyList(),
+        callback: (PailaOrder?) -> Unit
+    ) {
+        runAsync({ createOrder(prompt, source, attachments) }, callback)
+    }
+
+    fun replyOrderAsync(
+        id: String,
+        text: String,
+        attachments: List<UploadedAttachment> = emptyList(),
+        callback: (PailaOrder?) -> Unit
+    ) {
+        runAsync({ replyOrder(id, text, attachments) }, callback)
+    }
+
+    private fun attachmentsToJson(attachments: List<UploadedAttachment>): JSONArray {
+        val arr = JSONArray()
+        attachments.forEach { a ->
+            arr.put(
+                JSONObject()
+                    .put("path", a.path)
+                    .put("filename", a.filename)
+                    .put("mimeType", a.mimeType)
+                    .put("bytes", a.bytes)
+            )
+        }
+        return arr
     }
 
     fun getSetupStatusAsync(callback: (CompanionSetupStatus) -> Unit) {
@@ -306,7 +385,12 @@ class OrderApiClient(
 
     private data class HttpResponse(val code: Int, val body: String)
 
-    private fun request(method: String, path: String, jsonBody: JSONObject? = null): HttpResponse? {
+    private fun request(
+        method: String,
+        path: String,
+        jsonBody: JSONObject? = null,
+        timeoutMs: Int = TIMEOUT_MS
+    ): HttpResponse? {
         val cleanBase = baseUrl.trimEnd('/')
         val cleanPath = if (path.startsWith("/")) path else "/$path"
         var conn: HttpURLConnection? = null
@@ -314,8 +398,8 @@ class OrderApiClient(
             val url = URL("$cleanBase$cleanPath")
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
-                connectTimeout = TIMEOUT_MS
-                readTimeout = TIMEOUT_MS
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 setRequestProperty("Accept", "application/json")
                 val token = tokenProvider().trim()
                 if (token.isNotEmpty()) {
