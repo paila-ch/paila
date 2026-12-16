@@ -848,6 +848,7 @@ class MainActivity : Activity() {
             .put("agyLoggedIn", setup?.agyLoggedIn == true)
             .put("llmConfigured", setup?.llmConfigured == true)
             .put("telegramPaired", setup?.telegramPaired == true)
+            .put("googleConnected", setup?.googleConnected == true)
             .put("hasTermux", SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX))
             .put("hasTermuxBoot", SetupCompanionHelper.isPackageInstalled(this, SetupCompanionHelper.PKG_TERMUX_BOOT))
         supportCheckBusy = true
