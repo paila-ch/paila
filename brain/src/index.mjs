@@ -146,10 +146,19 @@ export function createBrainRuntime(
     }
     orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
+    let effectivePrompt = promptText;
+    if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
+      const prior = current.messages.slice(0, -1).slice(-8);
+      const transcript = prior
+        .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
+        .join('\n\n');
+      effectivePrompt = `${promptText}\n\n[Previous conversation in this order:\n${transcript}]`;
+    }
+
     let res;
     try {
       const activeRunner = await selectOrderRunner();
-      res = await activeRunner.runPrompt(promptText, { conversationId: current.conversationId });
+      res = await activeRunner.runPrompt(effectivePrompt, { conversationId: current.conversationId });
     } catch (err) {
       res = {
         ok: false,
