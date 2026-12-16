@@ -86,6 +86,7 @@ test('GoogleAccountManager completes PKCE OAuth flow, discovers email, refreshes
     const authUrl = new URL(start.authUrl);
     assert.equal(authUrl.searchParams.get('client_id'), 'test-client-id');
     assert.equal(authUrl.searchParams.get('access_type'), 'offline');
+    assert.equal(authUrl.searchParams.get('include_granted_scopes'), null);
     assert.equal(authUrl.searchParams.get('prompt'), 'select_account consent');
     assert.equal(authUrl.searchParams.get('code_challenge_method'), 'S256');
     assert.ok(authUrl.searchParams.get('scope').includes('https://mail.google.com/'));

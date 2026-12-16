@@ -233,13 +233,14 @@ export class GoogleAccountManager {
       expiresAt,
     });
 
+    // Omit include_granted_scopes: on unverified OAuth apps it triggers HTTP 400
+    // on Google's "Continue to <app> (unsafe)" interstitial redirect.
     const params = new URLSearchParams({
       client_id: clientId,
       redirect_uri: cleanRedirect,
       response_type: 'code',
       scope: scopeList.join(' '),
       access_type: 'offline',
-      include_granted_scopes: 'true',
       prompt: 'select_account consent',
       state,
       code_challenge: challenge,
