@@ -75,7 +75,7 @@ object PailaTheme {
     const val KEY_DEV_UNLOCKED = "dev_unlocked"
     const val KEY_SUPPORT_HUB_URL = "support_hub_url"
     const val KEY_SUPPORT_TOKEN = "support_token"
-    const val DEFAULT_SUPPORT_HUB_URL = "https://hub.gentle-te.ch"
+    const val DEFAULT_SUPPORT_HUB_URL = "https://hub.paila.io"
 
     const val THEME_AUTO = "auto"
     const val THEME_PAPER = PailaHumanFormatter.THEME_PAPER

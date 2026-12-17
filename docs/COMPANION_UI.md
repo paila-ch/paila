@@ -34,7 +34,7 @@
 | `tts_voice` | `system`, `dii`, `kerstin`, `thorsten` | unset → `system`, unless Sherpa-ONNX is the only/default engine |
 | `tts_rate` | float `0.5`–`1.5` | `1.0` (used by `phone.audio_speak` when no `rate` is passed) |
 | `stt_mode` | `system`, `in_app` | `system` |
-| `support_hub_url` | http(s) URL | `https://hub.gentle-te.ch` |
+| `support_hub_url` | http(s) URL | `https://hub.paila.io` |
 | `support_token` | string (Developer drawer) | empty |
 
 ## Code map

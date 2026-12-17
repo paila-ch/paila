@@ -54,7 +54,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     ownerChatId: '',
   }),
   support: Object.freeze({
-    hubUrl: 'https://hub.gentle-te.ch',
+    hubUrl: 'https://hub.paila.io',
     token: '',
   }),
   google: Object.freeze({
