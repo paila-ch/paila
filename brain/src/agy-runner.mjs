@@ -36,12 +36,26 @@ const TOOL_STEP_LABELS = {
   call_mcp_tool: 'Using a tool…',
 };
 
+const AUDIO_FILE_RE = /\.(wav|m4a|mp3|ogg|opus|aac|flac|webm)$/i;
+
 export function formatToolStepLabel(toolName, toolInfo = null) {
   const summary = typeof toolInfo?.parameters?.toolSummary === 'string'
     ? toolInfo.parameters.toolSummary.trim()
     : '';
   if (summary) return summary.endsWith('…') || summary.endsWith('...') ? summary : `${summary}…`;
   const key = String(toolName || toolInfo?.name || '').trim();
+  if (key === 'read_file' || key === 'view_file') {
+    const filePath = String(
+      toolInfo?.parameters?.Path ??
+      toolInfo?.parameters?.path ??
+      toolInfo?.parameters?.TargetFile ??
+      toolInfo?.parameters?.AbsolutePath ??
+      ''
+    ).trim();
+    if (AUDIO_FILE_RE.test(filePath)) {
+      return 'Listening to voice message…';
+    }
+  }
   if (key && Object.prototype.hasOwnProperty.call(TOOL_STEP_LABELS, key)) {
     return TOOL_STEP_LABELS[key];
   }

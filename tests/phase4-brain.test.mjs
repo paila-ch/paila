@@ -696,5 +696,58 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(fin.messages.length, 2);
     assert.equal(fin.messages[1].text, 'Final');
     assert.equal(fin.messages[1].draft, undefined);
+
+    // Voice transcript extraction & audio-read step label
+    const voiceNdjson = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv_voice_1' }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 1,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'read_file',
+          tool_info: { parameters: { Path: '/tmp/voice-input.wav' } },
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: '[TRANSCRIPT] Wie wird' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 2, state: 'DONE', step_type: 'agent_response', text_delta: ' das Wetter?\n\nEs wird sonnig.' },
+      }),
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'conv_voice_1', status: 'SUCCESS', response: '[TRANSCRIPT] Wie wird das Wetter?\n\nEs wird sonnig.' },
+      }),
+    ].join('\n') + '\n';
+
+    const voiceRunner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      tokenPaths: [tokenFile],
+      spawnFn: (_bin, args) => {
+        if (args[0] === '--version') return createFakeChild({ stdout: '1.5.32\n', exitCode: 0 });
+        assert.match(args[0], /\[TRANSCRIPT\]/);
+        return createFakeChild({ stdout: voiceNdjson, exitCode: 0 });
+      },
+    });
+    const vrt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      { agyRunner: voiceRunner }
+    );
+    const vo = vrt.orderStore.createOrder({
+      prompt: 'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.\n[Attached files: /tmp/voice-input.wav]',
+      source: 'voice',
+    });
+    assert.equal(vo.title, 'Sprachnachricht');
+    const vdone = await vrt.executeOrder(vo);
+    assert.equal(vdone.title, 'Wie wird das Wetter?');
+    assert.equal(vdone.messages[0].text, 'Wie wird das Wetter?\n[Attached files: /tmp/voice-input.wav]');
+    assert.equal(vdone.messages[1].text, 'Es wird sonnig.');
+    assert.equal(vdone.summary, 'Es wird sonnig.');
+    assert.ok(vdone.steps.some((s) => s.label === 'Listening to voice message…'));
   });
 });

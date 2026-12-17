@@ -164,7 +164,8 @@ class MainActivity : Activity() {
     private val pendingAttachments = mutableListOf<UploadedAttachment>()
     private var attachmentUploadBusy = false
     private var orderStepsExpanded = false
-    private var orderStepsAutoSuppressed = false
+    private var activeScrollView: ScrollView? = null
+    private var lastAutoScrolledSignature = ""
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
     private var voiceSwitchStatus = ""
@@ -400,10 +401,19 @@ class MainActivity : Activity() {
         renderedSignatures.clear()
 
         val screenWidthDp = resources.configuration.screenWidthDp
-        val maxColPx = if (screenWidthDp >= TABLET_MIN_WIDTH_DP) ui.dp(TABLET_MAX_CONTENT_DP) else LinearLayout.LayoutParams.MATCH_PARENT
+        val maxColPx = when {
+            screenWidthDp >= TABLET_WIDE_MIN_WIDTH_DP && screen == Screen.ORDER_DETAIL -> ui.dp(TABLET_WIDE_CONTENT_DP)
+            screenWidthDp >= TABLET_MIN_WIDTH_DP -> ui.dp(TABLET_MAX_CONTENT_DP)
+            else -> LinearLayout.LayoutParams.MATCH_PARENT
+        }
         val stickyHeader = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(20), ui.dp(14), ui.dp(20), ui.dp(10))
+            layoutParams = FrameLayout.LayoutParams(maxColPx, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
+        }
+        val stickyFooter = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(12))
             layoutParams = FrameLayout.LayoutParams(maxColPx, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL)
         }
         val column = LinearLayout(this).apply {
@@ -418,7 +428,7 @@ class MainActivity : Activity() {
             Screen.SUPPORT -> buildSupport(column, stickyHeader)
             Screen.SETTINGS -> buildSettings(column, stickyHeader)
             Screen.DEVELOPER -> buildDeveloper(column, stickyHeader)
-            Screen.ORDER_DETAIL -> buildOrderDetail(column, stickyHeader)
+            Screen.ORDER_DETAIL -> buildOrderDetail(column, stickyHeader, stickyFooter)
         }
 
         val frame = FrameLayout(this).apply {
@@ -430,23 +440,40 @@ class MainActivity : Activity() {
             setBackgroundColor(palette.bg)
             addView(frame)
         }
-        val rootView: View = if (stickyHeader.childCount > 0) {
-            column.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(28))
-            val headerFrame = FrameLayout(this).apply {
-                setBackgroundColor(palette.bg)
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-                addView(stickyHeader)
-            }
-            val divider = View(this).apply {
-                setBackgroundColor(palette.cardBorder)
-                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(1))
-            }
+        activeScrollView = scroll
+        lastAutoScrolledSignature = ""
+        val rootView: View = if (stickyHeader.childCount > 0 || stickyFooter.childCount > 0) {
+            column.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(if (stickyFooter.childCount > 0) 16 else 28))
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(palette.bg)
-                addView(headerFrame)
-                addView(divider)
+                if (stickyHeader.childCount > 0) {
+                    val headerFrame = FrameLayout(this@MainActivity).apply {
+                        setBackgroundColor(palette.bg)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                        addView(stickyHeader)
+                    }
+                    val divider = View(this@MainActivity).apply {
+                        setBackgroundColor(palette.cardBorder)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(1))
+                    }
+                    addView(headerFrame)
+                    addView(divider)
+                }
                 addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                if (stickyFooter.childCount > 0) {
+                    val footerDivider = View(this@MainActivity).apply {
+                        setBackgroundColor(palette.cardBorder)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(1))
+                    }
+                    val footerFrame = FrameLayout(this@MainActivity).apply {
+                        setBackgroundColor(palette.bg)
+                        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                        addView(stickyFooter)
+                    }
+                    addView(footerDivider)
+                    addView(footerFrame)
+                }
             }
         } else {
             scroll
@@ -2435,7 +2462,7 @@ class MainActivity : Activity() {
     // Order Detail & Companion API Helpers
     // ---------------------------------------------------------------------------------------
 
-    private fun buildOrderDetail(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
+    private fun buildOrderDetail(column: LinearLayout, stickyHeader: LinearLayout, stickyFooter: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val headerChip = ui.chip("")
         val topBar = LinearLayout(this).apply {
@@ -2453,16 +2480,7 @@ class MainActivity : Activity() {
             setPadding(0, ui.dp(4), 0, ui.dp(4))
             isClickable = true
             setOnClickListener {
-                val cur = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
-                    ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
-                val autoShown = !orderStepsExpanded && !orderStepsAutoSuppressed &&
-                    cur != null && isRunningOrderStatus(cur.status) && cur.steps.size > 1
-                if (autoShown) {
-                    orderStepsAutoSuppressed = true
-                } else {
-                    orderStepsExpanded = !orderStepsExpanded
-                    orderStepsAutoSuppressed = !orderStepsExpanded
-                }
+                orderStepsExpanded = !orderStepsExpanded
                 refreshCurrentScreen()
             }
         }
@@ -2477,8 +2495,13 @@ class MainActivity : Activity() {
             addView(stepsContainer)
         })
 
-        // Modern AI Chat Thread + Live Activity Indicator + Single-Line Composer ([+] [Input] [🎤] [↑])
+        // Modern AI Chat Thread + Pinned Live Activity & Single-Line Composer ([+] [Input] [🎤] [↑])
         val messagesContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val liveStepsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(ui.dp(4), ui.dp(2), ui.dp(4), ui.dp(4))
+        }
 
         val activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2551,11 +2574,12 @@ class MainActivity : Activity() {
 
         column.addView(ui.card().apply {
             addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
-            addView(activityRow)
-            addView(editBanner)
-            addView(detailAttachmentsScroll)
-            addView(composerRow)
         })
+        stickyFooter.addView(liveStepsContainer)
+        stickyFooter.addView(activityRow)
+        stickyFooter.addView(editBanner)
+        stickyFooter.addView(detailAttachmentsScroll)
+        stickyFooter.addView(composerRow)
 
         return {
             val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
@@ -2587,25 +2611,50 @@ class MainActivity : Activity() {
                 )
 
                 val running = isRunningOrderStatus(order.status)
-                val showSteps = orderStepsExpanded || (running && order.steps.size > 1 && !orderStepsAutoSuppressed)
-                val arrow = if (showSteps) "▴" else "▾"
+                val arrow = if (orderStepsExpanded) "▴" else "▾"
                 stepsToggle.visibility = View.VISIBLE
                 stepsToggle.update("${tr("Aktivität & Schritte", "Activity & steps")} (${order.steps.size}) $arrow")
-                stepsContainer.visibility = if (showSteps) View.VISIBLE else View.GONE
-                if (showSteps) {
-                    renderOrderSteps(stepsContainer, order.steps)
+                stepsContainer.visibility = if (orderStepsExpanded) View.VISIBLE else View.GONE
+                if (orderStepsExpanded) {
+                    renderOrderSteps(stepsContainer, order.steps, "detail_steps")
                 }
 
                 renderOrderMessages(messagesContainer, order)
 
                 if (running) {
+                    val lastSentIdx = order.steps.indexOfLast {
+                        it.label.trim().equals("Sent to PAILA", ignoreCase = true)
+                    }
+                    val turnSteps = if (lastSentIdx >= 0) order.steps.subList(lastSentIdx + 1, order.steps.size) else order.steps
+                    if (turnSteps.size > 1) {
+                        liveStepsContainer.visibility = View.VISIBLE
+                        renderOrderSteps(liveStepsContainer, turnSteps.dropLast(1), "live_steps")
+                    } else {
+                        liveStepsContainer.visibility = View.GONE
+                    }
                     val elapsedSec = ((System.currentTimeMillis() - order.updatedAt).coerceAtLeast(0L) / 1000L)
                     val lastStep = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }.orEmpty()
                     val stepSuffix = if (lastStep.isNotEmpty()) " · $lastStep" else ""
                     activityText.update("${tr("PAILA denkt nach…", "PAILA is thinking…")} (${elapsedSec}s)$stepSuffix")
                     activityRow.visibility = View.VISIBLE
                 } else {
+                    liveStepsContainer.visibility = View.GONE
                     activityRow.visibility = View.GONE
+                }
+
+                val lastMsg = order.messages.lastOrNull()
+                val scrollSig = "${order.id}|${order.messages.size}|${lastMsg?.ts}|${lastMsg?.text?.length}|${lastMsg?.draft}|$running|${order.steps.size}"
+                if (scrollSig != lastAutoScrolledSignature) {
+                    val firstLoad = !lastAutoScrolledSignature.startsWith("${order.id}|")
+                    lastAutoScrolledSignature = scrollSig
+                    val sv = activeScrollView
+                    if (sv != null) {
+                        val content = sv.getChildAt(0)
+                        val distFromBottom = if (content != null) content.bottom - (sv.height + sv.scrollY) else 0
+                        if (firstLoad || distFromBottom <= ui.dp(180)) {
+                            sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+                        }
+                    }
                 }
             }
         }
@@ -2624,7 +2673,6 @@ class MainActivity : Activity() {
                 if (selectedOrderId != order.id) {
                     editingLastPrompt = false
                     orderStepsExpanded = false
-                    orderStepsAutoSuppressed = false
                 }
                 selectedOrderId = order.id
                 selectedOrderDetail = order
@@ -2672,12 +2720,12 @@ class MainActivity : Activity() {
         return rowCard
     }
 
-    private fun renderOrderSteps(container: LinearLayout, steps: List<OrderStep>) {
+    private fun renderOrderSteps(container: LinearLayout, steps: List<OrderStep>, signatureKey: String = "detail_steps") {
         val signature = buildString {
             append(locale.name).append('|')
             steps.forEach { append(it.ts).append(':').append(it.ok).append(':').append(it.label).append('|') }
         }
-        renderIfChanged("detail_steps", signature) {
+        renderIfChanged(signatureKey, signature) {
             container.removeAllViews()
             if (steps.isEmpty()) {
                 container.addView(ui.text(tr("Noch keine Schritte protokolliert.", "No steps recorded yet."), 14f, palette.textMuted))
@@ -2706,6 +2754,7 @@ class MainActivity : Activity() {
         "Sent to PAILA", "Anfrage an PAILA gesendet" -> tr("An PAILA gesendet", "Sent to PAILA")
         "Reply received", "Antwort erhalten" -> tr("Antwort erhalten", "Reply received")
         "Execution failed", "Ausführung fehlgeschlagen" -> tr("Ausführung fehlgeschlagen", "Execution failed")
+        "Listening to voice message…" -> tr("Höre Sprachnachricht an…", "Listening to voice message…")
         "Searching the web…" -> tr("Suche im Web…", "Searching the web…")
         "Running a command…" -> tr("Führe einen Befehl aus…", "Running a command…")
         "Reading a file…" -> tr("Lese eine Datei…", "Reading a file…")
@@ -2742,10 +2791,11 @@ class MainActivity : Activity() {
                     background = PailaTheme.roundedBox(palette.bg, border, strokePx, ui.dp(14).toFloat())
                     setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
                     layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        if (isUser) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT
                     ).apply {
-                        leftMargin = ui.dp(if (isUser) 36 else 0)
+                        if (isUser) gravity = Gravity.END
+                        leftMargin = ui.dp(if (isUser) 48 else 0)
                         rightMargin = ui.dp(if (isUser) 0 else 20)
                         bottomMargin = ui.dp(if (index == messages.lastIndex) 0 else 10)
                     }
@@ -2758,7 +2808,10 @@ class MainActivity : Activity() {
                 }
                 bubble.addView(
                     ui.text("$who$timeStr", 12f, if (isUser || msg.draft) palette.accent else palette.textMuted, bold = true),
-                    ui.blockParams(bottomMarginDp = 4)
+                    LinearLayout.LayoutParams(
+                        if (isUser) LinearLayout.LayoutParams.WRAP_CONTENT else LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = ui.dp(4) }
                 )
                 val formattedUser = if (isUser) {
                     PailaHumanFormatter.formatUserMessageForDisplay(msg.text, locale)
@@ -2773,10 +2826,12 @@ class MainActivity : Activity() {
                         val attachRow = LinearLayout(this).apply {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
-                            layoutParams = ui.blockParams(
-                                topMarginDp = if (formattedUser.text.isNotBlank()) 6 else 0,
-                                bottomMarginDp = 0
-                            )
+                            layoutParams = LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply {
+                                topMargin = ui.dp(if (formattedUser.text.isNotBlank()) 6 else 0)
+                            }
                         }
                         formattedUser.attachments.forEachIndexed { attachIdx, label ->
                             val chip = ui.chip(label, palette.textPrimary).apply {
@@ -2802,7 +2857,13 @@ class MainActivity : Activity() {
                     val editRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.END
-                        layoutParams = ui.blockParams(topMarginDp = 6, bottomMarginDp = 0)
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            gravity = Gravity.END
+                            topMargin = ui.dp(6)
+                        }
                     }
                     val editBtn = ui.chip(tr("✎ Bearbeiten", "✎ Edit")).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
@@ -3610,6 +3671,8 @@ class MainActivity : Activity() {
         const val MAX_FACE_TODAY_ROWS_TABLET = 6
         const val TABLET_MIN_WIDTH_DP = 720
         const val TABLET_MAX_CONTENT_DP = 640
+        const val TABLET_WIDE_MIN_WIDTH_DP = 900
+        const val TABLET_WIDE_CONTENT_DP = 920
         const val TABLET_TALL_HEIGHT_DP = 800
         const val ALL_TODAY_PAGE_SIZE = 8
         const val DEV_UNLOCK_TAPS = 7

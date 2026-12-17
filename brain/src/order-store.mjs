@@ -45,6 +45,11 @@ function makeTitle(prompt, source = '') {
   return `${bounded.trimEnd()}…`;
 }
 
+export function isSyntheticVoicePromptText(rawText) {
+  const body = String(rawText || '').replace(ATTACHED_FILES_RE, '').trim();
+  return isSyntheticPrompt(body, SYNTHETIC_VOICE_PROMPTS);
+}
+
 /**
  * Atomic JSON store for PAILA orders and multi-turn conversation threads.
  * Persists to `<stateDir>/orders.json` with 0600 permissions.
@@ -233,6 +238,43 @@ export class OrderStore {
     order.conversationId = null;
     order.status = 'running';
     order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  /**
+   * Replaces a synthetic voice prompt in the last user message with the recognized transcript,
+   * preserving any trailing `[Attached files: ...]` block. Also updates the order title if it
+   * is still the generic synthetic voice title.
+   */
+  setLastUserTranscript(id, transcript) {
+    this.load();
+    const order = this.#findMutable(id);
+    const clean = String(transcript ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean) return structuredClone(order);
+    let lastUserIdx = -1;
+    for (let i = order.messages.length - 1; i >= 0; i--) {
+      if (order.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx < 0) return structuredClone(order);
+    const orig = String(order.messages[lastUserIdx].text || '');
+    const attachMatch = orig.match(ATTACHED_FILES_RE);
+    const body = orig.replace(ATTACHED_FILES_RE, '').trim();
+    if (!isSyntheticPrompt(body, SYNTHETIC_VOICE_PROMPTS)) {
+      return structuredClone(order);
+    }
+    const suffix = attachMatch ? `\n${attachMatch[0].trim()}` : '';
+    const nextText = `${clean}${suffix}`;
+    if (order.messages[lastUserIdx].text === nextText) return structuredClone(order);
+    order.messages[lastUserIdx].text = nextText;
+    if (lastUserIdx === 0 || order.title === 'Sprachnachricht' || order.title === 'Voice message') {
+      order.prompt = nextText;
+      order.title = makeTitle(nextText, order.source);
+    }
+    order.updatedAt = Date.now();
     this.#save();
     return structuredClone(order);
   }

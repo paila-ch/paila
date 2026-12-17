@@ -12,7 +12,7 @@ import { EdgeVoicePipeline, detectWakeWord } from './edge-voice.mjs';
 import { SipVoiceCoordinator } from './sip-voice.mjs';
 import { ApprovalRelay } from './approval-relay.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
-import { OrderStore } from './order-store.mjs';
+import { OrderStore, isSyntheticVoicePromptText } from './order-store.mjs';
 import { AgyRunner } from './agy-runner.mjs';
 import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
@@ -146,6 +146,24 @@ export function createBrainRuntime(
   let inFlightPromise = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
 
+  const TRANSCRIPT_LINE_STREAM_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]+)(?:\r?\n[ \t]*\r?\n|\r?\n)([\s\S]*)/i;
+  const TRANSCRIPT_LINE_FINAL_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]+)(?:\r?\n[ \t]*\r?\n|\r?\n|$)([\s\S]*)/i;
+  const TRANSCRIPT_PARTIAL_RE = /^\[(?:T(?:R(?:A(?:N(?:S(?:C(?:R(?:I(?:P(?:T(?:\][^\r\n]*)?)?)?)?)?)?)?)?)?)?)?$/i;
+
+  function extractTranscriptPrefix(rawText, { final = true } = {}) {
+    const s = String(rawText ?? '');
+    const trimmedStart = s.replace(/^\s+/, '');
+    const re = final ? TRANSCRIPT_LINE_FINAL_RE : TRANSCRIPT_LINE_STREAM_RE;
+    const m = trimmedStart.match(re);
+    if (m) {
+      return { transcript: m[1].trim(), body: m[2].replace(/^\s+/, ''), pending: false };
+    }
+    if (!final && TRANSCRIPT_PARTIAL_RE.test(trimmedStart)) {
+      return { transcript: '', body: '', pending: true };
+    }
+    return { transcript: '', body: s, pending: false };
+  }
+
   function runOrderTurn(orderId, promptText, source) {
     const current = orderStore.getOrder(orderId);
     if (!current) {
@@ -159,15 +177,35 @@ export function createBrainRuntime(
       let pendingDraftText = '';
       let draftTimer = null;
       const DRAFT_THROTTLE_MS = 1500;
+      const isVoiceTurn = isSyntheticVoicePromptText(promptText);
+      let appliedTranscript = '';
+
+      const applyTranscriptIfFound = (rawText, { final = true } = {}) => {
+        if (!isVoiceTurn) return { body: rawText, pending: false };
+        const parsed = extractTranscriptPrefix(rawText, { final });
+        if (parsed.transcript && parsed.transcript !== appliedTranscript) {
+          appliedTranscript = parsed.transcript;
+          try {
+            orderStore.setLastUserTranscript(orderId, parsed.transcript);
+          } catch {
+            // Ignore transcript persistence errors
+          }
+        }
+        return parsed;
+      };
 
       const flushDraft = () => {
         if (draftTimer) {
           clearTimeout(draftTimer);
           draftTimer = null;
         }
-        const text = pendingDraftText.trim();
-        if (!text) return;
+        const raw = pendingDraftText;
+        if (!raw.trim()) return;
         pendingDraftText = '';
+        const { body, pending } = applyTranscriptIfFound(raw, { final: false });
+        if (pending) return;
+        const text = body.trim();
+        if (!text) return;
         lastDraftFlushAt = Date.now();
         try {
           orderStore.upsertDraftMessage(orderId, text);
@@ -203,6 +241,9 @@ export function createBrainRuntime(
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
         let effectivePrompt = promptText;
+        if (isVoiceTurn) {
+          effectivePrompt = `${effectivePrompt}\n\n[Format: On your very first line, output ONLY "[TRANSCRIPT] " followed by a verbatim transcript of the user's voice message (no quotes or extra labels), then a blank line, then your reply.]`;
+        }
         if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
           const prior = current.messages.slice(0, -1).slice(-8);
           const transcript = prior
@@ -235,7 +276,12 @@ export function createBrainRuntime(
         }
       }
 
-      const replyText = String(res.text || res.summary || res.error || '').trim();
+      const rawReplyText = String(res.text || res.summary || res.error || '').trim();
+      const parsedReply = res.ok ? applyTranscriptIfFound(rawReplyText) : { body: rawReplyText };
+      const replyText = String(parsedReply.body || '').trim() || rawReplyText;
+      const finalSummary = res.ok && appliedTranscript
+        ? String(extractTranscriptPrefix(res.summary || replyText).body || replyText).trim()
+        : (res.summary || res.error || replyText);
       if (res.ok) {
         orderStore.addStep(orderId, { label: 'Reply received', ok: true });
       } else {
@@ -245,7 +291,7 @@ export function createBrainRuntime(
 
       const updated = orderStore.updateOrder(orderId, {
         status: res.ok ? 'done' : 'error',
-        summary: res.summary || res.error || replyText,
+        summary: finalSummary,
         conversationId: res.conversationId ?? current.conversationId ?? null,
       });
 
