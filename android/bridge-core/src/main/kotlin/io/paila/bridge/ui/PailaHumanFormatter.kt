@@ -86,6 +86,7 @@ object PailaHumanFormatter {
         "phone.media_status" to ActivityCopy("Kamera & Mikrofon geprüft", "Kamera & Mikrofon prüfen", "Checked camera & mic", "check camera & mic"),
         "phone.camera_snap" to ActivityCopy("Foto aufgenommen", "Foto aufnehmen", "Took a photo", "take a photo"),
         "phone.audio_speak" to ActivityCopy("Etwas laut gesagt", "Etwas laut sagen", "Said something out loud", "say something out loud"),
+        "phone.audio_stop" to ActivityCopy("Sprachausgabe gestoppt", "Sprachausgabe stoppen", "Stopped speaking", "stop speaking"),
         "phone.audio_record" to ActivityCopy("Audio aufgenommen", "Audio aufnehmen", "Recorded audio", "record audio"),
         "phone.audio_level" to ActivityCopy("Lautstärke gemessen", "Lautstärke messen", "Measured room noise", "measure room noise"),
         "phone.audio_play" to ActivityCopy("Ton abgespielt", "Ton abspielen", "Played sound", "play sound"),
@@ -255,6 +256,131 @@ object PailaHumanFormatter {
         val noBullets = MD_BULLET_RE.replace(noHeadings, "• ")
         val noEmph = MD_EMPH_RE.replace(noBullets) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
         return WHITESPACE_RUN.replace(noEmph, " ").trim()
+    }
+
+    /**
+     * Converts a Markdown/chat reply into clean, natural-sounding text for TTS:
+     * strips formatting symbols, URLs, and emojis, and inserts pauses at headings,
+     * bullet points, and paragraph breaks so the engine does not read punctuation
+     * or run items together.
+     */
+    fun formatForSpeech(raw: String): String {
+        if (raw.isBlank()) return ""
+        var s = raw.replace("\r\n", "\n").replace('\r', '\n')
+        // Remove fenced code block delimiters while keeping readable content.
+        s = Regex("```[a-zA-Z0-9_-]*\\n?([\\s\\S]*?)```").replace(s) { m ->
+            val inner = m.groupValues[1].trim()
+            if (inner.isEmpty()) " " else "\n$inner\n"
+        }
+        // Replace markdown links [label](url) with just label, and drop image syntax ![alt](url).
+        s = Regex("!?\\[([^\\]]*)\\]\\([^)]*\\)").replace(s) { m -> m.groupValues[1] }
+        // Drop bare URLs while preserving sentence-ending punctuation and removing empty wrappers.
+        s = Regex("https?://\\S+?(?=[.,;!?)\\]>\"']*(?:\\s|$))").replace(s, "")
+        s = Regex("\\(\\s*\\)").replace(s, "")
+        // Strip blockquote markers and heading hashes.
+        s = Regex("(?m)^\\s*>+\\s?").replace(s, "")
+        s = MD_HEADING_RE.replace(s, "")
+        // Strip bullet/numbered list prefixes and convert to line breaks with a pause.
+        // A leading German date ("15. Dezember") is content, not a list number.
+        s = Regex("(?m)^\\s*(?:[-*•·–—]|\\d+[.)](?!\\s+(?:Jan|Feb|Mär|Apr|Mai|Jun|Jul|Aug|Sep|Okt|Nov|Dez)))\\s+").replace(s, "")
+        // Strip inline bold/italic/strikethrough/code markers (including unmatched asterisks).
+        s = Regex("`([^`]*)`").replace(s) { m -> m.groupValues[1] }
+        s = Regex("~~([^~]*)~~").replace(s) { m -> m.groupValues[1] }
+        s = MD_EMPH_RE.replace(s) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
+        s = Regex("\\*([^*\\n]+)\\*").replace(s) { m -> m.groupValues[1] }
+        s = Regex("(?<!\\w)_([^_\\n]+)_(?!\\w)").replace(s) { m -> m.groupValues[1] }
+        s = s.replace("*", "").replace("`", "").replace("~", "").replace("_", " ")
+        // Turn inline separators / dashes into gentle pauses.
+        s = Regex("\\s+[•·|]\\s+").replace(s, ". ")
+        s = Regex("\\s+[–—]\\s+").replace(s, ", ")
+        s = s.replace("•", ". ").replace("·", " ")
+        // Strip emojis, pictographs, skin-tone modifiers, variation selectors, and zero-width joiners
+        // while keeping degree signs (°, ℃, ℉) intact for spoken temperatures.
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            val isDegree = cp == 0x00B0 || cp == 0x2103 || cp == 0x2109
+            val isSkinTone = cp in 0x1F3FB..0x1F3FF
+            val drop = cp == 0xFE0F || cp == 0xFE0E || cp == 0x200D || cp == 0x20E3 ||
+                isSkinTone || (!isDegree && type == Character.OTHER_SYMBOL.toInt())
+            if (!drop) sb.appendCodePoint(cp)
+            i += charCount
+        }
+        // Add a period at line endings that lack terminal punctuation so TTS pauses at headings/bullets.
+        val lines = sb.toString().split('\n')
+            .map { WHITESPACE_RUN.replace(it, " ").trim() }
+            .filter { it.isNotEmpty() }
+            .map { line ->
+                val last = line.last()
+                if (last == '.' || last == '!' || last == '?' || last == ':' || last == ';') line
+                else "$line."
+            }
+        var out = lines.joinToString(" ")
+        out = Regex("([.!?])\\s*[.,;]+").replace(out) { m -> m.groupValues[1] }
+        out = Regex(",\\s*[,.]+").replace(out, ",")
+        return WHITESPACE_RUN.replace(out, " ").trim()
+    }
+
+    /**
+     * Splits speech text into chunks of at most [maxChars] characters, preferring sentence
+     * boundaries, then clause/word boundaries, so Android/Piper TTS reads arbitrarily long
+     * replies completely and can stop promptly between sentences.
+     */
+    fun chunkForSpeech(text: String, maxChars: Int = 350): List<String> {
+        val clean = WHITESPACE_RUN.replace(text, " ").trim()
+        if (clean.isEmpty()) return emptyList()
+        val limit = maxChars.coerceAtLeast(40)
+        if (clean.length <= limit) return listOf(clean)
+        val sentences = clean.split(Regex("(?<=[.!?])\\s+")).filter { it.isNotBlank() }
+        val chunks = mutableListOf<String>()
+        val current = StringBuilder()
+
+        fun flushCurrent() {
+            if (current.isNotEmpty()) {
+                chunks.add(current.toString().trim())
+                current.setLength(0)
+            }
+        }
+
+        for (sentence in sentences) {
+            val s = sentence.trim()
+            if (s.length <= limit) {
+                if (current.isEmpty()) {
+                    current.append(s)
+                } else if (current.length + 1 + s.length <= limit) {
+                    current.append(' ').append(s)
+                } else {
+                    flushCurrent()
+                    current.append(s)
+                }
+            } else {
+                flushCurrent()
+                var rest = s
+                while (rest.length > limit) {
+                    val window = rest.substring(0, limit)
+                    val clauseCut = maxOf(
+                        window.lastIndexOf("; "),
+                        window.lastIndexOf(": "),
+                        window.lastIndexOf(", ")
+                    )
+                    val cut = if (clauseCut >= limit / 3) clauseCut else window.lastIndexOf(' ')
+                    if (cut >= limit / 3) {
+                        val end = if (window[cut] == ' ') cut else cut + 1
+                        chunks.add(rest.substring(0, end).trim())
+                        rest = rest.substring(end).trimStart()
+                    } else {
+                        chunks.add(window.trim())
+                        rest = rest.substring(limit).trimStart()
+                    }
+                }
+                if (rest.isNotEmpty()) current.append(rest)
+            }
+        }
+        flushCurrent()
+        return chunks
     }
 
     /** Returns a trimmed Telegram @BotFather token if [raw] looks like one, else null. */

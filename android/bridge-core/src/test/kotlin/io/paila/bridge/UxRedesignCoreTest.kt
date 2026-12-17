@@ -55,6 +55,51 @@ class UxRedesignCoreTest {
     }
 
     @Test
+    fun `formatForSpeech strips markdown, urls, bullets and emojis with natural pauses`() {
+        val raw = "## Deutschland & Europa\n• **Urteil**: Siehe [Bericht](https://example.com/a) – gut! 🔊\n* *House of Lords* https://t.co/xyz\nHeute 22 °C (oder 70℉) bei voice_input. 👍🏽 Siehe (https://example.com)."
+        val spoken = PailaHumanFormatter.formatForSpeech(raw)
+        assertFalse(spoken.contains("*"))
+        assertFalse(spoken.contains("#"))
+        assertFalse(spoken.contains("•"))
+        assertFalse(spoken.contains("https://"))
+        assertFalse(spoken.contains("🔊"))
+        assertFalse(spoken.contains("👍"))
+        assertFalse(spoken.contains("\uD83C\uDFFD"))
+        assertTrue(spoken.contains("Deutschland & Europa."))
+        assertTrue(spoken.contains("Urteil: Siehe Bericht, gut!"))
+        assertTrue(spoken.contains("House of Lords."))
+        assertTrue(spoken.contains("22 °C"))
+        assertTrue(spoken.contains("70℉"))
+        assertTrue(spoken.contains("voice input."))
+        assertEquals(
+            "Milch. Brot. 15. Dezember: Zahnarzt. 24. Dezember: Feier.",
+            PailaHumanFormatter.formatForSpeech("1. Milch\n2) Brot\n15. Dezember: Zahnarzt\n- 24. Dezember: Feier")
+        )
+    }
+
+    @Test
+    fun `chunkForSpeech splits long text along sentence boundaries within maxChars`() {
+        val text = (1..20).joinToString(" ") { "Das ist Satz Nummer $it mit genug Text." }
+        val chunks = PailaHumanFormatter.chunkForSpeech(text, maxChars = 120)
+        assertTrue(chunks.size > 4)
+        assertTrue(chunks.all { it.length <= 120 })
+        assertEquals(text, chunks.joinToString(" "))
+
+        val singleLong = (1..12).joinToString(", ") { "ein langer Nebensatz Nummer $it" }
+        val clauseChunks = PailaHumanFormatter.chunkForSpeech(singleLong, maxChars = 90)
+        assertTrue(clauseChunks.size >= 3)
+        assertTrue(clauseChunks.all { it.length <= 90 })
+        assertEquals(singleLong, clauseChunks.joinToString(" "))
+        assertTrue("Prefers clause over word boundaries: $clauseChunks", clauseChunks.dropLast(1).all { it.endsWith(",") })
+    }
+
+    @Test
+    fun `formatActivityLabel formats phone_audio_stop cleanly`() {
+        assertEquals("Sprachausgabe gestoppt", PailaHumanFormatter.formatActivityLabel("phone.audio_stop", true, UiLocale.DE))
+        assertEquals("Stopped speaking", PailaHumanFormatter.formatActivityLabel("phone.audio_stop", true, UiLocale.EN))
+    }
+
+    @Test
     fun `extractBotFatherToken recognizes valid bot tokens and ignores normal text`() {
         assertEquals(
             "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",

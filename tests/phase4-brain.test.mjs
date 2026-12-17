@@ -749,5 +749,150 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(vdone.messages[1].text, 'Es wird sonnig.');
     assert.equal(vdone.summary, 'Es wird sonnig.');
     assert.ok(vdone.steps.some((s) => s.label === 'Listening to voice message…'));
+
+    // Multi-turn voice reply without conversationId preserves both [TRANSCRIPT] format and prior history
+    const multiVoicePrompts = [];
+    const multiRunner = {
+      checkAvailable: async () => ({ installed: true, loggedIn: true }),
+      runPrompt: async (prompt) => {
+        multiVoicePrompts.push(prompt);
+        return {
+          ok: true,
+          text: '[TRANSCRIPT] Und morgen?\n\nMorgen wird es bewölkt.',
+          summary: '[TRANSCRIPT] Und morgen?\n\nMorgen wird es bewölkt.',
+          conversationId: null,
+        };
+      },
+    };
+    const mrt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      { agyRunner: multiRunner }
+    );
+    const mo = mrt.orderStore.createOrder({ prompt: 'Wetter heute?', source: 'app' });
+    mrt.orderStore.appendMessage(mo.id, { role: 'assistant', text: 'Heute 20 Grad.' });
+    const voiceReplyPrompt = 'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.\n[Attached files: /tmp/reply.wav]';
+    mrt.orderStore.appendMessage(mo.id, { role: 'user', text: voiceReplyPrompt });
+    const mdone = await mrt.replyOrder(mo, voiceReplyPrompt);
+    assert.match(multiVoicePrompts[0], /\[TRANSCRIPT\]/);
+    assert.match(multiVoicePrompts[0], /Previous conversation in this order/);
+    assert.equal(mdone.title, 'Wetter heute?');
+    assert.equal(mdone.messages.at(-2).text, 'Und morgen?\n[Attached files: /tmp/reply.wav]');
+    assert.equal(mdone.messages.at(-1).text, 'Morgen wird es bewölkt.');
+
+    // Stream UTF-8 multi-byte chunk splitting and non-SUCCESS result status without error text
+    const utf8Text = 'Grüße aus Zürich…';
+    const utf8Line = JSON.stringify({
+      event: 'step_update',
+      step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: utf8Text },
+    }) + '\n' + JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS', response: utf8Text },
+    }) + '\n';
+    const utf8Buf = Buffer.from(utf8Line, 'utf8');
+    const splitAt = utf8Buf.indexOf(Buffer.from('ü', 'utf8')) + 1; // split mid-codepoint!
+    const splitRunner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      tokenPaths: [tokenFile],
+      spawnFn: () => {
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        setTimeout(() => {
+          child.stdout.emit('data', utf8Buf.subarray(0, splitAt));
+          child.stdout.emit('data', utf8Buf.subarray(splitAt));
+          child.emit('close', 0);
+        }, 5);
+        return child;
+      },
+    });
+    const streamedUtf8 = [];
+    const utf8Res = await splitRunner.runPrompt('utf8', {
+      onProgress: (ev) => {
+        if (ev.type === 'text') streamedUtf8.push(ev.text);
+      },
+    });
+    assert.equal(utf8Res.ok, true);
+    assert.equal(streamedUtf8[0], utf8Text);
+
+    const statusErrRunner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      tokenPaths: [tokenFile],
+      spawnFn: () => createFakeChild({
+        stdout: JSON.stringify({ event: 'result', result: { status: 'FAILED' } }) + '\n',
+        exitCode: 0,
+      }),
+    });
+    const statusErrRes = await statusErrRunner.runPrompt('fail status', { onProgress: () => {} });
+    assert.equal(statusErrRes.ok, false);
+    assert.match(statusErrRes.error, /FAILED/);
+
+    // A blank result response falls back to the streamed text instead of losing the reply
+    const blankRunner = new AgyRunner({
+      tokenPaths: [tokenFile],
+      spawnFn: () => createFakeChild({
+        stdout: [
+          { event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: 'Streamed' } },
+          { event: 'result', result: { status: 'SUCCESS', response: '' } },
+        ].map((e) => JSON.stringify(e)).join('\n'),
+      }),
+    });
+    const blankRes = await blankRunner.runPrompt('blank', { onProgress: () => {} });
+    assert.equal(blankRes.ok, true);
+    assert.equal(blankRes.text, 'Streamed');
+  });
+
+  it('ignores late progress after a turn, clears stale drafts on reload, and never shows the transcript marker', async () => {
+    const stateDir = path.join(tmpDir, 'late-progress-state');
+    const cfg = loadConfig({ env: { PAILA_STATE_DIR: stateDir } });
+    const voicePrompt = 'Please listen to this voice message and handle my request directly.\n[Attached files: /tmp/v.wav]';
+    let reply = '';
+    let progress = null;
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      {
+        agyRunner: {
+          checkAvailable: async () => ({ installed: true, loggedIn: true }),
+          runPrompt: async (_prompt, { onProgress }) => {
+            progress = onProgress;
+            onProgress({ type: 'text', text: 'Partial' });
+            return { ok: true, text: reply, summary: reply, conversationId: null };
+          },
+        },
+      }
+    );
+
+    reply = 'Final answer';
+    const done = await rt.executeOrder(rt.orderStore.createOrder({ prompt: 'Hello', source: 'app' }));
+    progress({ type: 'text', text: 'Late buffered output' });
+    progress({ type: 'step', label: 'Late step' });
+    assert.deepEqual(rt.orderStore.getOrder(done.id), done);
+    assert.deepEqual(done.messages.map((m) => m.text), ['Hello', 'Final answer']);
+
+    for (const [raw, userText, expected] of [
+      ['[TRANSCRIPT]\n\nI could not hear anything.', voicePrompt, 'I could not hear anything.'],
+      ['[TRANSCRIPT] Just a note', 'Just a note\n[Attached files: /tmp/v.wav]', 'Just a note'],
+    ]) {
+      reply = raw;
+      const o = await rt.executeOrder(rt.orderStore.createOrder({ prompt: voicePrompt, source: 'app' }));
+      assert.equal(o.messages[0].text, userText);
+      assert.equal(o.messages.at(-1).text, expected);
+      assert.equal(o.summary.includes('[TRANSCRIPT]'), false);
+    }
+
+    // A transcript recognized in a later turn names the order but keeps its original prompt
+    const multi = rt.orderStore.createOrder({ prompt: voicePrompt, source: 'app' });
+    rt.orderStore.appendMessage(multi.id, { role: 'user', text: voicePrompt });
+    const named = rt.orderStore.setLastUserTranscript(multi.id, 'Weather tomorrow?');
+    assert.equal(named.title, 'Weather tomorrow?');
+    assert.equal(named.prompt, voicePrompt);
+
+    const crashed = rt.orderStore.createOrder({ prompt: 'Crash', source: 'app' });
+    rt.orderStore.upsertDraftMessage(crashed.id, 'Half a reply');
+    const reloaded = new OrderStore({ stateDir }).getOrder(crashed.id);
+    assert.equal(reloaded.messages[1].text, 'Half a reply');
+    assert.equal(reloaded.messages[1].draft, undefined);
   });
 });

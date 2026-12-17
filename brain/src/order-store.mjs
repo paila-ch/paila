@@ -270,8 +270,8 @@ export class OrderStore {
     const nextText = `${clean}${suffix}`;
     if (order.messages[lastUserIdx].text === nextText) return structuredClone(order);
     order.messages[lastUserIdx].text = nextText;
+    if (lastUserIdx === 0) order.prompt = nextText;
     if (lastUserIdx === 0 || order.title === 'Sprachnachricht' || order.title === 'Voice message') {
-      order.prompt = nextText;
       order.title = makeTitle(nextText, order.source);
     }
     order.updatedAt = Date.now();
@@ -354,12 +354,8 @@ export class OrderStore {
       messages: Array.isArray(raw.messages)
         ? raw.messages
             .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
-            .map((m) => ({
-              role: m.role,
-              text: m.text,
-              ts: Number.isFinite(m.ts) ? m.ts : now,
-              ...(m.draft === true ? { draft: true } : {}),
-            }))
+            // Drop any `draft` flag: no turn survives a restart, so a persisted draft is never resumed.
+            .map((m) => ({ role: m.role, text: m.text, ts: Number.isFinite(m.ts) ? m.ts : now }))
         : [],
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,

@@ -27,7 +27,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Size
+import io.paila.bridge.ui.PailaHumanFormatter
 import io.paila.bridge.ui.PailaTheme
 import org.json.JSONArray
 import org.json.JSONObject
@@ -69,6 +71,47 @@ class MediaProvider(private val context: Context) {
     @Volatile private var interactiveSampleRate: Int = 16_000
     @Volatile private var ttsReady = false
     @Volatile private var tts: TextToSpeech? = null
+    @Volatile private var speakingNow = false
+    @Volatile private var stopPending = false
+    @Volatile private var activeSpeechTagValue: String? = null
+    private var speechGeneration = 0L
+    private var activeLastUtteranceId: String? = null
+    @Volatile private var speakingChangedListener: ((Boolean, String?) -> Unit)? = null
+
+    fun setOnSpeakingChangedListener(listener: ((Boolean, String?) -> Unit)?) {
+        speakingChangedListener = listener
+    }
+
+    fun isSpeaking(): Boolean =
+        speakingNow || (!stopPending && try { tts?.isSpeaking == true } catch (_: Exception) { false })
+
+    fun activeSpeechTag(): String? = if (speakingNow) activeSpeechTagValue else null
+
+    private fun notifySpeakingChanged(speaking: Boolean, tag: String?) {
+        try {
+            speakingChangedListener?.invoke(speaking, tag)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Immediately halts any active or queued TTS playback. */
+    fun stopSpeaking(): JSONObject {
+        val wasSpeaking: Boolean
+        synchronized(ttsLock) {
+            wasSpeaking = speakingNow || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
+            speechGeneration += 1
+            activeLastUtteranceId = null
+            speakingNow = false
+            stopPending = true
+            activeSpeechTagValue = null
+            try {
+                tts?.stop()
+            } catch (_: Exception) {
+            }
+        }
+        notifySpeakingChanged(false, null)
+        return JSONObject().put("ok", true).put("stopped", wasSpeaking)
+    }
 
     fun initTts() {
         synchronized(ttsLock) {
@@ -79,7 +122,14 @@ class MediaProvider(private val context: Context) {
 
     /** Re-binds the TTS engine (e.g. after switching between System / Dii / Kerstin / Thorsten). */
     fun reinitTts(enginePackage: String? = SherpaVoiceManager.preferredEnginePackage(context)) {
+        val wasSpeaking: Boolean
         synchronized(ttsLock) {
+            wasSpeaking = speakingNow || (try { tts?.isSpeaking == true } catch (_: Exception) { false })
+            speechGeneration += 1
+            activeLastUtteranceId = null
+            speakingNow = false
+            stopPending = true
+            activeSpeechTagValue = null
             try {
                 tts?.stop()
                 tts?.shutdown()
@@ -89,6 +139,7 @@ class MediaProvider(private val context: Context) {
             ttsReady = false
             createTtsLocked(enginePackage)
         }
+        if (wasSpeaking) notifySpeakingChanged(false, null)
     }
 
     private fun createTtsLocked(enginePackage: String?) {
@@ -100,6 +151,55 @@ class MediaProvider(private val context: Context) {
                 ttsReady = (status == TextToSpeech.SUCCESS)
                 if (ttsReady) {
                     active.language = Locale.getDefault()
+                    active.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            val tag = synchronized(ttsLock) {
+                                if (utteranceId == null || !utteranceId.startsWith("g${speechGeneration}:")) return
+                                speakingNow = true
+                                stopPending = false
+                                activeSpeechTagValue
+                            }
+                            notifySpeakingChanged(true, tag)
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            val finished = synchronized(ttsLock) {
+                                if (utteranceId != null && utteranceId == activeLastUtteranceId) {
+                                    speakingNow = false
+                                    activeSpeechTagValue = null
+                                    activeLastUtteranceId = null
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (finished) notifySpeakingChanged(false, null)
+                        }
+
+                        @Deprecated("Deprecated in API 21")
+                        override fun onError(utteranceId: String?) {
+                            // One failed chunk does not end the batch; only the last utterance does.
+                            onDone(utteranceId)
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            onDone(utteranceId)
+                        }
+
+                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                            val finished = synchronized(ttsLock) {
+                                if (utteranceId == null || utteranceId.startsWith("g${speechGeneration}:")) {
+                                    speakingNow = false
+                                    activeSpeechTagValue = null
+                                    activeLastUtteranceId = null
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            if (finished) notifySpeakingChanged(false, null)
+                        }
+                    })
                 }
             }
         }
@@ -113,12 +213,20 @@ class MediaProvider(private val context: Context) {
 
     fun shutdown() {
         stopInteractiveRecording()
+        val wasSpeaking: Boolean
         synchronized(ttsLock) {
+            wasSpeaking = speakingNow
+            speechGeneration += 1
+            activeLastUtteranceId = null
+            speakingNow = false
+            stopPending = true
+            activeSpeechTagValue = null
             tts?.stop()
             tts?.shutdown()
             tts = null
             ttsReady = false
         }
+        if (wasSpeaking) notifySpeakingChanged(false, null)
     }
 
     /**
@@ -141,6 +249,7 @@ class MediaProvider(private val context: Context) {
             if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 return false
             }
+            stopSpeaking()
             val safeRate = if (sampleRate in listOf(8_000, 16_000, 22_050, 44_100)) sampleRate else 16_000
             val safeMaxSec = maxDurationSec.coerceIn(5, 120)
             val minBuf = AudioRecord.getMinBufferSize(safeRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -288,8 +397,9 @@ class MediaProvider(private val context: Context) {
     }
 
     /**
-     * Queues [text] for playback on the loudspeaker. Supports optional locale, rate, pitch,
-     * speakerphone routing, and music volume percentage (0..100).
+     * Speaks [text] on the loudspeaker. Supports optional locale, rate, pitch, speakerphone
+     * routing, and music volume percentage (0..100). With [flush] (default) it replaces any
+     * current playback, otherwise it is queued after it.
      */
     fun speak(
         text: String,
@@ -297,10 +407,21 @@ class MediaProvider(private val context: Context) {
         rate: Float? = null,
         pitch: Float = 1.0f,
         speakerphone: Boolean = true,
-        volumePct: Int? = null
+        volumePct: Int? = null,
+        flush: Boolean = true,
+        tag: String? = null
     ): JSONObject {
         if (text.isBlank()) {
             return JSONObject().put("ok", false).put("error", "Missing 'text'")
+        }
+        val spokenText = PailaHumanFormatter.formatForSpeech(text)
+        if (spokenText.isBlank()) {
+            return JSONObject().put("ok", false).put("error", "No speakable text")
+        }
+        val maxChunk = minOf(350, TextToSpeech.getMaxSpeechInputLength().coerceAtLeast(200))
+        val chunks = PailaHumanFormatter.chunkForSpeech(spokenText, maxChunk)
+        if (chunks.isEmpty()) {
+            return JSONObject().put("ok", false).put("error", "No speakable text")
         }
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audio != null) {
@@ -311,15 +432,24 @@ class MediaProvider(private val context: Context) {
                 setStreamVolumePct(audio, AudioManager.STREAM_MUSIC, 65)
             }
         }
-        val utteranceId = UUID.randomUUID().toString()
+        val batchId = UUID.randomUUID().toString()
         val rawRate = rate ?: PailaTheme.ttsRate(context)
         val safeRate = (if (rawRate.isFinite()) rawRate else PailaTheme.DEFAULT_TTS_RATE).coerceIn(0.4f, 2.5f)
         val safePitch = (if (pitch.isFinite()) pitch else 1.0f).coerceIn(0.5f, 2.0f)
+        var queued = 0
+        var lastResult = TextToSpeech.ERROR
+        var wasSpeakingBefore = false
+        var errorMsg: String? = null
         val result = synchronized(ttsLock) {
             val engine = tts
             if (!ttsReady || engine == null) {
                 return JSONObject().put("ok", false).put("error", "TextToSpeech engine not ready")
             }
+            wasSpeakingBefore = speakingNow
+            if (flush || !speakingNow) {
+                speechGeneration += 1
+            }
+            val gen = speechGeneration
             val previousVoice = try { engine.voice } catch (_: Exception) { null }
             val switched = locale != null && try {
                 engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE &&
@@ -330,11 +460,38 @@ class MediaProvider(private val context: Context) {
             try {
                 engine.setSpeechRate(safeRate)
                 engine.setPitch(safePitch)
-                engine.speak(text, TextToSpeech.QUEUE_ADD, null, utteranceId)
+                var lastId: String? = null
+                chunks.forEachIndexed { idx, chunk ->
+                    val mode = if (idx == 0 && flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                    val uid = "g${gen}:${batchId}:${idx}"
+                    val r = engine.speak(chunk, mode, null, uid)
+                    lastResult = r
+                    if (r == TextToSpeech.SUCCESS) {
+                        queued += 1
+                        lastId = uid
+                    }
+                }
+                if (queued > 0) {
+                    activeLastUtteranceId = lastId
+                    activeSpeechTagValue = tag
+                    speakingNow = true
+                    stopPending = false
+                } else if (flush || !speakingNow) {
+                    activeLastUtteranceId = null
+                    speakingNow = false
+                    stopPending = flush
+                    activeSpeechTagValue = null
+                }
+                if (queued > 0) TextToSpeech.SUCCESS else lastResult
             } catch (e: Exception) {
-                return JSONObject()
-                    .put("ok", false)
-                    .put("error", e.message ?: e.javaClass.simpleName)
+                if (flush) {
+                    activeLastUtteranceId = null
+                    speakingNow = false
+                    stopPending = true
+                    activeSpeechTagValue = null
+                }
+                errorMsg = e.message ?: e.javaClass.simpleName
+                TextToSpeech.ERROR
             } finally {
                 if (switched) {
                     try {
@@ -348,9 +505,18 @@ class MediaProvider(private val context: Context) {
                 }
             }
         }
+        if (result == TextToSpeech.SUCCESS) {
+            notifySpeakingChanged(true, tag)
+        } else if (wasSpeakingBefore && flush) {
+            notifySpeakingChanged(false, null)
+        }
+        if (errorMsg != null) {
+            return JSONObject().put("ok", false).put("error", errorMsg)
+        }
         return JSONObject()
             .put("ok", result == TextToSpeech.SUCCESS)
-            .put("utteranceId", utteranceId)
+            .put("utteranceId", batchId)
+            .put("chunks", queued)
             .put("rate", roundTwoDecimals(safeRate))
             .put("pitch", roundTwoDecimals(safePitch))
     }

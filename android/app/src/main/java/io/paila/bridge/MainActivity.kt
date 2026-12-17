@@ -166,6 +166,9 @@ class MainActivity : Activity() {
     private var orderStepsExpanded = false
     private var activeScrollView: ScrollView? = null
     private var lastAutoScrolledSignature = ""
+    private var isSpeakingTts = false
+    private var speakingMessageTag: String? = null
+    private var boundMediaProvider: io.paila.bridge.capabilities.MediaProvider? = null
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
     private var voiceSwitchStatus = ""
@@ -204,8 +207,28 @@ class MainActivity : Activity() {
     private val bridgeStateListener: () -> Unit = {
         runOnUiThread {
             if (!isFinishing && !isDestroyed) {
+                bindSpeakingListener()
                 syncLockTaskIfRequested()
                 refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun bindSpeakingListener() {
+        val media = PailaBridgeService.activeMediaProvider
+        if (media === boundMediaProvider) return
+        boundMediaProvider?.setOnSpeakingChangedListener(null)
+        boundMediaProvider = media
+        isSpeakingTts = media?.isSpeaking() == true
+        speakingMessageTag = media?.activeSpeechTag()
+        media?.setOnSpeakingChangedListener { speaking, tag ->
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                isSpeakingTts = speaking
+                speakingMessageTag = if (speaking) tag else null
+                if (screen == Screen.ORDER_DETAIL || screen == Screen.FACE) {
+                    refreshCurrentScreen()
+                }
             }
         }
     }
@@ -258,11 +281,15 @@ class MainActivity : Activity() {
         super.onStart()
         isActivityStarted = true
         PailaBridgeService.addStateListener(bridgeStateListener)
+        bindSpeakingListener()
         startPolling()
     }
 
     override fun onStop() {
         isActivityStarted = false
+        boundMediaProvider?.setOnSpeakingChangedListener(null)
+        boundMediaProvider = null
+        PailaBridgeService.activeMediaProvider?.setOnSpeakingChangedListener(null)
         if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
             PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
             inAppRecordingForReply = false
@@ -286,6 +313,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        bindSpeakingListener()
         syncLockTaskIfRequested()
         checkClipboardForBotToken()
         refreshCurrentScreen()
@@ -334,6 +362,7 @@ class MainActivity : Activity() {
                                 if (updated != null) {
                                     upsertCachedOrder(updated)
                                     if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                    startPolling()
                                 } else {
                                     toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
                                 }
@@ -402,7 +431,8 @@ class MainActivity : Activity() {
 
         val screenWidthDp = resources.configuration.screenWidthDp
         val maxColPx = when {
-            screenWidthDp >= TABLET_WIDE_MIN_WIDTH_DP && screen == Screen.ORDER_DETAIL -> ui.dp(TABLET_WIDE_CONTENT_DP)
+            screenWidthDp >= TABLET_WIDE_MIN_WIDTH_DP && screen == Screen.ORDER_DETAIL ->
+                if (screenWidthDp <= TABLET_WIDE_CONTENT_DP) LinearLayout.LayoutParams.MATCH_PARENT else ui.dp(TABLET_WIDE_CONTENT_DP)
             screenWidthDp >= TABLET_MIN_WIDTH_DP -> ui.dp(TABLET_MAX_CONTENT_DP)
             else -> LinearLayout.LayoutParams.MATCH_PARENT
         }
@@ -480,7 +510,9 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             rootView.setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                )
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
             }
@@ -753,11 +785,18 @@ class MainActivity : Activity() {
             }
         }
         val pauseButton = ui.pill("", PillStyle.QUIET) { togglePauseSwitch() }
+        val faceStopSpeakingBtn = ui.pill(tr("⏹  Vorlesen stoppen", "⏹  Stop speaking"), PillStyle.ACCENT) {
+            PailaBridgeService.activeMediaProvider?.stopSpeaking()
+        }.apply {
+            visibility = View.GONE
+            layoutParams = ui.blockParams(bottomMarginDp = 10)
+        }
         val controlsRow = ui.row(talkButton, typeToggleButton).apply {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(10)
         }
         val everydayControls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            addView(faceStopSpeakingBtn)
             layoutParams = ui.blockParams(bottomMarginDp = 12)
             addView(controlsRow)
         }
@@ -885,6 +924,7 @@ class MainActivity : Activity() {
                 typeCard.visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
                 typeToggleButton.update(if (typeBoxExpanded) tr("⌨  Schliessen", "⌨  Close") else tr("⌨  Tippen", "⌨  Type"))
                 pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
+                faceStopSpeakingBtn.visibility = if (isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true) View.VISIBLE else View.GONE
                 ui.setPillEnabled(talkButton, (!snap.paused && state != CompanionState.OFFLINE && !voiceUploadInFlight) || recActive)
 
                 renderToday(todayList, allLink)
@@ -2363,6 +2403,7 @@ class MainActivity : Activity() {
     private fun togglePauseSwitch() {
         val gate = PailaBridgeService.activePolicyGate
         val nextPaused = !isPaused()
+        if (nextPaused) PailaBridgeService.activeMediaProvider?.stopSpeaking()
         gate?.paused = nextPaused
         prefs.edit().putBoolean(PailaBridgeService.KEY_PAUSED, nextPaused).apply()
         showWhisper(
@@ -2575,6 +2616,26 @@ class MainActivity : Activity() {
         column.addView(ui.card().apply {
             addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
         })
+        val detailStopSpeakingBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            background = PailaTheme.roundedBox(palette.bg, palette.accent, strokePx, ui.dp(12).toFloat())
+            setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6))
+            layoutParams = ui.blockParams(bottomMarginDp = 6)
+            addView(
+                ui.text(tr("🔊 PAILA liest vor…", "🔊 PAILA is speaking…"), 13f, palette.accent, bold = true),
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            addView(
+                ui.chip(tr("⏹ Stoppen", "⏹ Stop"), palette.accent).apply {
+                    isClickable = true
+                    setOnClickListener { PailaBridgeService.activeMediaProvider?.stopSpeaking() }
+                }
+            )
+        }
+        stickyFooter.addView(detailStopSpeakingBar)
         stickyFooter.addView(liveStepsContainer)
         stickyFooter.addView(activityRow)
         stickyFooter.addView(editBanner)
@@ -2595,10 +2656,13 @@ class MainActivity : Activity() {
             micBtn.isEnabled = !anyRunning || replyRecActive
             micBtn.alpha = if (anyRunning && !replyRecActive) 0.4f else 1f
             micBtn.text = if (replyRecActive) "⏹" else "🎤"
+            val speakingNow = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true
+            detailStopSpeakingBar.visibility = if (speakingNow) View.VISIBLE else View.GONE
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
                 stepsToggle.visibility = View.GONE
+                liveStepsContainer.visibility = View.GONE
                 activityRow.visibility = View.GONE
             } else {
                 val (statusLabel, statusColor) = formatOrderStatus(order.status)
@@ -2628,11 +2692,13 @@ class MainActivity : Activity() {
                     val turnSteps = if (lastSentIdx >= 0) order.steps.subList(lastSentIdx + 1, order.steps.size) else order.steps
                     if (turnSteps.size > 1) {
                         liveStepsContainer.visibility = View.VISIBLE
-                        renderOrderSteps(liveStepsContainer, turnSteps.dropLast(1), "live_steps")
+                        renderOrderSteps(liveStepsContainer, turnSteps.dropLast(1).takeLast(MAX_LIVE_FOOTER_STEPS), "live_steps")
                     } else {
                         liveStepsContainer.visibility = View.GONE
                     }
-                    val elapsedSec = ((System.currentTimeMillis() - order.updatedAt).coerceAtLeast(0L) / 1000L)
+                    // Streamed steps/drafts keep bumping updatedAt, so count from the start of this turn.
+                    val turnStartedAt = order.steps.getOrNull(lastSentIdx)?.ts?.takeIf { it > 0L } ?: order.updatedAt
+                    val elapsedSec = ((System.currentTimeMillis() - turnStartedAt).coerceAtLeast(0L) / 1000L)
                     val lastStep = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }.orEmpty()
                     val stepSuffix = if (lastStep.isNotEmpty()) " · $lastStep" else ""
                     activityText.update("${tr("PAILA denkt nach…", "PAILA is thinking…")} (${elapsedSec}s)$stepSuffix")
@@ -2652,7 +2718,14 @@ class MainActivity : Activity() {
                         val content = sv.getChildAt(0)
                         val distFromBottom = if (content != null) content.bottom - (sv.height + sv.scrollY) else 0
                         if (firstLoad || distFromBottom <= ui.dp(180)) {
-                            sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+                            sv.post {
+                                if (!isFinishing && !isDestroyed) {
+                                    val child = sv.getChildAt(0)
+                                    if (child != null) {
+                                        sv.scrollTo(0, maxOf(0, child.height - sv.height))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -2771,8 +2844,11 @@ class MainActivity : Activity() {
     private fun renderOrderMessages(container: LinearLayout, order: PailaOrder) {
         val messages = order.messages
         val anyRunning = isAnyOrderRunning()
+        val speakingNow = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true
+        val speakingTag = if (speakingNow) (speakingMessageTag ?: PailaBridgeService.activeMediaProvider?.activeSpeechTag()) else null
         val signature = buildString {
-            append(locale.name).append('|').append(order.status).append('|').append(anyRunning).append('|')
+            append(locale.name).append('|').append(order.status).append('|').append(anyRunning)
+                .append('|').append(speakingNow).append('|').append(speakingTag.orEmpty()).append('|')
             messages.forEach { append(it.ts).append(':').append(it.role).append(':').append(it.draft).append(':').append(it.text).append('|') }
         }
         renderIfChanged("detail_messages", signature) {
@@ -2820,7 +2896,13 @@ class MainActivity : Activity() {
                 }
                 if (formattedUser != null) {
                     if (formattedUser.text.isNotBlank()) {
-                        bubble.addView(ui.text(renderSimpleMarkdown(formattedUser.text), 14f, palette.textPrimary))
+                        bubble.addView(
+                            ui.text(renderSimpleMarkdown(formattedUser.text), 14f, palette.textPrimary),
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT,
+                                LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                        )
                     }
                     if (formattedUser.attachments.isNotEmpty()) {
                         val attachRow = LinearLayout(this).apply {
@@ -2882,7 +2964,7 @@ class MainActivity : Activity() {
                     bubble.addView(editRow)
                 }
 
-                if (!isUser && msg.text.isNotBlank()) {
+                if (!isUser && !msg.draft && msg.text.isNotBlank()) {
                     val actionsRow = LinearLayout(this).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
@@ -2898,14 +2980,23 @@ class MainActivity : Activity() {
                             toast(tr("Kopiert.", "Copied."))
                         }
                     }
-                    val speakBtn = ui.chip(tr("🔊 Vorlesen", "🔊 Speak")).apply {
+                    val msgSpeakTag = "${order.id}:$index:${msg.ts}"
+                    val isSpeakingThis = speakingNow && speakingTag == msgSpeakTag
+                    val speakBtn = ui.chip(
+                        if (isSpeakingThis) tr("⏹ Stoppen", "⏹ Stop") else tr("🔊 Vorlesen", "🔊 Speak"),
+                        if (isSpeakingThis) palette.accent else palette.textPrimary
+                    ).apply {
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                         setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3))
                         isClickable = true
                         setOnClickListener {
-                            val clean = PailaHumanFormatter.stripMarkdownForPreview(msg.text)
-                            val loc = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
-                            PailaBridgeService.activeMediaProvider?.speak(clean.take(500), loc)
+                            val media = PailaBridgeService.activeMediaProvider ?: return@setOnClickListener
+                            if (media.isSpeaking() && media.activeSpeechTag() == msgSpeakTag) {
+                                media.stopSpeaking()
+                            } else {
+                                val loc = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
+                                media.speak(msg.text, loc, flush = true, tag = msgSpeakTag)
+                            }
                         }
                     }
                     actionsRow.addView(copyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = ui.dp(6) })
@@ -2930,6 +3021,7 @@ class MainActivity : Activity() {
                                         if (updated != null) {
                                             upsertCachedOrder(updated)
                                             if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                            startPolling()
                                         } else {
                                             toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
                                         }
@@ -3277,6 +3369,7 @@ class MainActivity : Activity() {
                     editingLastPrompt = false
                     upsertCachedOrder(updated)
                     if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                    startPolling()
                     refreshCurrentScreen()
                 } else {
                     toast(tr("Anfrage läuft noch oder Gehirn nicht erreichbar.", "Request still running or brain unreachable."))
@@ -3364,6 +3457,7 @@ class MainActivity : Activity() {
                                 editingLastPrompt = false
                                 upsertCachedOrder(updated)
                                 if (updated.id == selectedOrderId) selectedOrderDetail = updated
+                                startPolling()
                             } else {
                                 toast(tr("Antwort konnte nicht gesendet werden.", "Couldn't send voice reply."))
                             }
@@ -3630,39 +3724,54 @@ class MainActivity : Activity() {
                 else -> rawLine
             }
             val lineStart = out.length
-            var pos = 0
-            while (pos < lineText.length) {
-                when {
-                    lineText.startsWith("**", pos) -> {
-                        val end = lineText.indexOf("**", pos + 2)
-                        if (end > pos + 2) {
-                            val spanStart = out.length
-                            out.append(lineText.substring(pos + 2, end))
-                            out.setSpan(StyleSpan(Typeface.BOLD), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                            pos = end + 2
-                        } else {
-                            out.append(lineText[pos++])
-                        }
-                    }
-                    lineText[pos] == '`' -> {
-                        val end = lineText.indexOf('`', pos + 1)
-                        if (end > pos + 1) {
-                            val spanStart = out.length
-                            out.append(lineText.substring(pos + 1, end))
-                            out.setSpan(TypefaceSpan("monospace"), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                            pos = end + 1
-                        } else {
-                            out.append(lineText[pos++])
-                        }
-                    }
-                    else -> out.append(lineText[pos++])
-                }
-            }
+            appendInlineMarkdown(out, lineText)
             if (isHeading && out.length > lineStart) {
                 out.setSpan(StyleSpan(Typeface.BOLD), lineStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
         return out
+    }
+
+    private fun appendInlineMarkdown(out: SpannableStringBuilder, text: String) {
+        var pos = 0
+        while (pos < text.length) {
+            when {
+                text.startsWith("**", pos) -> {
+                    val end = text.indexOf("**", pos + 2)
+                    if (end > pos + 2) {
+                        val spanStart = out.length
+                        appendInlineMarkdown(out, text.substring(pos + 2, end))
+                        out.setSpan(StyleSpan(Typeface.BOLD), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        pos = end + 2
+                    } else {
+                        out.append(text[pos++])
+                    }
+                }
+                text[pos] == '*' && pos + 1 < text.length && text[pos + 1] != ' ' -> {
+                    val end = text.indexOf('*', pos + 1)
+                    if (end > pos + 1 && text[end - 1] != ' ') {
+                        val spanStart = out.length
+                        appendInlineMarkdown(out, text.substring(pos + 1, end))
+                        out.setSpan(StyleSpan(Typeface.ITALIC), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        pos = end + 1
+                    } else {
+                        out.append(text[pos++])
+                    }
+                }
+                text[pos] == '`' -> {
+                    val end = text.indexOf('`', pos + 1)
+                    if (end > pos + 1) {
+                        val spanStart = out.length
+                        out.append(text.substring(pos + 1, end))
+                        out.setSpan(TypefaceSpan("monospace"), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        pos = end + 1
+                    } else {
+                        out.append(text[pos++])
+                    }
+                }
+                else -> out.append(text[pos++])
+            }
+        }
     }
 
     private companion object {
@@ -3674,6 +3783,7 @@ class MainActivity : Activity() {
         const val TABLET_WIDE_MIN_WIDTH_DP = 900
         const val TABLET_WIDE_CONTENT_DP = 920
         const val TABLET_TALL_HEIGHT_DP = 800
+        const val MAX_LIVE_FOOTER_STEPS = 3
         const val ALL_TODAY_PAGE_SIZE = 8
         const val DEV_UNLOCK_TAPS = 7
         const val WHISPER_FADE_MS = 4000L

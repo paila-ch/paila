@@ -146,8 +146,8 @@ export function createBrainRuntime(
   let inFlightPromise = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
 
-  const TRANSCRIPT_LINE_STREAM_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]+)(?:\r?\n[ \t]*\r?\n|\r?\n)([\s\S]*)/i;
-  const TRANSCRIPT_LINE_FINAL_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]+)(?:\r?\n[ \t]*\r?\n|\r?\n|$)([\s\S]*)/i;
+  const TRANSCRIPT_LINE_STREAM_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]*)(?:\r?\n[ \t]*\r?\n|\r?\n)([\s\S]*)/i;
+  const TRANSCRIPT_LINE_FINAL_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]*)(?:\r?\n[ \t]*\r?\n|\r?\n|$)([\s\S]*)/i;
   const TRANSCRIPT_PARTIAL_RE = /^\[(?:T(?:R(?:A(?:N(?:S(?:C(?:R(?:I(?:P(?:T(?:\][^\r\n]*)?)?)?)?)?)?)?)?)?)?)?$/i;
 
   function extractTranscriptPrefix(rawText, { final = true } = {}) {
@@ -176,6 +176,7 @@ export function createBrainRuntime(
       let lastDraftFlushAt = 0;
       let pendingDraftText = '';
       let draftTimer = null;
+      let turnClosed = false;
       const DRAFT_THROTTLE_MS = 1500;
       const isVoiceTurn = isSyntheticVoicePromptText(promptText);
       let appliedTranscript = '';
@@ -215,7 +216,8 @@ export function createBrainRuntime(
       };
 
       const onProgress = (event) => {
-        if (!event || typeof event !== 'object') return;
+        // A killed runner may still drain buffered output after the turn was finalized.
+        if (turnClosed || !event || typeof event !== 'object') return;
         if (event.type === 'step' && typeof event.label === 'string') {
           const label = event.label.trim();
           if (label && label !== lastStepLabel) {
@@ -249,7 +251,7 @@ export function createBrainRuntime(
           const transcript = prior
             .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
             .join('\n\n');
-          effectivePrompt = `${promptText}\n\n[Previous conversation in this order:\n${transcript}]`;
+          effectivePrompt = `${effectivePrompt}\n\n[Previous conversation in this order:\n${transcript}]`;
         }
 
         const activeRunner = await selectOrderRunner();
@@ -266,6 +268,7 @@ export function createBrainRuntime(
           error: err?.message || String(err),
         };
       } finally {
+        turnClosed = true;
         if (draftTimer) {
           clearTimeout(draftTimer);
           draftTimer = null;
@@ -277,9 +280,9 @@ export function createBrainRuntime(
       }
 
       const rawReplyText = String(res.text || res.summary || res.error || '').trim();
-      const parsedReply = res.ok ? applyTranscriptIfFound(rawReplyText) : { body: rawReplyText };
-      const replyText = String(parsedReply.body || '').trim() || rawReplyText;
-      const finalSummary = res.ok && appliedTranscript
+      const parsedReply = applyTranscriptIfFound(rawReplyText);
+      const replyText = String(parsedReply.body || '').trim() || parsedReply.transcript || rawReplyText;
+      const finalSummary = res.ok && isVoiceTurn
         ? String(extractTranscriptPrefix(res.summary || replyText).body || replyText).trim()
         : (res.summary || res.error || replyText);
       if (res.ok) {
@@ -295,9 +298,9 @@ export function createBrainRuntime(
         conversationId: res.conversationId ?? current.conversationId ?? null,
       });
 
-      if (source === 'voice' && (updated.summary || replyText)) {
+      if (source === 'voice' && (replyText || updated.summary)) {
         try {
-          await voice.speak(updated.summary || replyText, { source: 'trusted' });
+          await voice.speak(replyText || updated.summary, { source: 'trusted' });
         } catch {
           // Ignore bridge TTS errors when Android bridge is unavailable
         }

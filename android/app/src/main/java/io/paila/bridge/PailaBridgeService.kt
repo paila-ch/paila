@@ -346,9 +346,20 @@ class PailaBridgeService : Service() {
                         rate = rateOverride,
                         pitch = pitchVal,
                         speakerphone = args.optBoolean("speakerphone", true),
-                        volumePct = vol
+                        volumePct = vol,
+                        // Consecutive tool calls queue up instead of cutting each other off.
+                        flush = false
                     )
                 }
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name = "phone.audio_stop",
+                description = "Immediately stop any active or queued on-device TTS playback.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf(),
+                handler = { media.stopSpeaking() }
             )
         )
         registry.register(

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 const GOOGLE_INIT_NOISE_RE = /^(?:ERROR:\s*logging before google\.Init[^\r\n]*|WARNING:\s*All log messages before absl::InitializeLog\(\)[^\r\n]*|warning:\s*--mode\s+\S+\s+is not available:[^\r\n]*)(?:\r?\n|$)/gmi;
 const HEADLESS_DENIED_RE = /^jetski:\s*no output produced\b/im;
@@ -40,7 +41,7 @@ const AUDIO_FILE_RE = /\.(wav|m4a|mp3|ogg|opus|aac|flac|webm)$/i;
 
 export function formatToolStepLabel(toolName, toolInfo = null) {
   const summary = typeof toolInfo?.parameters?.toolSummary === 'string'
-    ? toolInfo.parameters.toolSummary.trim()
+    ? toolInfo.parameters.toolSummary.replace(/[\s\p{Cc}]+/gu, ' ').trim().slice(0, 120)
     : '';
   if (summary) return summary.endsWith('…') || summary.endsWith('...') ? summary : `${summary}…`;
   const key = String(toolName || toolInfo?.name || '').trim();
@@ -210,8 +211,11 @@ export class AgyRunner {
         if (typeof r.response === 'string') {
           streamFinalResponse = r.response;
         }
-        if (r.status && r.status !== 'SUCCESS' && typeof r.error === 'string' && r.error.trim()) {
-          streamError = r.error.trim();
+        if (r.status && String(r.status).toUpperCase() !== 'SUCCESS') {
+          const errDetail = typeof r.error === 'string'
+            ? r.error.trim()
+            : (typeof r.error?.message === 'string' ? r.error.message.trim() : '');
+          streamError = errDetail || `agy failed with status ${r.status}`;
         }
       }
     };
@@ -219,7 +223,7 @@ export class AgyRunner {
     const res = await this.#exec(args, this.#timeoutMs, useStream ? handleStreamLine : null);
     const hasStream = useStream && parsedStreamEvents > 0;
     const rawText = hasStream
-      ? (streamFinalResponse !== null ? streamFinalResponse : streamText)
+      ? (streamFinalResponse?.trim() ? streamFinalResponse : streamText)
       : res.stdout;
     const text = stripAgyStderrNoise(rawText);
     const stderrClean = stripAgyStderrNoise(res.stderr);
@@ -298,9 +302,12 @@ export class AgyRunner {
       const stdoutChunks = [];
       const stderrChunks = [];
 
+      const stdoutDecoder = new StringDecoder('utf8');
       let lineBuffer = '';
       const flushLineBuffer = () => {
-        if (!onStdoutLine || !lineBuffer) return;
+        if (!onStdoutLine) return;
+        lineBuffer += stdoutDecoder.end();
+        if (!lineBuffer) return;
         const tail = lineBuffer;
         lineBuffer = '';
         onStdoutLine(tail);
@@ -328,7 +335,7 @@ export class AgyRunner {
           const buf = Buffer.from(chunk);
           stdoutChunks.push(buf);
           if (onStdoutLine) {
-            lineBuffer += buf.toString('utf8');
+            lineBuffer += stdoutDecoder.write(buf);
             let nlIdx;
             while ((nlIdx = lineBuffer.indexOf('\n')) !== -1) {
               const line = lineBuffer.slice(0, nlIdx);
