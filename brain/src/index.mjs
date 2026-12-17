@@ -154,6 +154,51 @@ export function createBrainRuntime(
     inFlightOrderId = orderId;
     const turnPromise = (async () => {
       let res;
+      let lastStepLabel = '';
+      let lastDraftFlushAt = 0;
+      let pendingDraftText = '';
+      let draftTimer = null;
+      const DRAFT_THROTTLE_MS = 1500;
+
+      const flushDraft = () => {
+        if (draftTimer) {
+          clearTimeout(draftTimer);
+          draftTimer = null;
+        }
+        const text = pendingDraftText.trim();
+        if (!text) return;
+        pendingDraftText = '';
+        lastDraftFlushAt = Date.now();
+        try {
+          orderStore.upsertDraftMessage(orderId, text);
+        } catch {
+          // Ignore progress persistence errors
+        }
+      };
+
+      const onProgress = (event) => {
+        if (!event || typeof event !== 'object') return;
+        if (event.type === 'step' && typeof event.label === 'string') {
+          const label = event.label.trim();
+          if (label && label !== lastStepLabel) {
+            lastStepLabel = label;
+            try {
+              orderStore.addStep(orderId, { label, ok: true });
+            } catch {
+              // Ignore progress persistence errors
+            }
+          }
+        } else if (event.type === 'text' && typeof event.text === 'string') {
+          pendingDraftText = event.text;
+          const elapsed = Date.now() - lastDraftFlushAt;
+          if (elapsed >= DRAFT_THROTTLE_MS) {
+            flushDraft();
+          } else if (!draftTimer) {
+            draftTimer = setTimeout(flushDraft, DRAFT_THROTTLE_MS - elapsed);
+          }
+        }
+      };
+
       try {
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
@@ -167,7 +212,10 @@ export function createBrainRuntime(
         }
 
         const activeRunner = await selectOrderRunner();
-        res = await activeRunner.runPrompt(effectivePrompt, { conversationId: current.conversationId });
+        res = await activeRunner.runPrompt(effectivePrompt, {
+          conversationId: current.conversationId,
+          onProgress,
+        });
       } catch (err) {
         res = {
           ok: false,
@@ -177,6 +225,10 @@ export function createBrainRuntime(
           error: err?.message || String(err),
         };
       } finally {
+        if (draftTimer) {
+          clearTimeout(draftTimer);
+          draftTimer = null;
+        }
         if (inFlightOrderId === orderId) {
           inFlightOrderId = null;
           inFlightPromise = null;
@@ -189,9 +241,7 @@ export function createBrainRuntime(
       } else {
         orderStore.addStep(orderId, { label: res.error || 'Execution failed', ok: false });
       }
-      if (replyText) {
-        orderStore.appendMessage(orderId, { role: 'assistant', text: replyText });
-      }
+      orderStore.finalizeDraftMessage(orderId, replyText);
 
       const updated = orderStore.updateOrder(orderId, {
         status: res.ok ? 'done' : 'error',

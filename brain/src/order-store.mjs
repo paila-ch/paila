@@ -158,6 +158,51 @@ export class OrderStore {
   }
 
   /**
+   * Inserts or updates a trailing streaming draft assistant message while a turn is running.
+   */
+  upsertDraftMessage(id, text) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanText = String(text ?? '').trim();
+    if (!cleanText) return structuredClone(order);
+    const now = Date.now();
+    const last = order.messages[order.messages.length - 1];
+    if (last && last.role === 'assistant' && last.draft === true) {
+      if (last.text === cleanText) return structuredClone(order);
+      last.text = cleanText;
+      last.ts = now;
+    } else {
+      order.messages.push({ role: 'assistant', text: cleanText, ts: now, draft: true });
+    }
+    order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  /**
+   * Replaces a trailing draft assistant message with the final reply (or drops the draft if empty).
+   * If no trailing draft exists and `text` is non-empty, appends a normal assistant message.
+   */
+  finalizeDraftMessage(id, text) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanText = String(text ?? '').trim();
+    const last = order.messages[order.messages.length - 1];
+    const hasDraft = Boolean(last && last.role === 'assistant' && last.draft === true);
+    if (!hasDraft && !cleanText) return structuredClone(order);
+    const now = Date.now();
+    if (hasDraft) {
+      order.messages.pop();
+    }
+    if (cleanText) {
+      order.messages.push({ role: 'assistant', text: cleanText, ts: now });
+    }
+    order.updatedAt = now;
+    this.#save();
+    return structuredClone(order);
+  }
+
+  /**
    * Replaces the last user message in an order (dropping any trailing assistant reply after it)
    * and marks the order as running so it can be re-executed cleanly.
    */
@@ -267,7 +312,12 @@ export class OrderStore {
       messages: Array.isArray(raw.messages)
         ? raw.messages
             .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
-            .map((m) => ({ role: m.role, text: m.text, ts: Number.isFinite(m.ts) ? m.ts : now }))
+            .map((m) => ({
+              role: m.role,
+              text: m.text,
+              ts: Number.isFinite(m.ts) ? m.ts : now,
+              ...(m.draft === true ? { draft: true } : {}),
+            }))
         : [],
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,

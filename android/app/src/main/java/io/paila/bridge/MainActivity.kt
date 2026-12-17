@@ -164,6 +164,7 @@ class MainActivity : Activity() {
     private val pendingAttachments = mutableListOf<UploadedAttachment>()
     private var attachmentUploadBusy = false
     private var orderStepsExpanded = false
+    private var orderStepsAutoSuppressed = false
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
     private var voiceSwitchStatus = ""
@@ -177,12 +178,17 @@ class MainActivity : Activity() {
             if (screen == Screen.FACE) refreshCurrentScreen()
         }
     }
+    private fun currentPollIntervalMs(): Long {
+        val orderScreen = screen == Screen.FACE || screen == Screen.ORDER_DETAIL || screen == Screen.ALL_TODAY
+        return if (orderScreen && isAnyOrderRunning()) ORDER_POLL_RUNNING_INTERVAL_MS else ORDER_POLL_INTERVAL_MS
+    }
+
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isActivityStarted || isFinishing || isDestroyed) return
             if (shouldPollCurrentScreen()) {
                 refreshRemoteDataForScreen()
-                pollHandler.postDelayed(this, ORDER_POLL_INTERVAL_MS)
+                pollHandler.postDelayed(this, currentPollIntervalMs())
             }
         }
     }
@@ -774,7 +780,8 @@ class MainActivity : Activity() {
                 runningOrderTitle = runningOrder?.title,
                 brainReachable = effectiveReachable
             )
-            val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title)
+            val runningStep = runningOrder?.steps?.lastOrNull()?.label?.let { localizeStepLabel(it) }
+            val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title, runningStep)
             val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
             val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
 
@@ -2446,7 +2453,16 @@ class MainActivity : Activity() {
             setPadding(0, ui.dp(4), 0, ui.dp(4))
             isClickable = true
             setOnClickListener {
-                orderStepsExpanded = !orderStepsExpanded
+                val cur = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
+                    ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
+                val autoShown = !orderStepsExpanded && !orderStepsAutoSuppressed &&
+                    cur != null && isRunningOrderStatus(cur.status) && cur.steps.size > 1
+                if (autoShown) {
+                    orderStepsAutoSuppressed = true
+                } else {
+                    orderStepsExpanded = !orderStepsExpanded
+                    orderStepsAutoSuppressed = !orderStepsExpanded
+                }
                 refreshCurrentScreen()
             }
         }
@@ -2570,17 +2586,18 @@ class MainActivity : Activity() {
                         .ifBlank { tr("Chat", "Chat") }
                 )
 
-                val arrow = if (orderStepsExpanded) "▴" else "▾"
+                val running = isRunningOrderStatus(order.status)
+                val showSteps = orderStepsExpanded || (running && order.steps.size > 1 && !orderStepsAutoSuppressed)
+                val arrow = if (showSteps) "▴" else "▾"
                 stepsToggle.visibility = View.VISIBLE
                 stepsToggle.update("${tr("Aktivität & Schritte", "Activity & steps")} (${order.steps.size}) $arrow")
-                stepsContainer.visibility = if (orderStepsExpanded) View.VISIBLE else View.GONE
-                if (orderStepsExpanded) {
+                stepsContainer.visibility = if (showSteps) View.VISIBLE else View.GONE
+                if (showSteps) {
                     renderOrderSteps(stepsContainer, order.steps)
                 }
 
                 renderOrderMessages(messagesContainer, order)
 
-                val running = isRunningOrderStatus(order.status)
                 if (running) {
                     val elapsedSec = ((System.currentTimeMillis() - order.updatedAt).coerceAtLeast(0L) / 1000L)
                     val lastStep = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }.orEmpty()
@@ -2607,6 +2624,7 @@ class MainActivity : Activity() {
                 if (selectedOrderId != order.id) {
                     editingLastPrompt = false
                     orderStepsExpanded = false
+                    orderStepsAutoSuppressed = false
                 }
                 selectedOrderId = order.id
                 selectedOrderDetail = order
@@ -2688,6 +2706,16 @@ class MainActivity : Activity() {
         "Sent to PAILA", "Anfrage an PAILA gesendet" -> tr("An PAILA gesendet", "Sent to PAILA")
         "Reply received", "Antwort erhalten" -> tr("Antwort erhalten", "Reply received")
         "Execution failed", "Ausführung fehlgeschlagen" -> tr("Ausführung fehlgeschlagen", "Execution failed")
+        "Searching the web…" -> tr("Suche im Web…", "Searching the web…")
+        "Running a command…" -> tr("Führe einen Befehl aus…", "Running a command…")
+        "Reading a file…" -> tr("Lese eine Datei…", "Reading a file…")
+        "Updating a file…" -> tr("Aktualisiere eine Datei…", "Updating a file…")
+        "Browsing files…" -> tr("Durchsuche Dateien…", "Browsing files…")
+        "Searching files…" -> tr("Durchsuche Dateien…", "Searching files…")
+        "Opening a web page…" -> tr("Öffne eine Webseite…", "Opening a web page…")
+        "Creating an image…" -> tr("Erstelle ein Bild…", "Creating an image…")
+        "Delegating a task…" -> tr("Delegiere eine Aufgabe…", "Delegating a task…")
+        "Using a tool…" -> tr("Nutze ein Werkzeug…", "Using a tool…")
         else -> raw
     }
 
@@ -2696,7 +2724,7 @@ class MainActivity : Activity() {
         val anyRunning = isAnyOrderRunning()
         val signature = buildString {
             append(locale.name).append('|').append(order.status).append('|').append(anyRunning).append('|')
-            messages.forEach { append(it.ts).append(':').append(it.role).append(':').append(it.text).append('|') }
+            messages.forEach { append(it.ts).append(':').append(it.role).append(':').append(it.draft).append(':').append(it.text).append('|') }
         }
         renderIfChanged("detail_messages", signature) {
             container.removeAllViews()
@@ -2708,7 +2736,7 @@ class MainActivity : Activity() {
             val lastUserMsg = messages.lastOrNull { it.role.equals("user", ignoreCase = true) }?.text.orEmpty()
             messages.forEachIndexed { index, msg ->
                 val isUser = msg.role.equals("user", ignoreCase = true)
-                val border = if (isUser) palette.accent else palette.cardBorder
+                val border = if (isUser || msg.draft) palette.accent else palette.cardBorder
                 val bubble = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = PailaTheme.roundedBox(palette.bg, border, strokePx, ui.dp(14).toFloat())
@@ -2723,9 +2751,13 @@ class MainActivity : Activity() {
                     }
                 }
                 val who = if (isUser) tr("Du", "You") else "PAILA"
-                val timeStr = if (msg.ts > 0L) " · ${formatShortTime(msg.ts)}" else ""
+                val timeStr = when {
+                    msg.draft -> " · ${tr("schreibt…", "writing…")}"
+                    msg.ts > 0L -> " · ${formatShortTime(msg.ts)}"
+                    else -> ""
+                }
                 bubble.addView(
-                    ui.text("$who$timeStr", 12f, if (isUser) palette.accent else palette.textMuted, bold = true),
+                    ui.text("$who$timeStr", 12f, if (isUser || msg.draft) palette.accent else palette.textMuted, bold = true),
                     ui.blockParams(bottomMarginDp = 4)
                 )
                 val formattedUser = if (isUser) {
@@ -3386,7 +3418,7 @@ class MainActivity : Activity() {
     private fun startPolling() {
         pollHandler.removeCallbacks(pollRunnable)
         if (isActivityStarted && shouldPollCurrentScreen()) {
-            pollHandler.postDelayed(pollRunnable, ORDER_POLL_INTERVAL_MS)
+            pollHandler.postDelayed(pollRunnable, currentPollIntervalMs())
         }
     }
 
@@ -3583,6 +3615,7 @@ class MainActivity : Activity() {
         const val DEV_UNLOCK_TAPS = 7
         const val WHISPER_FADE_MS = 4000L
         const val ORDER_POLL_INTERVAL_MS = 4000L
+        const val ORDER_POLL_RUNNING_INTERVAL_MS = 1000L
         const val LAN_SETUP_RETRY_MS = 30_000L
         const val REQUEST_RUNTIME_PERMISSIONS = 4201
         const val REQUEST_SPEECH_RECOGNITION = 4202

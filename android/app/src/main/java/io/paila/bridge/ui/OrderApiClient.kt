@@ -15,7 +15,7 @@ import java.util.concurrent.RejectedExecutionException
 
 data class OrderStep(val ts: Long, val label: String, val ok: Boolean)
 
-data class OrderMessage(val role: String, val text: String, val ts: Long)
+data class OrderMessage(val role: String, val text: String, val ts: Long, val draft: Boolean = false)
 
 data class UploadedAttachment(
     val path: String,
@@ -511,7 +511,8 @@ class OrderApiClient(
                         OrderMessage(
                             role = optCleanString(m, "role").ifBlank { "assistant" },
                             text = optCleanString(m, "text"),
-                            ts = m.optLong("ts", 0L)
+                            ts = m.optLong("ts", 0L),
+                            draft = m.optBoolean("draft", false)
                         )
                     )
                 }

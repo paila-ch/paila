@@ -283,7 +283,8 @@ object PailaHumanFormatter {
     fun formatHeadline(
         state: CompanionState,
         locale: UiLocale,
-        runningOrderTitle: String? = null
+        runningOrderTitle: String? = null,
+        runningStepLabel: String? = null
     ): CompanionHeadline = when (state) {
         CompanionState.LIVE -> CompanionHeadline(
             pick(locale, de = "Ich bin wach und für dich da.", en = "I'm awake and here for you."),
@@ -303,13 +304,16 @@ object PailaHumanFormatter {
             } else {
                 pick(locale, de = "Ich bin gerade dran…", en = "I'm working on it…")
             }
+            val cleanStep = runningStepLabel?.let { sanitize(it, 80) }.orEmpty()
             CompanionHeadline(
                 head,
-                pick(
-                    locale,
-                    de = "Sobald ich fertig bin, melde ich mich.",
-                    en = "I'll let you know as soon as it's done."
-                )
+                cleanStep.ifBlank {
+                    pick(
+                        locale,
+                        de = "Sobald ich fertig bin, melde ich mich.",
+                        en = "I'll let you know as soon as it's done."
+                    )
+                }
             )
         }
         CompanionState.WAITING_APPROVAL -> CompanionHeadline(

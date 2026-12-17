@@ -47,6 +47,9 @@ class UxRedesignCoreTest {
         val workingEn = PailaHumanFormatter.formatHeadline(CompanionState.WORKING, UiLocale.EN, null)
         assertTrue(workingEn.headline.contains("working", ignoreCase = true))
 
+        val workingStep = PailaHumanFormatter.formatHeadline(CompanionState.WORKING, UiLocale.DE, "Wetter", "Suche im Web…")
+        assertEquals("Suche im Web…", workingStep.subtext)
+
         val offlineEn = PailaHumanFormatter.formatHeadline(CompanionState.OFFLINE, UiLocale.EN)
         assertTrue(offlineEn.headline.contains("asleep", ignoreCase = true))
     }

@@ -601,4 +601,100 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       ]
     );
   });
+
+  it('AgyRunner streams NDJSON tool steps and text deltas when onProgress is passed, and OrderStore tracks draft messages', async () => {
+    const stateDir = path.join(tmpDir, 'stream-state');
+    const cfg = loadConfig({ env: { PAILA_STATE_DIR: stateDir } });
+    const tokenFile = path.join(tmpDir, 'stream-oauth-tok');
+    fs.writeFileSync(tokenFile, '{}', 'utf8');
+    const seenArgs = [];
+    const seenEvents = [];
+
+    const ndjson = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv_stream_9' }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 1, state: 'ACTIVE', step_type: 'tool', tool_name: 'search_web' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'search_web' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'run_command',
+          tool_info: { parameters: { toolSummary: 'Check weather' } },
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'Hello ' },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: { step_index: 3, state: 'DONE', step_type: 'agent_response', text_delta: 'world!' },
+      }),
+      JSON.stringify({
+        event: 'result',
+        result: { conversation_id: 'conv_stream_9', status: 'SUCCESS', response: 'Hello world!\n' },
+      }),
+    ].join('\n') + '\n';
+
+    const runner = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      tokenPaths: [tokenFile],
+      spawnFn: (_bin, args) => {
+        seenArgs.push(args);
+        if (args[0] === '--version') return createFakeChild({ stdout: '1.5.32\n', exitCode: 0 });
+        return createFakeChild({ stdout: ndjson, exitCode: 0 });
+      },
+    });
+
+    const rt = createBrainRuntime(
+      { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+      { agyRunner: runner }
+    );
+    const origRun = runner.runPrompt.bind(runner);
+    runner.runPrompt = (p, opts) => origRun(p, {
+      ...opts,
+      onProgress: (ev) => {
+        seenEvents.push(ev);
+        opts?.onProgress?.(ev);
+      },
+    });
+
+    const order = rt.orderStore.createOrder({ prompt: 'Check weather', source: 'app' });
+    const done = await rt.executeOrder(order);
+    const promptArgs = seenArgs.find((a) => a[0].startsWith('--print='));
+    assert.ok(promptArgs.includes('--output-format'));
+    assert.ok(promptArgs.includes('stream-json'));
+    assert.equal(done.status, 'done');
+    assert.equal(done.conversationId, 'conv_stream_9');
+    assert.deepEqual(
+      done.steps.map((s) => s.label),
+      ['Sent to PAILA', 'Searching the web…', 'Check weather…', 'Reply received']
+    );
+    assert.ok(seenEvents.some((e) => e.type === 'text' && e.text === 'Hello '));
+    assert.equal(done.messages.length, 2);
+    assert.equal(done.messages[1].text, 'Hello world!');
+    assert.equal(done.messages[1].draft, undefined);
+
+    // Direct draft upsert/finalize round-trip
+    const o2 = rt.orderStore.createOrder({ prompt: 'Draft test', source: 'app' });
+    const d1 = rt.orderStore.upsertDraftMessage(o2.id, 'Part 1');
+    assert.equal(d1.messages.length, 2);
+    assert.equal(d1.messages[1].draft, true);
+    const d2 = rt.orderStore.upsertDraftMessage(o2.id, 'Part 1 + 2');
+    assert.equal(d2.messages.length, 2);
+    assert.equal(d2.messages[1].text, 'Part 1 + 2');
+    const fin = rt.orderStore.finalizeDraftMessage(o2.id, 'Final');
+    assert.equal(fin.messages.length, 2);
+    assert.equal(fin.messages[1].text, 'Final');
+    assert.equal(fin.messages[1].draft, undefined);
+  });
 });
