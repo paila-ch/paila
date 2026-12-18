@@ -63,6 +63,7 @@ import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.UploadedAttachment
 import io.paila.bridge.ui.OrderApiClient
 import io.paila.bridge.ui.OrderMessage
+import io.paila.bridge.ui.VoiceSuggestionsResult
 import io.paila.bridge.ui.OrderStep
 import io.paila.bridge.ui.PailaHaloView
 import io.paila.bridge.ui.PailaHumanFormatter
@@ -172,6 +173,10 @@ class MainActivity : Activity() {
     private var activeReplyInputRef: EditText? = null
     private var editingLastPrompt = false
     private var voiceSwitchStatus = ""
+    private var voiceSuggestions: VoiceSuggestionsResult? = null
+    private var voiceSuggestionsLoading = false
+    private var voiceSuggestionsLang = ""
+    private var voiceSuggestionsNote = ""
     private var inAppRecordingForReply = false
     private var voiceUploadInFlight = false
 
@@ -1891,16 +1896,16 @@ class MainActivity : Activity() {
             })
         })
 
-        // Voice & Speaking Speed
+        // Voice & Speaking Speed (LLM-curated per language & device specs)
         val voiceStatusView = ui.text("", 14f, palette.textMuted)
         val hasNonSherpaEngine = SherpaVoiceManager.hasNonSherpaTtsEngine(this@MainActivity)
-        val voiceOptions = buildList {
-            if (hasNonSherpaEngine) add(PailaTheme.VOICE_SYSTEM to tr("System", "System"))
-            add(PailaTheme.VOICE_DII to "Dii")
-            add(PailaTheme.VOICE_KERSTIN to "Kerstin")
-            add(PailaTheme.VOICE_THORSTEN to "Thorsten")
-        }
         val currentVoiceId = SherpaVoiceManager.effectiveVoiceId(this@MainActivity)
+        val installedModelId = SherpaVoiceManager.detectInstalledVoiceModel(this@MainActivity)
+        val voiceProfile = currentDeviceVoiceProfile()
+        if (voiceSuggestionsLang != voiceProfile.lang && !voiceSuggestionsLoading) {
+            requestVoiceSuggestions(forceLlm = false)
+        }
+        val activeSlots = effectiveVoiceSlots(voiceProfile.lang)
         val speedOptions = listOf(
             "0.7" to "0.7×",
             "0.85" to "0.85×",
@@ -1913,17 +1918,79 @@ class MainActivity : Activity() {
         val sttStatusView = ui.text("", 14f, palette.textMuted)
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Stimme", "Voice")))
-            addView(ui.choiceRow(voiceOptions, currentVoiceId) { chosen ->
-                handleVoiceSelection(chosen)
-            })
-            addView(voiceStatusView, ui.blockParams(bottomMarginDp = 10))
-            addView(ui.sectionLabel(tr("Sprechtempo", "Speaking speed")))
-            addView(ui.choiceRow(speedOptions, selectedSpeedKey) { chosen ->
-                val newRate = chosen.toFloatOrNull() ?: PailaTheme.DEFAULT_TTS_RATE
-                PailaTheme.setTtsRate(this@MainActivity, newRate)
-                render()
-            })
-            addView(ui.pill(tr("🔊  Stimme testen", "🔊  Test voice"), PillStyle.SECONDARY) {
+            if (hasNonSherpaEngine) {
+                val sysSelected = currentVoiceId == PailaTheme.VOICE_SYSTEM
+                addView(
+                    ui.pill(
+                        tr("System", "System"),
+                        if (sysSelected) PillStyle.ACCENT else PillStyle.SECONDARY
+                    ) {
+                        if (!sysSelected) handleVoiceSelection(PailaTheme.VOICE_SYSTEM)
+                    }.apply {
+                        isSelected = sysSelected
+                    },
+                    ui.blockParams(bottomMarginDp = 10)
+                )
+            }
+            val slotDefs = listOf(
+                Triple("low_power", tr("⚡ Stromsparend (niedrige Leistung)", "⚡ Low power"), "⚡"),
+                Triple("female", tr("♀ Weiblich", "♀ Female"), "♀"),
+                Triple("male", tr("♂ Männlich", "♂ Male"), "♂")
+            )
+            for ((slotKey, slotLabel, icon) in slotDefs) {
+                val candidate = activeSlots[slotKey] ?: continue
+                val isSelected = currentVoiceId != PailaTheme.VOICE_SYSTEM &&
+                    (candidate.id == currentVoiceId || (installedModelId != null && candidate.modelDirPrefix == installedModelId))
+                val sizeSuffix = if (candidate.sizeMb > 0.0) {
+                    " · ${String.format(Locale.US, "%.0f", candidate.sizeMb)} MB"
+                } else ""
+                val btnLabel = "$icon ${candidate.displayName}$sizeSuffix"
+                addView(ui.text(slotLabel, 12f, palette.textMuted, bold = true), ui.blockParams(topMarginDp = 2, bottomMarginDp = 4))
+                val pickBtn = ui.pill(btnLabel, if (isSelected) PillStyle.ACCENT else PillStyle.SECONDARY) {
+                    handleVoiceCandidateSelection(candidate)
+                }.apply {
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(8))
+                    isSingleLine = true
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    this.isSelected = isSelected
+                }
+                val nextSlotBtn = ui.pill("↻", PillStyle.SECONDARY) {
+                    requestNextVoice(slotKey)
+                }.apply {
+                    contentDescription = tr("Nächste Stimme für $slotLabel", "Next voice for $slotLabel")
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8))
+                    ui.setPillEnabled(this, !voiceSuggestionsLoading && !SherpaVoiceManager.isBusy())
+                }
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = ui.blockParams(bottomMarginDp = if (candidate.reason.isNotBlank()) 2 else 8)
+                    addView(pickBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    addView(nextSlotBtn, LinearLayout.LayoutParams(ui.dp(50), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = ui.dp(8)
+                    })
+                })
+                if (candidate.reason.isNotBlank()) {
+                    addView(ui.text(candidate.reason, 12f, palette.textMuted).apply {
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }, ui.blockParams(bottomMarginDp = 8))
+                }
+            }
+            val altSetBtn = ui.pill(
+                if (voiceSuggestionsLoading) tr("Suche…", "Finding…") else tr("↻  Andere Auswahl", "↻  Alternative set"),
+                PillStyle.SECONDARY
+            ) {
+                requestNextVoice("all")
+            }.apply {
+                ui.setPillEnabled(this, !voiceSuggestionsLoading && !SherpaVoiceManager.isBusy())
+            }
+            val testBtn = ui.pill(tr("🔊  Testen", "🔊  Test voice"), PillStyle.SECONDARY) {
                 val media = PailaBridgeService.activeMediaProvider
                 if (media == null) {
                     toast(tr("Stimme startet noch…", "Voice is still starting…"))
@@ -1937,7 +2004,15 @@ class MainActivity : Activity() {
                         toast(tr("Stimme ist noch nicht bereit — gleich nochmal tippen.", "Voice isn't ready yet — try again in a moment."))
                     }
                 }
-            }, ui.blockParams(bottomMarginDp = 14))
+            }
+            addView(ui.row(altSetBtn, testBtn, gapDp = 8))
+            addView(voiceStatusView, ui.blockParams(bottomMarginDp = 10))
+            addView(ui.sectionLabel(tr("Sprechtempo", "Speaking speed")))
+            addView(ui.choiceRow(speedOptions, selectedSpeedKey) { chosen ->
+                val newRate = chosen.toFloatOrNull() ?: PailaTheme.DEFAULT_TTS_RATE
+                PailaTheme.setTtsRate(this@MainActivity, newRate)
+                render()
+            })
             addView(ui.sectionLabel(tr("Spracherkennung", "Voice input")))
             val sttOptions = listOf(
                 PailaTheme.STT_SYSTEM to "System",
@@ -2049,19 +2124,30 @@ class MainActivity : Activity() {
                     (if (SetupCompanionHelper.hasTtsEngine(this)) yes else no) + "  " + tr("Stimme", "Voice")
                 ).joinToString("\n")
             )
-            val activeVoiceLabel = when (SherpaVoiceManager.effectiveVoiceId(this)) {
+            val activeVoiceId = SherpaVoiceManager.effectiveVoiceId(this)
+            val savedLabel = PailaTheme.ttsVoiceLabel(this)
+            val activeVoiceLabel = when (activeVoiceId) {
                 PailaTheme.VOICE_DII -> "Dii"
                 PailaTheme.VOICE_KERSTIN -> "Kerstin"
                 PailaTheme.VOICE_THORSTEN -> "Thorsten"
-                else -> tr("System", "System")
+                PailaTheme.VOICE_SYSTEM -> tr("System", "System")
+                else -> savedLabel.ifBlank { activeVoiceId }
             }
             val rateLabel = String.format(Locale.US, "%.2f", PailaTheme.ttsRate(this))
                 .trimEnd('0').trimEnd('.') + "×"
+            val vs = voiceSuggestions
+            val srcTag = if (vs != null && matchesVoiceLang(vs.lang, voiceProfile.lang)) {
+                when (vs.source) {
+                    "llm" -> " · " + tr("KI-Auswahl", "LLM pick")
+                    "catalog" -> " · " + tr("Katalog", "Catalog")
+                    else -> ""
+                }
+            } else ""
             voiceStatusView.update(
-                if (voiceSwitchStatus.isNotBlank()) {
-                    voiceSwitchStatus
-                } else {
-                    tr("Aktiv: $activeVoiceLabel · Tempo $rateLabel", "Active: $activeVoiceLabel · Speed $rateLabel")
+                when {
+                    voiceSwitchStatus.isNotBlank() -> voiceSwitchStatus
+                    voiceSuggestionsNote.isNotBlank() -> voiceSuggestionsNote
+                    else -> tr("Aktiv: $activeVoiceLabel · Tempo $rateLabel$srcTag", "Active: $activeVoiceLabel · Speed $rateLabel$srcTag")
                 }
             )
             val hasRecognizer = SherpaVoiceManager.hasAnySpeechRecognizer(this)
@@ -2092,23 +2178,162 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun handleVoiceSelection(chosen: String) {
+    private data class DeviceVoiceProfile(
+        val lang: String,
+        val abi: String,
+        val ramMb: Int,
+        val cores: Int,
+        val model: String
+    )
+
+    private fun currentDeviceVoiceProfile(): DeviceVoiceProfile {
+        val langPref = PailaTheme.languagePreference(this)
+        val lang = when (langPref) {
+            PailaTheme.LANG_DE -> "de"
+            PailaTheme.LANG_EN -> "en"
+            else -> Locale.getDefault().language.ifBlank { "de" }
+        }
+        val abi = SherpaVoiceManager.selectAbi() ?: "arm64-v8a"
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        val ramMb = try {
+            am?.getMemoryInfo(mi)
+            (mi.totalMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
+        } catch (_: Exception) {
+            0
+        }
+        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        return DeviceVoiceProfile(lang = lang, abi = abi, ramMb = ramMb, cores = cores, model = Build.MODEL.orEmpty())
+    }
+
+    private fun matchesVoiceLang(remoteLang: String, uiLang: String): Boolean {
+        val r = remoteLang.lowercase(Locale.ROOT)
+        val u = uiLang.lowercase(Locale.ROOT).substringBefore('-').substringBefore('_')
+        return r == u || (u == "de" && r == "deu") || (u == "en" && r == "eng") ||
+            (u == "fr" && r == "fra") || (u == "it" && r == "ita")
+    }
+
+    private fun effectiveVoiceSlots(lang: String): Map<String, SherpaVoiceManager.VoiceCandidate> {
+        val remote = voiceSuggestions
+        if (remote != null && remote.ok && remote.slots.isNotEmpty() && matchesVoiceLang(remote.lang, lang)) {
+            return remote.slots
+        }
+        return if (lang.startsWith("en", ignoreCase = true)) {
+            linkedMapOf(
+                "low_power" to SherpaVoiceManager.VoiceCandidate(
+                    id = "vits-inflect-en-nano-v2",
+                    displayName = "Inflect en nano v2",
+                    lang3 = "eng",
+                    modelDirPrefix = "vits-inflect-en-nano-v2",
+                    apkArtifactSuffix = "vits-inflect-en-nano-v2",
+                    sizeMb = 44.4,
+                    gender = "male",
+                    qualityTier = "x_low",
+                    slot = "low_power",
+                    reason = tr("Leichteste englische Stimme", "Lightest offline English voice")
+                ),
+                "female" to SherpaVoiceManager.VoiceCandidate(
+                    id = "vits-piper-en_US-lessac-medium",
+                    displayName = "Lessac (US) medium",
+                    lang3 = "eng",
+                    modelDirPrefix = "vits-piper-en_US-lessac-medium",
+                    apkArtifactSuffix = "vits-piper-en_US-lessac-medium",
+                    sizeMb = 86.0,
+                    gender = "female",
+                    qualityTier = "medium",
+                    slot = "female"
+                ),
+                "male" to SherpaVoiceManager.VoiceCandidate(
+                    id = "vits-piper-en_US-ryan-medium",
+                    displayName = "Ryan (US) medium",
+                    lang3 = "eng",
+                    modelDirPrefix = "vits-piper-en_US-ryan-medium",
+                    apkArtifactSuffix = "vits-piper-en_US-ryan-medium",
+                    sizeMb = 86.0,
+                    gender = "male",
+                    qualityTier = "medium",
+                    slot = "male"
+                )
+            )
+        } else {
+            linkedMapOf(
+                "low_power" to SherpaVoiceManager.SherpaVoice.KERSTIN.toCandidate("low_power"),
+                "female" to SherpaVoiceManager.SherpaVoice.DII.toCandidate("female"),
+                "male" to SherpaVoiceManager.SherpaVoice.THORSTEN.toCandidate("male")
+            )
+        }
+    }
+
+    private fun requestVoiceSuggestions(forceLlm: Boolean) {
+        val profile = currentDeviceVoiceProfile()
+        voiceSuggestionsLang = profile.lang
+        voiceSuggestionsLoading = true
+        orderApiClient.fetchVoiceSuggestionsAsync(
+            lang = profile.lang,
+            abi = profile.abi,
+            ramMb = profile.ramMb,
+            cores = profile.cores,
+            model = profile.model,
+            useLlm = forceLlm
+        ) { result ->
+            voiceSuggestionsLoading = false
+            if (isFinishing || isDestroyed) return@fetchVoiceSuggestionsAsync
+            if (result.ok) {
+                voiceSuggestions = result
+                voiceSuggestionsNote = ""
+            }
+            if (screen == Screen.SETTINGS) render()
+        }
+    }
+
+    private fun requestNextVoice(slot: String) {
+        if (voiceSuggestionsLoading || SherpaVoiceManager.isBusy()) return
+        val profile = currentDeviceVoiceProfile()
+        val currentSlots = effectiveVoiceSlots(profile.lang)
+        val currentIds = currentSlots.mapValues { it.value.id }
+        val vs = voiceSuggestions
+        val rejected = if (vs != null && matchesVoiceLang(vs.lang, profile.lang)) {
+            vs.rejectedIds
+        } else emptyList()
+        voiceSuggestionsLoading = true
+        voiceSuggestionsNote = tr("Suche nächste Stimme…", "Picking alternative voice…")
+        if (screen == Screen.SETTINGS) render()
+        orderApiClient.nextVoiceSuggestionAsync(
+            lang = profile.lang,
+            abi = profile.abi,
+            ramMb = profile.ramMb,
+            cores = profile.cores,
+            model = profile.model,
+            slot = slot,
+            currentIds = currentIds,
+            rejectedIds = rejected,
+            useLlm = true
+        ) { result ->
+            voiceSuggestionsLoading = false
+            if (isFinishing || isDestroyed) return@nextVoiceSuggestionAsync
+            if (result.ok) {
+                voiceSuggestions = result
+                voiceSuggestionsNote = if (result.wrapped) {
+                    tr("Liste neu gestartet — wieder von vorne.", "Wrapped around to the start of the list.")
+                } else ""
+            } else {
+                voiceSuggestionsNote = ""
+                toast(tr("Keine Alternative gefunden (${result.error}).", "Couldn't load alternative (${result.error})."))
+            }
+            if (screen == Screen.SETTINGS) render()
+        }
+    }
+
+    private fun handleVoiceCandidateSelection(candidate: SherpaVoiceManager.VoiceCandidate) {
         if (SherpaVoiceManager.isBusy()) {
             toast(tr("Ein Stimmwechsel läuft bereits…", "A voice switch is already in progress…"))
             return
         }
-        if (chosen == PailaTheme.VOICE_SYSTEM) {
-            SherpaVoiceManager.switchToSystemVoice(this)
-            voiceSwitchStatus = ""
-            render()
-            return
-        }
-        val voice = SherpaVoiceManager.SherpaVoice.fromId(chosen) ?: return
-        voiceSwitchStatus = tr("Wechsle zu ${voice.displayName}…", "Switching to ${voice.displayName}…")
+        voiceSwitchStatus = tr("Wechsle zu ${candidate.displayName}…", "Switching to ${candidate.displayName}…")
         if (screen == Screen.SETTINGS) refreshCurrentScreen()
-        SherpaVoiceManager.switchVoiceAsync(
+        SherpaVoiceManager.switchVoiceCandidateAsync(
             context = this,
-            voice = voice,
+            candidate = candidate,
             onStatus = { msg ->
                 if (!isFinishing && !isDestroyed) {
                     voiceSwitchStatus = msg
@@ -2124,6 +2349,21 @@ class MainActivity : Activity() {
                 }
             }
         )
+    }
+
+    private fun handleVoiceSelection(chosen: String) {
+        if (SherpaVoiceManager.isBusy()) {
+            toast(tr("Ein Stimmwechsel läuft bereits…", "A voice switch is already in progress…"))
+            return
+        }
+        if (chosen == PailaTheme.VOICE_SYSTEM) {
+            SherpaVoiceManager.switchToSystemVoice(this)
+            voiceSwitchStatus = ""
+            render()
+            return
+        }
+        val voice = SherpaVoiceManager.SherpaVoice.fromId(chosen) ?: return
+        handleVoiceCandidateSelection(voice.toCandidate())
     }
 
     private fun launchGoogleAccountConnect(button: Button? = null) {

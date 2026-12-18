@@ -50,6 +50,9 @@ object SherpaVoiceManager {
     private const val MAX_REDIRECTS = 6
 
     private val SUPPORTED_SHERPA_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+    private val LANG3_RE = Regex("^[a-z]{3}$")
+    private val MODEL_ID_RE = Regex("^[A-Za-z0-9._-]{2,80}$")
+    private const val MAX_CACHED_APKS = 3
     private val installExecutor: ExecutorService by lazy {
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "paila-voice-install").apply { isDaemon = true }
@@ -60,36 +63,79 @@ object SherpaVoiceManager {
 
     @Volatile private var cachedVoiceSourceDir: String? = null
     @Volatile private var cachedVoiceLastUpdateMs: Long = -1L
-    @Volatile private var cachedDetectedVoice: SherpaVoice? = null
+    @Volatile private var cachedDetectedModelId: String? = null
+
+    data class VoiceCandidate(
+        val id: String,
+        val displayName: String,
+        val lang3: String,
+        val modelDirPrefix: String,
+        val apkArtifactSuffix: String,
+        val sizeMb: Double = 0.0,
+        val gender: String = "unknown",
+        val qualityTier: String = "medium",
+        val slot: String = "",
+        val reason: String = ""
+    )
 
     enum class SherpaVoice(
         val id: String,
         val displayName: String,
         val modelDirPrefix: String,
-        val apkArtifactSuffix: String
+        val apkArtifactSuffix: String,
+        val lang3: String = "deu",
+        val gender: String = "unknown",
+        val qualityTier: String = "medium",
+        val sizeMb: Double = 86.0
     ) {
         DII(
             id = PailaTheme.VOICE_DII,
             displayName = "Dii",
             modelDirPrefix = "vits-piper-de_DE-dii-high",
-            apkArtifactSuffix = "vits-piper-de_DE-dii-high"
+            apkArtifactSuffix = "vits-piper-de_DE-dii-high",
+            lang3 = "deu",
+            gender = "female",
+            qualityTier = "high",
+            sizeMb = 86.0
         ),
         KERSTIN(
             id = PailaTheme.VOICE_KERSTIN,
             displayName = "Kerstin",
             modelDirPrefix = "vits-piper-de_DE-kerstin-low",
-            apkArtifactSuffix = "vits-piper-de_DE-kerstin-low"
+            apkArtifactSuffix = "vits-piper-de_DE-kerstin-low",
+            lang3 = "deu",
+            gender = "female",
+            qualityTier = "low",
+            sizeMb = 85.8
         ),
         THORSTEN(
             id = PailaTheme.VOICE_THORSTEN,
             displayName = "Thorsten",
             modelDirPrefix = "vits-piper-de_DE-thorsten-medium",
-            apkArtifactSuffix = "vits-piper-de_DE-thorsten-medium"
+            apkArtifactSuffix = "vits-piper-de_DE-thorsten-medium",
+            lang3 = "deu",
+            gender = "male",
+            qualityTier = "medium",
+            sizeMb = 86.0
         );
+
+        fun toCandidate(slot: String = ""): VoiceCandidate = VoiceCandidate(
+            id = id,
+            displayName = displayName,
+            lang3 = lang3,
+            modelDirPrefix = modelDirPrefix,
+            apkArtifactSuffix = apkArtifactSuffix,
+            sizeMb = sizeMb,
+            gender = gender,
+            qualityTier = qualityTier,
+            slot = slot
+        )
 
         companion object {
             val DEFAULT: SherpaVoice = DII
             fun fromId(id: String?): SherpaVoice? = entries.firstOrNull { it.id == id }
+            fun fromModelPrefix(prefix: String?): SherpaVoice? =
+                entries.firstOrNull { it.modelDirPrefix == prefix }
         }
     }
 
@@ -98,9 +144,15 @@ object SherpaVoiceManager {
     fun selectAbi(supportedAbis: Array<String> = Build.SUPPORTED_ABIS): String? =
         supportedAbis.firstOrNull { it in SUPPORTED_SHERPA_ABIS }
 
-    fun apkUrl(voice: SherpaVoice, supportedAbis: Array<String> = Build.SUPPORTED_ABIS): String? {
+    fun apkUrl(voice: SherpaVoice, supportedAbis: Array<String> = Build.SUPPORTED_ABIS): String? =
+        apkUrl(voice.toCandidate(), supportedAbis)
+
+    fun apkUrl(candidate: VoiceCandidate, supportedAbis: Array<String> = Build.SUPPORTED_ABIS): String? {
         val abi = selectAbi(supportedAbis) ?: return null
-        return "$SHERPA_BASE_URL/sherpa-onnx-$SHERPA_APK_VERSION-$abi-deu-tts-engine-${voice.apkArtifactSuffix}.apk"
+        if (!LANG3_RE.matches(candidate.lang3)) return null
+        if (!MODEL_ID_RE.matches(candidate.apkArtifactSuffix)) return null
+        if (!MODEL_ID_RE.matches(candidate.modelDirPrefix)) return null
+        return "$SHERPA_BASE_URL/sherpa-onnx-$SHERPA_APK_VERSION-$abi-${candidate.lang3}-tts-engine-${candidate.apkArtifactSuffix}.apk"
     }
 
     fun isSherpaInstalled(context: Context): Boolean = getPackageInfoOrNull(context, SHERPA_PACKAGE) != null
@@ -131,34 +183,45 @@ object SherpaVoiceManager {
 
     fun hasNonSherpaTtsEngine(context: Context): Boolean = findNonSherpaEnginePackage(context) != null
 
-    fun detectVoiceFromZipEntries(entryNames: Sequence<String>): SherpaVoice? {
+    fun detectVoiceModelFromZipEntries(entryNames: Sequence<String>): String? {
         for (name in entryNames) {
-            if (name.startsWith("assets/vits-piper-")) {
-                val match = SherpaVoice.entries.firstOrNull {
-                    name.startsWith("assets/${it.modelDirPrefix}/")
-                }
-                if (match != null) return match
+            if (!name.startsWith("assets/")) continue
+            val rest = name.removePrefix("assets/")
+            val dir = rest.substringBefore('/', "")
+            if (dir.isNotBlank() && MODEL_ID_RE.matches(dir) &&
+                (dir.startsWith("vits-") || dir.startsWith("kitten-") || dir.startsWith("kokoro-") ||
+                    dir.startsWith("matcha-") || dir.startsWith("sherpa-onnx-"))
+            ) {
+                return dir
             }
         }
         return null
     }
 
-    fun isValidApkArchive(apkFile: File, expectedVoice: SherpaVoice? = null): Boolean {
+    fun detectVoiceFromZipEntries(entryNames: Sequence<String>): SherpaVoice? {
+        val modelDir = detectVoiceModelFromZipEntries(entryNames) ?: return null
+        return SherpaVoice.fromModelPrefix(modelDir)
+    }
+
+    fun isValidApkArchive(apkFile: File, expectedVoice: SherpaVoice? = null): Boolean =
+        isValidApkArchiveForModel(apkFile, expectedVoice?.modelDirPrefix)
+
+    fun isValidApkArchiveForModel(apkFile: File, expectedModelPrefix: String?): Boolean {
         if (!apkFile.isFile || apkFile.length() < MIN_VALID_APK_BYTES) return false
         return try {
             ZipFile(apkFile).use { zip ->
                 if (zip.getEntry("AndroidManifest.xml") == null) return false
-                if (expectedVoice == null) return true
-                detectVoiceInZip(zip) == expectedVoice
+                if (expectedModelPrefix.isNullOrBlank()) return true
+                detectVoiceModelInZip(zip) == expectedModelPrefix
             }
         } catch (_: Exception) {
             false
         }
     }
 
-    private fun detectVoiceInZip(zip: ZipFile): SherpaVoice? {
+    private fun detectVoiceModelInZip(zip: ZipFile): String? {
         val entries = zip.entries()
-        return detectVoiceFromZipEntries(sequence {
+        return detectVoiceModelFromZipEntries(sequence {
             while (entries.hasMoreElements()) {
                 yield(entries.nextElement().name)
             }
@@ -167,37 +230,54 @@ object SherpaVoiceManager {
 
     /**
      * Inspects the installed `com.k2fsa.sherpa.onnx.tts.engine` APK's `assets/` entries to
-     * identify which Piper voice model is currently active on the device. Caches the result per
-     * `(sourceDir, lastUpdateTime)` so UI polling never re-parses the ZIP on the main thread.
+     * identify which voice model directory is currently installed on the device. Caches the result
+     * per `(sourceDir, lastUpdateTime)` so UI polling never re-parses the ZIP on the main thread.
      */
-    fun detectInstalledVoice(context: Context): SherpaVoice? {
+    fun detectInstalledVoiceModel(context: Context): String? {
         val pkgInfo = getPackageInfoOrNull(context, SHERPA_PACKAGE) ?: run {
             cachedVoiceSourceDir = null
             cachedVoiceLastUpdateMs = -1L
-            cachedDetectedVoice = null
+            cachedDetectedModelId = null
             return null
         }
         val sourceDir = pkgInfo.applicationInfo?.sourceDir
         if (sourceDir.isNullOrBlank()) return null
         val updatedAt = pkgInfo.lastUpdateTime
         if (sourceDir == cachedVoiceSourceDir && updatedAt == cachedVoiceLastUpdateMs) {
-            return cachedDetectedVoice
+            return cachedDetectedModelId
         }
         val detected = try {
-            ZipFile(sourceDir).use { zip -> detectVoiceInZip(zip) }
+            ZipFile(sourceDir).use { zip -> detectVoiceModelInZip(zip) }
         } catch (_: Exception) {
             null
         }
         cachedVoiceSourceDir = sourceDir
         cachedVoiceLastUpdateMs = updatedAt
-        cachedDetectedVoice = detected
+        cachedDetectedModelId = detected
         return detected
     }
+
+    fun detectInstalledVoice(context: Context): SherpaVoice? =
+        SherpaVoice.fromModelPrefix(detectInstalledVoiceModel(context))
 
     fun resolveEffectiveVoiceId(
         savedVoice: String,
         hasExplicitPref: Boolean,
         detectedSherpaVoice: SherpaVoice?,
+        hasNonSherpaEngine: Boolean,
+        defaultSynthPackage: String?
+    ): String = resolveEffectiveVoiceIdForModel(
+        savedVoice = savedVoice,
+        hasExplicitPref = hasExplicitPref,
+        detectedModelId = detectedSherpaVoice?.id,
+        hasNonSherpaEngine = hasNonSherpaEngine,
+        defaultSynthPackage = defaultSynthPackage
+    )
+
+    fun resolveEffectiveVoiceIdForModel(
+        savedVoice: String,
+        hasExplicitPref: Boolean,
+        detectedModelId: String?,
         hasNonSherpaEngine: Boolean,
         defaultSynthPackage: String?
     ): String {
@@ -207,7 +287,10 @@ object SherpaVoiceManager {
         if (!hasExplicitPref && hasNonSherpaEngine && defaultSynthPackage != SHERPA_PACKAGE) {
             return PailaTheme.VOICE_SYSTEM
         }
-        return detectedSherpaVoice?.id ?: PailaTheme.VOICE_SYSTEM
+        if (!detectedModelId.isNullOrBlank()) {
+            return SherpaVoice.fromModelPrefix(detectedModelId)?.id ?: detectedModelId
+        }
+        return PailaTheme.VOICE_SYSTEM
     }
 
     fun resolvePreferredEnginePackage(
@@ -216,7 +299,7 @@ object SherpaVoiceManager {
         nonSherpaEnginePackage: String?,
         defaultSynthPackage: String?
     ): String? = when {
-        SherpaVoice.fromId(effectiveVoice) != null && sherpaInstalled -> SHERPA_PACKAGE
+        effectiveVoice != PailaTheme.VOICE_SYSTEM && sherpaInstalled -> SHERPA_PACKAGE
         effectiveVoice == PailaTheme.VOICE_SYSTEM &&
             defaultSynthPackage == SHERPA_PACKAGE &&
             !nonSherpaEnginePackage.isNullOrBlank() -> nonSherpaEnginePackage
@@ -226,24 +309,41 @@ object SherpaVoiceManager {
     /**
      * Resolves the effective voice preference, honouring an explicit `system` choice when a
      * non-Sherpa engine exists while accurately reflecting pre-installed or externally replaced
-     * Sherpa-ONNX APKs.
+     * Sherpa-ONNX APKs (including dynamic LLM-selected models).
      */
-    fun effectiveVoiceId(context: Context): String = resolveEffectiveVoiceId(
+    fun effectiveVoiceId(context: Context): String = resolveEffectiveVoiceIdForModel(
         savedVoice = PailaTheme.ttsVoice(context),
         hasExplicitPref = PailaTheme.hasExplicitTtsVoice(context),
-        detectedSherpaVoice = detectInstalledVoice(context),
+        detectedModelId = detectInstalledVoiceModel(context),
         hasNonSherpaEngine = hasNonSherpaTtsEngine(context),
         defaultSynthPackage = readDefaultSynth(context)
     )
 
-    fun cachedApkFile(context: Context, voice: SherpaVoice): File {
+    fun cachedApkFile(context: Context, voice: SherpaVoice): File =
+        cachedApkFile(context, voice.toCandidate())
+
+    fun cachedApkFile(context: Context, candidate: VoiceCandidate): File {
         val dir = File(context.filesDir, "voice-apks")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "sherpa-$SHERPA_APK_VERSION-${voice.id}.apk")
+        val safeKey = "${candidate.lang3}-${candidate.apkArtifactSuffix}".replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(dir, "sherpa-$SHERPA_APK_VERSION-$safeKey.apk")
     }
 
     fun isCached(context: Context, voice: SherpaVoice): Boolean =
-        isValidApkArchive(cachedApkFile(context, voice), voice)
+        isValidApkArchiveForModel(cachedApkFile(context, voice), voice.modelDirPrefix)
+
+    fun isCached(context: Context, candidate: VoiceCandidate): Boolean =
+        isValidApkArchiveForModel(cachedApkFile(context, candidate), candidate.modelDirPrefix)
+
+    private fun pruneCachedApks(context: Context, keepFile: File? = null, maxKeep: Int = MAX_CACHED_APKS) {
+        val dir = File(context.filesDir, "voice-apks")
+        val apks = dir.listFiles { f -> f.isFile && f.name.endsWith(".apk") } ?: return
+        if (apks.size <= maxKeep) return
+        val sorted = apks.sortedByDescending { if (keepFile != null && it.absolutePath == keepFile.absolutePath) Long.MAX_VALUE else it.lastModified() }
+        sorted.drop(maxKeep).forEach { old ->
+            try { old.delete() } catch (_: Exception) {}
+        }
+    }
 
     fun preferredEnginePackage(context: Context): String? = resolvePreferredEnginePackage(
         effectiveVoice = effectiveVoiceId(context),
@@ -256,18 +356,27 @@ object SherpaVoiceManager {
     fun switchToSystemVoice(context: Context) {
         val appContext = context.applicationContext
         PailaTheme.setTtsVoice(appContext, PailaTheme.VOICE_SYSTEM)
+        PailaTheme.setTtsVoiceLabel(appContext, "System")
         restoreDefaultSynthIfDeviceOwner(appContext)
         PailaBridgeService.activeMediaProvider?.reinitTts(preferredEnginePackage(appContext))
     }
 
-    /**
-     * Switches to [voice] asynchronously: skips download when already installed or cached,
-     * installs the APK via Android PackageInstaller, binds TTS to Sherpa-ONNX, and reports
-     * progress and completion on the main thread.
-     */
     fun switchVoiceAsync(
         context: Context,
         voice: SherpaVoice,
+        onStatus: (String) -> Unit,
+        onUserConfirmation: ((Intent) -> Boolean)? = null,
+        onDone: (Boolean, String) -> Unit
+    ) = switchVoiceCandidateAsync(context, voice.toCandidate(), onStatus, onUserConfirmation, onDone)
+
+    /**
+     * Switches to any validated [VoiceCandidate] asynchronously: skips download when already
+     * installed or cached, validates the APK ZIP contains [VoiceCandidate.modelDirPrefix],
+     * installs via Android PackageInstaller, binds TTS to Sherpa-ONNX, and LRU-prunes old APKs.
+     */
+    fun switchVoiceCandidateAsync(
+        context: Context,
+        candidate: VoiceCandidate,
         onStatus: (String) -> Unit,
         onUserConfirmation: ((Intent) -> Boolean)? = null,
         onDone: (Boolean, String) -> Unit
@@ -282,26 +391,27 @@ object SherpaVoiceManager {
             var msgResult = ""
             var reinitTtsOnMain = false
             try {
-                if (detectInstalledVoice(appContext) == voice) {
-                    PailaTheme.setTtsVoice(appContext, voice.id)
+                if (detectInstalledVoiceModel(appContext) == candidate.modelDirPrefix) {
+                    PailaTheme.setTtsVoice(appContext, candidate.id)
+                    PailaTheme.setTtsVoiceLabel(appContext, candidate.displayName)
                     ensureDefaultSynthIfDeviceOwner(appContext)
                     reinitTtsOnMain = true
                     okResult = true
-                    msgResult = "${voice.displayName} ist aktiv."
+                    msgResult = "${candidate.displayName} ist aktiv."
                 } else {
-                    val apkFile = cachedApkFile(appContext, voice)
+                    val apkFile = cachedApkFile(appContext, candidate)
                     var readyToInstall = true
-                    if (!isCached(appContext, voice)) {
+                    if (!isCached(appContext, candidate)) {
                         if (apkFile.exists()) apkFile.delete()
-                        val url = apkUrl(voice)
+                        val url = apkUrl(candidate)
                         if (url == null) {
-                            msgResult = "Nicht unterstützte CPU-Architektur."
+                            msgResult = "Nicht unterstützte Stimme oder CPU-Architektur."
                             readyToInstall = false
                         } else {
-                            mainHandler.post { onStatus("Lädt ${voice.displayName}…") }
-                            val err = downloadApk(url, apkFile, expectedVoice = voice) { pct ->
+                            mainHandler.post { onStatus("Lädt ${candidate.displayName}…") }
+                            val err = downloadApk(url, apkFile, expectedModelPrefix = candidate.modelDirPrefix) { pct ->
                                 if (pct >= 0) {
-                                    mainHandler.post { onStatus("Lädt ${voice.displayName} ($pct %)…") }
+                                    mainHandler.post { onStatus("Lädt ${candidate.displayName} ($pct %)…") }
                                 }
                             }
                             if (err != null) {
@@ -312,15 +422,18 @@ object SherpaVoiceManager {
                     }
 
                     if (readyToInstall) {
-                        mainHandler.post { onStatus("Installiert ${voice.displayName}…") }
+                        apkFile.setLastModified(System.currentTimeMillis())
+                        mainHandler.post { onStatus("Installiert ${candidate.displayName}…") }
                         val (ok, msg) = installApkViaPackageInstaller(appContext, apkFile, SHERPA_PACKAGE, onUserConfirmation)
                         if (ok) {
                             cachedVoiceSourceDir = null
-                            PailaTheme.setTtsVoice(appContext, voice.id)
+                            PailaTheme.setTtsVoice(appContext, candidate.id)
+                            PailaTheme.setTtsVoiceLabel(appContext, candidate.displayName)
                             ensureDefaultSynthIfDeviceOwner(appContext)
+                            pruneCachedApks(appContext, keepFile = apkFile)
                             reinitTtsOnMain = true
                             okResult = true
-                            msgResult = "${voice.displayName} ist aktiv."
+                            msgResult = "${candidate.displayName} ist aktiv."
                         } else {
                             msgResult = msg
                         }
@@ -343,7 +456,7 @@ object SherpaVoiceManager {
     private fun downloadApk(
         urlString: String,
         target: File,
-        expectedVoice: SherpaVoice?,
+        expectedModelPrefix: String?,
         onProgress: (Int) -> Unit
     ): String? {
         val tmp = File(target.parentFile, "${target.name}.tmp")
@@ -407,7 +520,7 @@ object SherpaVoiceManager {
                 tmp.delete()
                 return "Heruntergeladene Datei ist unvollständig."
             }
-            if (!isValidApkArchive(tmp, expectedVoice)) {
+            if (!isValidApkArchiveForModel(tmp, expectedModelPrefix)) {
                 tmp.delete()
                 return "Heruntergeladenes Paket ist ungültig."
             }

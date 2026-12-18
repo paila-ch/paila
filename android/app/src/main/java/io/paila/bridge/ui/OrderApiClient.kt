@@ -2,6 +2,7 @@ package io.paila.bridge.ui
 
 import android.os.Handler
 import android.os.Looper
+import io.paila.bridge.capabilities.SherpaVoiceManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -63,6 +64,18 @@ data class HubSupportResponse(
     val error: String = ""
 )
 
+data class VoiceSuggestionsResult(
+    val ok: Boolean,
+    val lang: String = "",
+    val abi: String = "",
+    val source: String = "",
+    val slots: Map<String, SherpaVoiceManager.VoiceCandidate> = emptyMap(),
+    val rejectedIds: List<String> = emptyList(),
+    val remaining: Map<String, Int> = emptyMap(),
+    val wrapped: Boolean = false,
+    val error: String = ""
+)
+
 /**
  * Lightweight dependency-free HTTP client for the local PAILA Brain Companion API (127.0.0.1:8780).
  */
@@ -76,6 +89,10 @@ class OrderApiClient(
     // Separate lane: a Support Hub check can take up to ~70 s and must not block local order/setup polling.
     private val supportExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "paila-support-hub").apply { isDaemon = true }
+    }
+    // Separate lane: LLM-assisted voice curation must not block order/setup polling.
+    private val voiceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "paila-voice-api").apply { isDaemon = true }
     }
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -447,6 +464,129 @@ class OrderApiClient(
             null
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    fun fetchVoiceSuggestionsAsync(
+        lang: String,
+        abi: String,
+        ramMb: Int,
+        cores: Int,
+        model: String,
+        useLlm: Boolean = false,
+        onDone: (VoiceSuggestionsResult) -> Unit
+    ) {
+        val qs = buildString {
+            append("lang=").append(encodePathSegment(lang))
+            append("&abi=").append(encodePathSegment(abi))
+            append("&ramMb=").append(ramMb)
+            append("&cores=").append(cores)
+            append("&model=").append(encodePathSegment(model))
+            append("&llm=").append(if (useLlm) "1" else "0")
+        }
+        val timeout = if (useLlm) 30_000 else 6_000
+        try {
+            voiceExecutor.execute {
+                val res = request("GET", "/voices/suggest?$qs", timeoutMs = timeout)
+                val parsed = parseVoiceSuggestions(res)
+                mainHandler.post { onDone(parsed) }
+            }
+        } catch (_: RejectedExecutionException) {
+            mainHandler.post { onDone(VoiceSuggestionsResult(ok = false, error = "unavailable")) }
+        }
+    }
+
+    fun nextVoiceSuggestionAsync(
+        lang: String,
+        abi: String,
+        ramMb: Int,
+        cores: Int,
+        model: String,
+        slot: String,
+        currentIds: Map<String, String>,
+        rejectedIds: List<String>,
+        useLlm: Boolean = true,
+        onDone: (VoiceSuggestionsResult) -> Unit
+    ) {
+        val currentObj = JSONObject()
+        currentIds.forEach { (k, v) -> currentObj.put(k, v) }
+        val rejectedArr = JSONArray()
+        rejectedIds.forEach { rejectedArr.put(it) }
+        val body = JSONObject()
+            .put("lang", lang)
+            .put("abi", abi)
+            .put("ramMb", ramMb)
+            .put("cores", cores)
+            .put("model", model)
+            .put("slot", slot)
+            .put("current", currentObj)
+            .put("rejectedIds", rejectedArr)
+            .put("useLlm", useLlm)
+        try {
+            voiceExecutor.execute {
+                val res = request("POST", "/voices/next", jsonBody = body, timeoutMs = if (useLlm) 30_000 else 8_000)
+                val parsed = parseVoiceSuggestions(res)
+                mainHandler.post { onDone(parsed) }
+            }
+        } catch (_: RejectedExecutionException) {
+            mainHandler.post { onDone(VoiceSuggestionsResult(ok = false, error = "unavailable")) }
+        }
+    }
+
+    private fun parseVoiceSuggestions(res: HttpResponse?): VoiceSuggestionsResult {
+        if (res == null) return VoiceSuggestionsResult(ok = false, error = "Brain unreachable")
+        val trimmed = res.body.trim()
+        if (trimmed.isEmpty()) return VoiceSuggestionsResult(ok = false, error = "Empty response")
+        return try {
+            val root = JSONObject(trimmed)
+            if (res.code !in 200..299 || !root.optBoolean("ok", false)) {
+                return VoiceSuggestionsResult(ok = false, error = optCleanString(root, "error").ifBlank { "HTTP ${res.code}" })
+            }
+            val slotsObj = root.optJSONObject("slots") ?: JSONObject()
+            val slots = LinkedHashMap<String, SherpaVoiceManager.VoiceCandidate>()
+            for (key in listOf("low_power", "female", "male")) {
+                val c = slotsObj.optJSONObject(key) ?: continue
+                val id = optCleanString(c, "id")
+                val lang3 = optCleanString(c, "lang3")
+                val modelDir = optCleanString(c, "modelDirPrefix").ifBlank { id }
+                val suffix = optCleanString(c, "apkArtifactSuffix").ifBlank { id }
+                if (id.isBlank() || lang3.isBlank()) continue
+                slots[key] = SherpaVoiceManager.VoiceCandidate(
+                    id = id,
+                    displayName = optCleanString(c, "displayName").ifBlank { id },
+                    lang3 = lang3,
+                    modelDirPrefix = modelDir,
+                    apkArtifactSuffix = suffix,
+                    sizeMb = c.optDouble("sizeMb", 0.0).let { if (it.isFinite()) it else 0.0 },
+                    gender = optCleanString(c, "gender").ifBlank { "unknown" },
+                    qualityTier = optCleanString(c, "qualityTier").ifBlank { "medium" },
+                    slot = key,
+                    reason = optCleanString(c, "reason")
+                )
+            }
+            val rejectedArr = root.optJSONArray("rejectedIds")
+            val rejected = if (rejectedArr != null) {
+                (0 until rejectedArr.length()).mapNotNull { rejectedArr.optString(it, "").takeIf(String::isNotBlank) }
+            } else emptyList()
+            val remObj = root.optJSONObject("remaining")
+            val remaining = LinkedHashMap<String, Int>()
+            if (remObj != null) {
+                for (key in listOf("low_power", "female", "male")) {
+                    if (remObj.has(key)) remaining[key] = remObj.optInt(key, 0)
+                }
+            }
+            VoiceSuggestionsResult(
+                ok = slots.isNotEmpty(),
+                lang = optCleanString(root, "lang"),
+                abi = optCleanString(root, "abi"),
+                source = optCleanString(root, "source"),
+                slots = slots,
+                rejectedIds = rejected,
+                remaining = remaining,
+                wrapped = root.optBoolean("wrapped", false)
+            )
+        } catch (_: Exception) {
+            VoiceSuggestionsResult(ok = false, error = "Invalid response")
         }
     }
 

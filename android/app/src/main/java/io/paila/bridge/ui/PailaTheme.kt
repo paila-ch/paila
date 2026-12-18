@@ -70,6 +70,7 @@ object PailaTheme {
     const val KEY_LANG = "ui_lang"
     const val KEY_TTS_RATE = "tts_rate"
     const val KEY_TTS_VOICE = "tts_voice"
+    const val KEY_TTS_VOICE_LABEL = "tts_voice_label"
     const val KEY_STT_MODE = "stt_mode"
     const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
     const val KEY_DEV_UNLOCKED = "dev_unlocked"
@@ -99,6 +100,7 @@ object PailaTheme {
     private val THEME_VALUES = setOf(THEME_AUTO, THEME_PAPER, THEME_NIGHT)
     private val LANG_VALUES = setOf(LANG_AUTO, LANG_DE, LANG_EN)
     private val VOICE_VALUES = setOf(VOICE_SYSTEM, VOICE_DII, VOICE_KERSTIN, VOICE_THORSTEN)
+    private val DYNAMIC_VOICE_ID_RE = Regex("^[A-Za-z0-9._-]{2,80}$")
     private val STT_VALUES = setOf(STT_SYSTEM, STT_IN_APP)
 
     private fun prefs(context: Context): SharedPreferences =
@@ -130,9 +132,12 @@ object PailaTheme {
     fun sanitizeTtsRate(rate: Float): Float =
         (if (rate.isFinite()) rate else DEFAULT_TTS_RATE).coerceIn(MIN_TTS_RATE, MAX_TTS_RATE)
 
-    fun isExplicitTtsVoice(raw: String?): Boolean = raw != null && raw in VOICE_VALUES
+    fun isValidTtsVoiceId(raw: String?): Boolean =
+        raw != null && (raw in VOICE_VALUES || DYNAMIC_VOICE_ID_RE.matches(raw))
 
-    fun resolveTtsVoice(raw: String?): String = raw?.takeIf { it in VOICE_VALUES } ?: VOICE_SYSTEM
+    fun isExplicitTtsVoice(raw: String?): Boolean = isValidTtsVoiceId(raw)
+
+    fun resolveTtsVoice(raw: String?): String = raw?.takeIf { isValidTtsVoiceId(it) } ?: VOICE_SYSTEM
 
     fun resolveSttMode(raw: String?): String = raw?.takeIf { it in STT_VALUES } ?: STT_SYSTEM
 
@@ -143,8 +148,15 @@ object PailaTheme {
         resolveTtsVoice(prefs(context).getString(KEY_TTS_VOICE, null))
 
     fun setTtsVoice(context: Context, value: String) {
-        require(value in VOICE_VALUES) { "Unknown voice '$value'" }
+        require(isValidTtsVoiceId(value)) { "Unknown voice '$value'" }
         prefs(context).edit().putString(KEY_TTS_VOICE, value).apply()
+    }
+
+    fun ttsVoiceLabel(context: Context): String =
+        prefs(context).getString(KEY_TTS_VOICE_LABEL, null)?.trim().orEmpty()
+
+    fun setTtsVoiceLabel(context: Context, label: String) {
+        prefs(context).edit().putString(KEY_TTS_VOICE_LABEL, label.trim().take(80)).apply()
     }
 
     fun sttMode(context: Context): String =

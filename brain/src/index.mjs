@@ -22,6 +22,7 @@ import { LanSetupServer } from './lan-setup-server.mjs';
 import { GoogleAccountManager } from './google-account.mjs';
 import { PailaDevOpsService } from './devops-service.mjs';
 import { PailaSkillManager } from './skill-manager.mjs';
+import { VoiceAdvisor } from './voice-advisor.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -453,6 +454,14 @@ export function createBrainRuntime(
     isBusyFn: isOrderBusy,
   });
 
+  const voiceAdvisor = new VoiceAdvisor({
+    stateDir: cfg.stateDir,
+    agyRunner: runner,
+    httpRunner: httpAgent,
+    isBusyFn: isOrderBusy,
+    fetchFn,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -466,6 +475,7 @@ export function createBrainRuntime(
     googleAccount,
     devopsService,
     skillManager,
+    voiceAdvisor,
     isOrderBusy,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),

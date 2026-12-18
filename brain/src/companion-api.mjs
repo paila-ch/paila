@@ -101,6 +101,7 @@ export class CompanionApiServer {
   #googleAccount;
   #devopsService;
   #skillManager;
+  #voiceAdvisor;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -120,6 +121,7 @@ export class CompanionApiServer {
     googleAccount = null,
     devopsService = null,
     skillManager = null,
+    voiceAdvisor = null,
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -141,6 +143,7 @@ export class CompanionApiServer {
     this.#googleAccount = googleAccount;
     this.#devopsService = devopsService;
     this.#skillManager = skillManager;
+    this.#voiceAdvisor = voiceAdvisor;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -610,6 +613,41 @@ export class CompanionApiServer {
         return sendJson(res, 400, { ok: false, error: 'enabled boolean is required' });
       }
       const result = this.#skillManager.setSkillEnabled(skillId, body.enabled);
+      return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    if (method === 'GET' && pathname === '/voices/suggest') {
+      if (!this.#voiceAdvisor) {
+        return sendJson(res, 500, { ok: false, error: 'Voice advisor not available' });
+      }
+      const result = await this.#voiceAdvisor.suggest({
+        lang: parsedUrl.searchParams.get('lang') || 'deu',
+        abi: parsedUrl.searchParams.get('abi') || 'arm64-v8a',
+        totalMemMb: Number(parsedUrl.searchParams.get('ramMb') || 0),
+        cpuCores: Number(parsedUrl.searchParams.get('cores') || 0),
+        model: parsedUrl.searchParams.get('model') || '',
+        useLlm: parsedUrl.searchParams.get('llm') === '1' || parsedUrl.searchParams.get('llm') === 'true',
+        forceRefresh: parsedUrl.searchParams.get('refresh') === '1' || parsedUrl.searchParams.get('refresh') === 'true',
+      });
+      return sendJson(res, result.ok ? 200 : 404, result);
+    }
+
+    if (method === 'POST' && pathname === '/voices/next') {
+      if (!this.#voiceAdvisor) {
+        return sendJson(res, 500, { ok: false, error: 'Voice advisor not available' });
+      }
+      const body = await readJsonBody(req);
+      const result = await this.#voiceAdvisor.next({
+        lang: body.lang || 'deu',
+        abi: body.abi || 'arm64-v8a',
+        totalMemMb: Number(body.ramMb ?? body.totalMemMb ?? 0),
+        cpuCores: Number(body.cores ?? body.cpuCores ?? 0),
+        model: body.model || '',
+        slot: body.slot || 'all',
+        current: body.current && typeof body.current === 'object' ? body.current : {},
+        rejectedIds: Array.isArray(body.rejectedIds) ? body.rejectedIds : null,
+        useLlm: body.useLlm !== false,
+      });
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
