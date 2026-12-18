@@ -16,9 +16,10 @@ import kotlin.math.sin
 /**
  * PAILA's calm concentric emblem.
  *
- * - Animated palettes ([PailaPalette.animate], Night): a slow breathing halo (plus gentle
- *   1-minute pixel shift to prevent OLED burn-in) driven by one [ValueAnimator] that only runs
- *   while attached, visible and in an active state (LIVE, WORKING, WAITING_APPROVAL).
+ * - Animated palettes ([PailaPalette.animate], Night): a smooth breathing/orbit halo during
+ *   active states (WORKING, WAITING_APPROVAL) driven by one [ValueAnimator] that stops when
+ *   detached, hidden, or idle. When idle in LIVE, the halo stays still and uses a 1-minute
+ *   pixel-shift ticker against OLED burn-in (~0% idle CPU).
  * - Static palettes (Paper / E-Ink): 0 redraws when idle (LIVE, PAUSED, OFFLINE), and crisp
  *   opaque stepped motion when active — 12-slot Swiss-watch dial at 1.2 s/step for WORKING,
  *   2-state ring toggle at 2.0 s/step for WAITING_APPROVAL (no alpha fades, no ghost trails).
@@ -66,6 +67,18 @@ class PailaHaloView(context: Context) : View(context) {
     /** Discrete step counter for ghost-free E-Ink motion (0..11 for WORKING, 0..1 for WAITING_APPROVAL). */
     private var eInkStep = 0
     private var eInkRunning = false
+    private var burnInShiftRunning = false
+
+    private val burnInShiftTicker = object : Runnable {
+        override fun run() {
+            if (!palette.animate || state != CompanionState.LIVE || !isAttachedToWindow || !visibleToUser) {
+                burnInShiftRunning = false
+                return
+            }
+            invalidate()
+            postDelayed(this, BURN_IN_SHIFT_TICK_MS)
+        }
+    }
 
     private val eInkTicker = object : Runnable {
         override fun run() {
@@ -118,6 +131,7 @@ class PailaHaloView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         breathing.cancel()
         phase = REST_PHASE
+        stopBurnInShiftTicker()
         stopEInkTicker()
         super.onDetachedFromWindow()
     }
@@ -288,7 +302,7 @@ class PailaHaloView(context: Context) : View(context) {
     }
 
     private fun updateAnimation() {
-        val activeState = state != CompanionState.PAUSED && state != CompanionState.OFFLINE
+        val activeState = state == CompanionState.WORKING || state == CompanionState.WAITING_APPROVAL
         val shouldAnimate = palette.animate && activeState && isAttachedToWindow && visibleToUser
         if (shouldAnimate && !breathing.isStarted) {
             breathing.start()
@@ -296,6 +310,17 @@ class PailaHaloView(context: Context) : View(context) {
             breathing.cancel()
             phase = REST_PHASE
             invalidate()
+        }
+
+        val shouldShiftBurnIn = palette.animate && state == CompanionState.LIVE && isAttachedToWindow && visibleToUser
+        if (shouldShiftBurnIn) {
+            if (!burnInShiftRunning) {
+                burnInShiftRunning = true
+                removeCallbacks(burnInShiftTicker)
+                postDelayed(burnInShiftTicker, BURN_IN_SHIFT_TICK_MS)
+            }
+        } else if (burnInShiftRunning) {
+            stopBurnInShiftTicker()
         }
 
         val eInkActiveState = state == CompanionState.WORKING || state == CompanionState.WAITING_APPROVAL
@@ -311,6 +336,11 @@ class PailaHaloView(context: Context) : View(context) {
             stopEInkTicker()
             invalidate()
         }
+    }
+
+    private fun stopBurnInShiftTicker() {
+        removeCallbacks(burnInShiftTicker)
+        burnInShiftRunning = false
     }
 
     private fun stopEInkTicker() {
@@ -335,5 +365,6 @@ class PailaHaloView(context: Context) : View(context) {
         const val EINK_DIAL_SLOTS = 12
         const val EINK_WORK_TICK_MS = 1200L
         const val EINK_APPROVAL_TICK_MS = 2000L
+        const val BURN_IN_SHIFT_TICK_MS = 60_000L
     }
 }

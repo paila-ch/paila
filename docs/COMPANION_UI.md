@@ -22,7 +22,7 @@
    - **Developer Drawer** (`Screen.DEVELOPER`, unlocked by tapping the version footer 7 times, persisted in `dev_unlocked`): MCP endpoint, Bridge/Owner tokens, bootstrap command, Termux launcher, Gemini API key, Support Hub URL + token, `agy` status, Device-Owner Lock-Task, policy apply, and two-tap Device-Owner release.
 
 ## Themes
-- **Night (OLED/LCD):** True-black `#000000` canvas, slow breathing halo (`ValueAnimator`, stopped when detached, hidden, paused or offline), plus a subtle ±2.5 dp 1-minute pixel shift against burn-in.
+- **Night (OLED/LCD):** True-black `#000000` canvas, breathing/orbit halo (`ValueAnimator`) only while `WORKING` or `WAITING_APPROVAL` (stopped when idle `LIVE`, detached, hidden, paused or offline); idle `LIVE` stays static and uses a 1-minute ±2.5 dp pixel-shift ticker against burn-in to cut idle CPU/GPU draw.
 - **Paper (E-Ink/daylight):** Pure `#FFFFFF` canvas, `#000000` ink, crisp 2 dp borders, zero animation/translucency, shape + glyph (`✓ ⏳ !`) state encoding, and signature-gated redraws.
 
 ## Preferences (`paila_bridge_prefs`)
