@@ -142,6 +142,28 @@ class MediaProvider(private val context: Context) {
         if (wasSpeaking) notifySpeakingChanged(false, null)
     }
 
+    private fun resolveSupportedLocale(engine: TextToSpeech, preferred: Locale?): Locale? {
+        val candidates = buildList {
+            if (preferred != null) add(preferred)
+            add(Locale.getDefault())
+            try { engine.voice?.locale?.let(::add) } catch (_: Exception) {}
+            try { engine.defaultVoice?.locale?.let(::add) } catch (_: Exception) {}
+            add(Locale.GERMAN)
+            try { engine.availableLanguages?.let(::addAll) } catch (_: Exception) {}
+        }
+        val seen = HashSet<String>()
+        for (cand in candidates) {
+            if (!seen.add(cand.toLanguageTag())) continue
+            val avail = try {
+                engine.isLanguageAvailable(cand)
+            } catch (_: Exception) {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (avail >= TextToSpeech.LANG_AVAILABLE) return cand
+        }
+        return null
+    }
+
     private fun createTtsLocked(enginePackage: String?) {
         var instance: TextToSpeech? = null
         val listener = TextToSpeech.OnInitListener { status ->
@@ -150,7 +172,7 @@ class MediaProvider(private val context: Context) {
                 if (active == null || active !== instance) return@OnInitListener
                 ttsReady = (status == TextToSpeech.SUCCESS)
                 if (ttsReady) {
-                    active.language = Locale.getDefault()
+                    resolveSupportedLocale(active, null)?.let { active.language = it }
                     active.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
                             val tag = synchronized(ttsLock) {
@@ -451,9 +473,9 @@ class MediaProvider(private val context: Context) {
             }
             val gen = speechGeneration
             val previousVoice = try { engine.voice } catch (_: Exception) { null }
-            val switched = locale != null && try {
-                engine.isLanguageAvailable(locale) >= TextToSpeech.LANG_AVAILABLE &&
-                    engine.setLanguage(locale) >= TextToSpeech.LANG_AVAILABLE
+            val targetLocale = resolveSupportedLocale(engine, locale)
+            val switched = targetLocale != null && try {
+                engine.setLanguage(targetLocale) >= TextToSpeech.LANG_AVAILABLE
             } catch (_: Exception) {
                 false
             }
@@ -493,12 +515,15 @@ class MediaProvider(private val context: Context) {
                 errorMsg = e.message ?: e.javaClass.simpleName
                 TextToSpeech.ERROR
             } finally {
-                if (switched) {
+                if (switched && locale != null) {
                     try {
-                        if (previousVoice != null) {
+                        val prevLoc = previousVoice?.locale
+                        if (previousVoice != null && prevLoc != null &&
+                            engine.isLanguageAvailable(prevLoc) >= TextToSpeech.LANG_AVAILABLE
+                        ) {
                             engine.setVoice(previousVoice)
                         } else {
-                            engine.setLanguage(Locale.getDefault())
+                            resolveSupportedLocale(engine, null)?.let { engine.setLanguage(it) }
                         }
                     } catch (_: Exception) {
                     }
