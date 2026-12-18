@@ -61,6 +61,13 @@ export class PailaDevOpsService {
   #timer = null;
   #running = false;
   #lastReport = null;
+  #bmsRebootStateFile;
+  #bmsRebootDays;
+  #bmsRebootHour;
+  #bmsRebootTz;
+  #adbBinPath;
+  #nowFn;
+  #uptimeFn;
 
   constructor({
     stateDir,
@@ -79,6 +86,12 @@ export class PailaDevOpsService {
     execFn = (cmd, args, opts = {}) => execFileAsync(cmd, args, { timeout: 25_000, maxBuffer: 2 * 1024 * 1024, ...opts }),
     fetchFn = fetch,
     isBusyFn = () => false,
+    bmsRebootDays = 0,
+    bmsRebootHour = 3,
+    bmsRebootTz = 'Europe/Zurich',
+    adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
+    nowFn = () => Date.now(),
+    uptimeFn = () => os.uptime(),
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -86,6 +99,15 @@ export class PailaDevOpsService {
     this.#repoRoot = repoRoot || path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
     this.#mcpConfigPath = mcpConfigPath;
     this.#reportFile = path.join(stateDir, 'devops-report.json');
+    this.#bmsRebootStateFile = path.join(stateDir, 'bms-reboot-state.json');
+    const parsedDays = Number(bmsRebootDays);
+    this.#bmsRebootDays = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.floor(parsedDays) : 0;
+    const parsedHour = Number(bmsRebootHour);
+    this.#bmsRebootHour = Number.isInteger(parsedHour) && parsedHour >= 0 && parsedHour <= 23 ? parsedHour : 3;
+    this.#bmsRebootTz = String(bmsRebootTz || 'Europe/Zurich');
+    this.#adbBinPath = String(adbBinPath || '/data/data/com.termux/files/usr/bin/adb');
+    this.#nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
+    this.#uptimeFn = typeof uptimeFn === 'function' ? uptimeFn : () => os.uptime();
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
     this.#googleAccount = googleAccount;
@@ -267,14 +289,27 @@ export class PailaDevOpsService {
         actions.push('Reconnected local loopback ADB on 127.0.0.1:5555');
       }
 
+      // 8. Periodic BMS OCV calibration reboot (opt-in, quiet hour, idle only)
+      const uptimeSec = Math.round(this.#uptimeFn());
+      const bmsReboot = this.#evaluateBmsReboot({ uptimeSec, adb });
+      if (bmsReboot.reason === 'adb_disconnected') {
+        recommendations.push(
+          `Periodic BMS calibration reboot is due (uptime ${Math.floor(uptimeSec / 86400)}d >= ${this.#bmsRebootDays}d), but local ADB 127.0.0.1:5555 is disconnected`
+        );
+      } else if (bmsReboot.triggered) {
+        actions.push(
+          `Scheduled BMS OCV calibration reboot (uptime ${Math.floor(uptimeSec / 86400)}d >= ${this.#bmsRebootDays}d)`
+        );
+      }
+
       const report = {
         ok: warnings.length === 0,
         startedAt,
-        finishedAt: new Date().toISOString(),
+        finishedAt: new Date(this.#nowFn()).toISOString(),
         host: {
           platform: process.platform,
           arch: process.arch,
-          uptimeSec: Math.round(os.uptime()),
+          uptimeSec,
           freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
           totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
           load1m: Number(os.loadavg()[0].toFixed(2)),
@@ -290,6 +325,7 @@ export class PailaDevOpsService {
         software,
         stability,
         adb,
+        bmsReboot,
         orderMetrics,
         bytesFreed,
         actions,
@@ -298,6 +334,9 @@ export class PailaDevOpsService {
       };
       this.#lastReport = report;
       writeJsonAtomic(this.#reportFile, report);
+      if (bmsReboot.triggered) {
+        await this.#executeBmsReboot(uptimeSec);
+      }
       return report;
     } finally {
       this.#running = false;
@@ -418,9 +457,68 @@ export class PailaDevOpsService {
     }
   }
 
+  #getHourInTimeZone(ms) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-GB', {
+        timeZone: this.#bmsRebootTz,
+        hour: '2-digit',
+        hourCycle: 'h23',
+      }).formatToParts(new Date(ms));
+      const h = Number(parts.find((p) => p.type === 'hour')?.value);
+      if (Number.isInteger(h) && h >= 0 && h <= 23) return h;
+    } catch {
+      // fall back to local system hour
+    }
+    return new Date(ms).getHours();
+  }
+
+  #evaluateBmsReboot({ uptimeSec, adb }) {
+    if (this.#bmsRebootDays <= 0) return { enabled: false, triggered: false, reason: 'disabled' };
+    const now = this.#nowFn();
+    const minUptimeSec = this.#bmsRebootDays * 86_400;
+    if (uptimeSec < minUptimeSec) return { enabled: true, triggered: false, reason: 'uptime_below_threshold' };
+    const hour = this.#getHourInTimeZone(now);
+    if (hour !== this.#bmsRebootHour) return { enabled: true, triggered: false, reason: 'outside_window' };
+    if (this.#isBusyFn()) return { enabled: true, triggered: false, reason: 'busy' };
+    const prev = readJsonSafe(this.#bmsRebootStateFile);
+    if (prev && Number.isFinite(prev.lastRebootAtMs) && (now - prev.lastRebootAtMs) < 24 * 3_600_000) {
+      return { enabled: true, triggered: false, reason: 'cooldown' };
+    }
+    if (!adb?.connected5555) return { enabled: true, triggered: false, reason: 'adb_disconnected' };
+    return { enabled: true, triggered: true, reason: 'due' };
+  }
+
+  async #executeBmsReboot(uptimeSec) {
+    const now = this.#nowFn();
+    const days = Math.floor(uptimeSec / 86_400);
+    writeJsonAtomic(this.#bmsRebootStateFile, {
+      lastRebootAtMs: now,
+      lastRebootAt: new Date(now).toISOString(),
+      uptimeSec,
+      uptimeDays: days,
+    });
+    try {
+      const st = this.#telegramChannel?.getStatus?.();
+      if (st?.paired && st?.ownerChatId && typeof this.#telegramChannel.sendMessage === 'function') {
+        await this.#telegramChannel.sendMessage(
+          st.ownerChatId,
+          `Rebooting PAILA for periodic BMS fuel-gauge calibration (uptime ${days}d >= ${this.#bmsRebootDays}d).`
+        );
+      }
+    } catch {
+      // best-effort notification
+    }
+    const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
+    try {
+      await this.#execFn('adb', ['-s', '127.0.0.1:5555', 'reboot'], { env });
+    } catch {
+      // ignore if reboot command fails or process is terminated mid-call
+    }
+  }
+
   async #checkLocalAdb() {
     const res = { available: false, connected5555: false, reconnected: false };
-    if (!fs.existsSync('/data/data/com.termux/files/usr/bin/adb')) return res;
+    if (!fs.existsSync(this.#adbBinPath)) return res;
     res.available = true;
     const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
     try {

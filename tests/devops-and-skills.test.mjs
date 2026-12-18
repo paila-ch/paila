@@ -98,6 +98,86 @@ test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals M
   }
 });
 
+test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in quiet window when idle and enforces 24h cooldown', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-bms-reboot-'));
+  const stateDir = path.join(tmpDir, 'state');
+  const fakeAdb = path.join(tmpDir, 'adb');
+  fs.writeFileSync(fakeAdb, '#!/bin/sh\n', { mode: 0o755 });
+
+  // 2026-12-18 03:15 Europe/Zurich (CET = UTC+1 -> 02:15Z)
+  const quietMs = Date.parse('2026-12-18T02:15:00Z');
+  const dayMs = Date.parse('2026-12-18T11:15:00Z');
+  const rebootCalls = [];
+  const sentMessages = [];
+  let adbConnected = false;
+  let busy = false;
+
+  const makeService = (overrides = {}) => new PailaDevOpsService({
+    stateDir,
+    pailaHome: tmpDir,
+    adbBinPath: fakeAdb,
+    bmsRebootDays: 14,
+    bmsRebootHour: 3,
+    bmsRebootTz: 'Europe/Zurich',
+    nowFn: () => quietMs,
+    uptimeFn: () => 14 * 86_400 + 60,
+    isBusyFn: () => busy,
+    telegramChannel: {
+      getStatus: () => ({ paired: true, ownerChatId: '12345' }),
+      sendMessage: async (chatId, text) => { sentMessages.push({ chatId, text }); },
+    },
+    execFn: async (_cmd, args) => {
+      if (args[0] === 'devices') {
+        return { stdout: adbConnected ? 'List of devices attached\n127.0.0.1:5555\tdevice\n' : 'List of devices attached\n' };
+      }
+      if (args[2] === 'reboot') rebootCalls.push(args);
+      return { stdout: '' };
+    },
+    ...overrides,
+  });
+
+  try {
+    // Outside quiet hour
+    let r = await makeService({ nowFn: () => dayMs }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'outside_window');
+    assert.equal(rebootCalls.length, 0);
+
+    // Uptime below threshold
+    r = await makeService({ uptimeFn: () => 10 * 86_400 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'uptime_below_threshold');
+
+    // Busy
+    busy = true;
+    r = await makeService().runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'busy');
+    busy = false;
+
+    // ADB disconnected -> recommendation, no reboot
+    r = await makeService().runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'adb_disconnected');
+    assert.ok(r.recommendations.some((m) => m.includes('BMS calibration reboot')));
+    assert.equal(rebootCalls.length, 0);
+
+    // ADB connected -> triggers reboot once + notifies owner
+    adbConnected = true;
+    r = await makeService().runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.triggered, true);
+    assert.equal(rebootCalls.length, 1);
+    assert.equal(sentMessages.length, 1);
+
+    // Second check within 24h -> cooldown
+    r = await makeService({ nowFn: () => quietMs + 30 * 60_000 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'cooldown');
+    assert.equal(rebootCalls.length, 1);
+
+    // Disabled by default when bmsRebootDays omitted (0)
+    r = await makeService({ bmsRebootDays: 0 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.enabled, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('OrderStore.editLastUserMessage resets conversationId/summary and CompanionApiServer enforces atomic single-flight 409 lock + uploads + skills validation', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-lock-'));
   const prevPailaHome = process.env.PAILA_HOME;
