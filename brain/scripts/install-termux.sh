@@ -43,7 +43,7 @@ else
 fi
 
 echo "[paila-install] Running smoke test..."
-(cd "$REPO_ROOT" && PAILA_ENV_FILE="$ENV_FILE" "$REPO_ROOT/brain/scripts/run-brain.sh" --status >/dev/null)
+(cd "$REPO_ROOT" && PAILA_ENV_FILE="$ENV_FILE" bash "$REPO_ROOT/brain/scripts/run-brain.sh" --status >/dev/null)
 
 echo "[paila-install] Done!"
 echo "  Run once:   $REPO_ROOT/brain/scripts/run-brain.sh --once"

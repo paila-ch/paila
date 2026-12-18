@@ -30,7 +30,7 @@ Enforced in native Kotlin code, never in prompts:
 9. `phone.ble_scan` (T0) — Bluetooth adapter state and paired devices.
 10. `phone.nfc_last` (T0) — Most recently tapped NFC tag UID & technologies.
 11. `phone.ui_dump` (T0) — Bounded semantic UI tree via `AccessibilityService`.
-12. `phone.ui_act` (T1/T2) — Semantic UI actions (`click_text`, `set_text`, `scroll_forward/backward`, `global_back/home/recents`).
+12. `phone.ui_act` (T1/T2) — UI actions (`click_text`, `tap` with `x`/`y` + optional `durationMs`, `set_text`, `scroll_forward/backward`, `global_back/home/recents`).
 13. `phone.media_status` (T0) — Camera lenses, audio mode/volume, TTS readiness, `ttsVoice` and `ttsRate`.
 14. `phone.camera_snap` (T1) — Camera permission & lens verification only (returns `cameraId`; no image capture yet).
 15. `phone.audio_speak` (T1) — On-device TTS utterance; Markdown, URLs and emojis are stripped, long text is spoken in chunks, and consecutive calls queue up; `rate` defaults to the Settings speaking speed (`tts_rate`).

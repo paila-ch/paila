@@ -493,8 +493,15 @@ object PailaHumanFormatter {
     }
 
     private fun describeUiAction(args: ParsedArgs, locale: UiLocale): String {
+        val rawAction = args.value("action")?.lowercase()
+        if (rawAction == "tap") {
+            val label = pick(locale, de = "Tippen", en = "Tap")
+            val x = args.value("x")
+            val y = args.value("y")
+            return if (x != null && y != null) "$label ($x, $y)" else label
+        }
         val target = args.preview("text") ?: args.preview("target")
-        val action = when (args.value("action")?.lowercase()) {
+        val action = when (rawAction) {
             "click_text" -> pick(locale, de = "Antippen", en = "Tap")
             "set_text" -> pick(locale, de = "Text eingeben", en = "Type text")
             "scroll_forward" -> pick(locale, de = "Weiterscrollen", en = "Scroll forward")

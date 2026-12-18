@@ -76,6 +76,15 @@ class PailaHumanFormatterTest {
         assertEquals("Darf ich eine Aktion in einer App ausführen?", uiActDe.title)
         assertEquals("Zum Startbildschirm", uiActDe.detail)
 
+        val tapEn = PailaHumanFormatter.formatApprovalPrompt(
+            "phone.ui_act",
+            summary("action" to "tap", "x" to 420, "y" to 680, "packageName" to "com.android.chrome"),
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("May I act inside com.android.chrome?", tapEn.title)
+        assertEquals("Tap (420, 680)", tapEn.detail)
+
         val kioskDe = PailaHumanFormatter.formatApprovalPrompt("phone.kiosk_mode", summary("enable" to true), "trusted", UiLocale.DE)
         val kioskEn = PailaHumanFormatter.formatApprovalPrompt("phone.kiosk_mode", summary("enable" to false), "trusted", UiLocale.EN)
         assertEquals("Vollbild-Status-Modus umschalten?", kioskDe.title)

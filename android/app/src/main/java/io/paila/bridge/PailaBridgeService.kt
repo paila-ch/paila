@@ -282,9 +282,17 @@ class PailaBridgeService : Service() {
         registry.register(
             ToolDefinition(
                 name = "phone.ui_act",
-                description = "Perform semantic UI action (click_text, set_text, scroll_forward, scroll_backward, global_back, global_home, global_recents).",
+                description = "Perform UI action (click_text, tap with x/y coords, set_text, scroll_forward, scroll_backward, global_back, global_home, global_recents). Use tap for web/DOM controls (e.g. Chromium) where click_text cannot match.",
                 tier = CapabilityTier.TIER_1_BOUNDED,
-                inputSchema = schemaOf("action" to "string", "text" to "string", "target" to "string", required = listOf("action")),
+                inputSchema = schemaOf(
+                    "action" to "string",
+                    "text" to "string",
+                    "target" to "string",
+                    "x" to "integer",
+                    "y" to "integer",
+                    "durationMs" to "integer",
+                    required = listOf("action")
+                ),
                 handler = { args -> UiAutomationBridge.performAction(args) }
             )
         )

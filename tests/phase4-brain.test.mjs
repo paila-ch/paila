@@ -125,6 +125,7 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     const runner = new AgyRunner({
       bin: 'agy',
       mode: 'auto',
+      skipPermissions: false,
       timeoutMs: 120,
       tokenPaths: [tokenFile],
       spawnFn: (bin, args, opts) => {

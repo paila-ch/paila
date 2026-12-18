@@ -1,11 +1,14 @@
 package io.paila.bridge.capabilities
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
+import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import io.paila.bridge.mcp.optNonNullString
@@ -181,10 +184,89 @@ class UiAutomationBridge : AccessibilityService() {
                 "global_home" -> JSONObject().put("ok", svc.performGlobalAction(GLOBAL_ACTION_HOME))
                 "global_recents" -> JSONObject().put("ok", svc.performGlobalAction(GLOBAL_ACTION_RECENTS))
                 "click_text" -> clickByText(root, args.optNonNullString("text", ""))
+                "tap" -> tapAt(svc, args)
                 "set_text" -> setTextByHintOrId(root, args.optNonNullString("target", ""), args.optNonNullString("text", ""))
                 "scroll_forward" -> scroll(root, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                 "scroll_backward" -> scroll(root, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
                 else -> JSONObject().put("ok", false).put("error", "Unsupported UI action: $action")
+            }
+        }
+
+        private fun tapAt(svc: AccessibilityService, args: JSONObject): JSONObject {
+            if (!args.has("x") || args.isNull("x") || !args.has("y") || args.isNull("y")) {
+                return JSONObject().put("ok", false).put("error", "Missing numeric 'x' or 'y'")
+            }
+            val xRaw = args.optDouble("x", Double.NaN)
+            val yRaw = args.optDouble("y", Double.NaN)
+            if (!xRaw.isFinite() || !yRaw.isFinite() || xRaw < 0.0 || yRaw < 0.0) {
+                return JSONObject().put("ok", false).put("error", "Invalid tap coordinates ($xRaw, $yRaw)")
+            }
+            val (maxW, maxH) = resolveDisplaySize(svc)
+            if (maxW > 0 && maxH > 0 && (xRaw >= maxW || yRaw >= maxH)) {
+                return JSONObject().put("ok", false)
+                    .put("error", "Tap coordinates ($xRaw, $yRaw) out of screen bounds (${maxW}x${maxH})")
+            }
+            val x = xRaw.toFloat()
+            val y = yRaw.toFloat()
+            val durationMs = args.optLong("durationMs", 60L).coerceIn(20L, 500L)
+            val path = Path().apply { moveTo(x, y) }
+            val gesture = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                .build()
+            val latch = CountDownLatch(1)
+            val outRef = AtomicReference<JSONObject?>(null)
+            val dispatched = try {
+                svc.dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            outRef.set(
+                                JSONObject()
+                                    .put("ok", true)
+                                    .put("action", "tap")
+                                    .put("x", xRaw.roundToInt())
+                                    .put("y", yRaw.roundToInt())
+                            )
+                            latch.countDown()
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            outRef.set(
+                                JSONObject()
+                                    .put("ok", false)
+                                    .put("error", "Tap gesture was cancelled")
+                            )
+                            latch.countDown()
+                        }
+                    },
+                    null
+                )
+            } catch (e: Exception) {
+                return JSONObject().put("ok", false).put("error", e.message ?: e.javaClass.simpleName)
+            }
+            if (!dispatched) {
+                return JSONObject().put("ok", false)
+                    .put("error", "dispatchGesture returned false (ensure canPerformGestures is enabled)")
+            }
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                return JSONObject().put("ok", false).put("error", "Timed out waiting for tap gesture")
+            }
+            return outRef.get() ?: JSONObject().put("ok", false).put("error", "Empty tap gesture result")
+        }
+
+        private fun resolveDisplaySize(svc: AccessibilityService): Pair<Int, Int> {
+            return try {
+                val wm = svc.getSystemService(WindowManager::class.java)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
+                    val b = wm.maximumWindowMetrics.bounds
+                    b.width() to b.height()
+                } else {
+                    val dm = svc.resources.displayMetrics
+                    dm.widthPixels to dm.heightPixels
+                }
+            } catch (_: Exception) {
+                val dm = svc.resources.displayMetrics
+                dm.widthPixels to dm.heightPixels
             }
         }
 
