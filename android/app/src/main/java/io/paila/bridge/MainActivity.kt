@@ -62,6 +62,7 @@ import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.UploadedAttachment
 import io.paila.bridge.ui.OrderApiClient
+import io.paila.bridge.ui.PailaProposal
 import io.paila.bridge.ui.OrderMessage
 import io.paila.bridge.ui.VoiceSuggestionsResult
 import io.paila.bridge.ui.OrderStep
@@ -146,6 +147,8 @@ class MainActivity : Activity() {
     private var dismissedClipboardBotToken: String? = null
 
     private var cachedOrders: List<PailaOrder> = emptyList()
+    private var cachedProposals: List<PailaProposal> = emptyList()
+    private val decidingProposalIds = mutableSetOf<String>()
     private var selectedOrderDetail: PailaOrder? = null
     private var cachedSetupStatus: CompanionSetupStatus? = null
     private var brainReachable: Boolean? = null
@@ -157,6 +160,7 @@ class MainActivity : Activity() {
     private val supportThread = mutableListOf<Pair<String, String>>()
     private var isActivityStarted = false
     private var orderPollInFlight = false
+    private var proposalPollInFlight = false
     private var setupPollInFlight = false
     private var lanSetupStartInFlight = false
     private var googleAuthInFlight = false
@@ -845,9 +849,10 @@ class MainActivity : Activity() {
             val snap = readSnapshot()
             val runningOrder = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }
             val effectiveReachable = brainReachable != false
+            val pendingProposals = cachedProposals.filter { it.status == "pending" && it.id !in decidingProposalIds }
             val state = PailaHumanFormatter.resolveCompanionState(
                 paused = snap.paused,
-                pendingApprovals = snap.pending.size,
+                pendingApprovals = snap.pending.size + pendingProposals.size,
                 runningOrderTitle = runningOrder?.title,
                 brainReachable = effectiveReachable
             )
@@ -858,7 +863,7 @@ class MainActivity : Activity() {
 
             modeChip.update("$mode · $battery")
 
-            val approvalTakeover = !snap.paused && snap.pending.isNotEmpty()
+            val approvalTakeover = !snap.paused && (snap.pending.isNotEmpty() || pendingProposals.isNotEmpty())
             if ((snap.paused || approvalTakeover) && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
                 PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
                 inAppRecordingForReply = false
@@ -892,7 +897,10 @@ class MainActivity : Activity() {
             }
 
             if (approvalTakeover) {
-                renderIfChanged("approvals_takeover", locale.name + "|" + snap.pending.joinToString(",") { it.id }) {
+                val takeoverKey = locale.name + "|" +
+                    snap.pending.joinToString(",") { it.id } + "|" +
+                    pendingProposals.joinToString(",") { it.id }
+                renderIfChanged("approvals_takeover", takeoverKey) {
                     approvalsContainer.removeAllViews()
                     approvalsContainer.addView(
                         ui.text(copy.headline, 22f, palette.amber, bold = true).apply {
@@ -901,6 +909,7 @@ class MainActivity : Activity() {
                         ui.blockParams(bottomMarginDp = 12)
                     )
                     snap.pending.forEach { approvalsContainer.addView(buildApprovalCard(it)) }
+                    pendingProposals.forEach { approvalsContainer.addView(buildProposalCard(it)) }
                 }
             } else {
                 halo.state = state
@@ -1327,6 +1336,70 @@ class MainActivity : Activity() {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
         })
         return card
+    }
+
+    private fun buildProposalCard(prop: PailaProposal): LinearLayout {
+        val card = ui.card(borderColor = palette.amber)
+        val safeName = prop.helperName
+            .replace(Regex("[\\r\\n\\t\\p{Cc}\\u202A-\\u202E\\u2066-\\u2069]+"), " ")
+            .trim()
+            .take(40)
+            .ifBlank { tr("Helfer", "Helper") }
+        val safeAction = prop.draftAction
+            .replace(Regex("[\\r\\n\\t\\p{Cc}\\u202A-\\u202E\\u2066-\\u2069]+"), " ")
+            .trim()
+            .take(400)
+            .trimEnd('.', '!', '?')
+        val caution = tr(
+            "Vorschlag von $safeName — nichts passiert ohne dein OK.",
+            "Suggestion from $safeName — nothing runs without your OK."
+        )
+        val promptTitle = tr(
+            "$safeName hat gesagt, ich würde $safeAction. Ist das okay?",
+            "$safeName said, I would $safeAction. Is that ok?"
+        )
+        card.addView(ui.banner("⚠  $caution"))
+        card.addView(ui.text(promptTitle, 20f, bold = true), ui.blockParams(bottomMarginDp = 16))
+        val approve = ui.pill(tr("Ja", "Yes"), PillStyle.PRIMARY) {
+            decideProposal(prop.id, approve = true)
+        }.apply {
+            minHeight = ui.dp(64)
+            minimumHeight = ui.dp(64)
+        }
+        val deny = ui.pill(tr("Nein", "No"), PillStyle.SECONDARY) {
+            decideProposal(prop.id, approve = false)
+        }.apply {
+            minHeight = ui.dp(64)
+            minimumHeight = ui.dp(64)
+        }
+        card.addView(ui.row(approve, deny).apply {
+            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
+        })
+        return card
+    }
+
+    private fun decideProposal(proposalId: String, approve: Boolean) {
+        if (!decidingProposalIds.add(proposalId)) return
+        refreshCurrentScreen()
+        orderApiClient.decideProposalAsync(proposalId, approve) { res ->
+            if (isFinishing || isDestroyed) return@decideProposalAsync
+            decidingProposalIds.remove(proposalId)
+            if (res.ok) {
+                cachedProposals = cachedProposals.filterNot { it.id == proposalId }
+                if (res.orderId.isNotBlank() && approve) {
+                    pendingSubmittedOrderId = res.orderId
+                }
+                showWhisper(
+                    if (approve) tr("Okay — ich mache das jetzt.", "Okay — I'll do that now.")
+                    else tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it.")
+                )
+            } else {
+                showWhisper(res.error.ifBlank { tr("Vorschlag nicht mehr offen.", "Proposal is no longer pending.") })
+            }
+            fetchProposals(force = true)
+            fetchOrders(force = true)
+            refreshCurrentScreen()
+        }
     }
 
     private fun decideApproval(approvalId: String, approve: Boolean) {
@@ -3825,6 +3898,7 @@ class MainActivity : Activity() {
         when (screen) {
             Screen.FACE, Screen.ALL_TODAY -> {
                 fetchOrders(force = false)
+                fetchProposals(force = false)
                 // Keep polling until paired so the "not connected yet" hint clears on its own.
                 if (cachedSetupStatus?.telegramPaired != true) fetchSetupStatus()
             }
@@ -3832,6 +3906,21 @@ class MainActivity : Activity() {
             Screen.SUPPORT -> {}
             Screen.SETTINGS, Screen.DEVELOPER -> fetchSetupStatus()
             Screen.WIZARD -> if (wizardStep >= 3) fetchSetupStatus()
+        }
+    }
+
+    private fun fetchProposals(force: Boolean = false) {
+        if (proposalPollInFlight && !force) return
+        proposalPollInFlight = true
+        orderApiClient.listProposalsAsync(status = "pending", limit = 10) { proposals ->
+            proposalPollInFlight = false
+            if (isFinishing || isDestroyed) return@listProposalsAsync
+            if (proposals != null) {
+                cachedProposals = proposals
+                if (screen == Screen.FACE) {
+                    refreshCurrentScreen()
+                }
+            }
         }
     }
 
@@ -3944,6 +4033,7 @@ class MainActivity : Activity() {
     private fun formatOrderSource(source: String): String = when (source.trim().lowercase()) {
         "voice" -> tr("Sprache", "Voice")
         "telegram" -> "Telegram"
+        "proposal" -> tr("Vorschlag", "Proposal")
         else -> "App"
     }
 

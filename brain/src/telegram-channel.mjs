@@ -22,8 +22,27 @@ function extractPairingCandidate(text) {
   return '';
 }
 
+function normalizeHelpers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const chatId = String(item.chatId ?? item.id ?? '').trim();
+    if (!/^-?\d{4,20}$/.test(chatId) || seen.has(chatId)) continue;
+    const name = String(item.name ?? '')
+      .replace(/[\r\n\t\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+      .trim()
+      .slice(0, 40) || `Helper ${chatId.slice(-4)}`;
+    seen.add(chatId);
+    out.push({ chatId, name });
+  }
+  return out;
+}
+
 /**
- * Zero-dependency Telegram Bot long-polling channel with 6-digit pairing lock.
+ * Zero-dependency Telegram Bot long-polling channel with 6-digit pairing lock
+ * and optional named helpers who can submit proposals for owner approval.
  * Persists state to `<stateDir>/telegram.json` (mode 0600).
  */
 export class TelegramChannel {
@@ -31,9 +50,12 @@ export class TelegramChannel {
   #botToken = '';
   #botUsername = '';
   #ownerChatId = '';
+  #helpers = [];
   #pairingCode = '';
   #onOrder;
   #onSupport;
+  #onHelperProposal;
+  #onProposalDecision;
   #awaitingSupportNote = false;
   #fetchFn;
   #running = false;
@@ -46,15 +68,20 @@ export class TelegramChannel {
   constructor({
     botToken = '',
     ownerChatId = '',
+    helpers = [],
     stateDir = '',
     onOrder = null,
     onSupport = null,
+    onHelperProposal = null,
+    onProposalDecision = null,
     fetchFn = fetch,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#filePath = path.join(stateDir, 'telegram.json');
     this.#onOrder = onOrder;
     this.#onSupport = onSupport;
+    this.#onHelperProposal = onHelperProposal;
+    this.#onProposalDecision = onProposalDecision;
     this.#fetchFn = fetchFn;
 
     this.#load();
@@ -69,6 +96,12 @@ export class TelegramChannel {
     if (initChatId && initChatId !== this.#ownerChatId) {
       this.#ownerChatId = initChatId;
       this.#pairingCode = '';
+      this.#helpers = this.#helpers.filter((h) => h.chatId !== this.#ownerChatId);
+      dirty = true;
+    }
+    const initHelpers = normalizeHelpers(helpers);
+    if (initHelpers.length > 0 && this.#helpers.length === 0) {
+      this.#helpers = initHelpers.filter((h) => h.chatId !== this.#ownerChatId);
       dirty = true;
     }
     if (!this.#ownerChatId && !this.#pairingCode) {
@@ -89,13 +122,14 @@ export class TelegramChannel {
       configured: Boolean(this.#botToken),
       paired,
       ownerChatId: this.#ownerChatId,
+      helpers: this.#helpers.map((h) => ({ ...h })),
       pairingCode: this.#pairingCode,
       botUsername: this.#botUsername,
       pairingUrl,
     };
   }
 
-  configure({ botToken, ownerChatId, botUsername } = {}) {
+  configure({ botToken, ownerChatId, botUsername, helpers } = {}) {
     if (botToken !== undefined) {
       const nextToken = String(botToken || '').trim();
       if (nextToken !== this.#botToken && botUsername === undefined) {
@@ -111,7 +145,11 @@ export class TelegramChannel {
       this.#ownerChatId = String(ownerChatId || '').trim();
       if (this.#ownerChatId) {
         this.#pairingCode = '';
+        this.#helpers = this.#helpers.filter((h) => h.chatId !== this.#ownerChatId);
       }
+    }
+    if (helpers !== undefined) {
+      this.#helpers = normalizeHelpers(helpers).filter((h) => h.chatId !== this.#ownerChatId);
     }
     if (!this.#ownerChatId && !this.#pairingCode) {
       this.#pairingCode = generatePairingCode();
@@ -172,7 +210,7 @@ export class TelegramChannel {
     }
   }
 
-  async sendMessage(chatId, text) {
+  async sendMessage(chatId, text, { replyMarkup = null } = {}) {
     if (!this.#botToken) {
       throw new Error('Telegram botToken is not configured');
     }
@@ -187,12 +225,17 @@ export class TelegramChannel {
     }
 
     let lastRes = null;
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunk = chunks[i];
+      const payload = { chat_id: target, text: chunk };
+      if (replyMarkup && i === chunks.length - 1) {
+        payload.reply_markup = replyMarkup;
+      }
       const url = `https://api.telegram.org/bot${this.#botToken}/sendMessage`;
       const res = await this.#fetchFn(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chat_id: target, text: chunk }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => null);
       if (!res.ok || (data && data.ok === false)) {
@@ -203,10 +246,137 @@ export class TelegramChannel {
     return lastRes;
   }
 
+  async answerCallbackQuery(callbackQueryId, text = '') {
+    if (!this.#botToken || !callbackQueryId) return null;
+    const url = `https://api.telegram.org/bot${this.#botToken}/answerCallbackQuery`;
+    return this.#fetchFn(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        callback_query_id: String(callbackQueryId),
+        ...(text ? { text: String(text).slice(0, 180) } : {}),
+      }),
+    }).catch(() => null);
+  }
+
+  async clearReplyMarkup(chatId, messageId) {
+    if (!this.#botToken || !chatId || !messageId) return null;
+    const url = `https://api.telegram.org/bot${this.#botToken}/editMessageReplyMarkup`;
+    return this.#fetchFn(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: String(chatId),
+        message_id: Number(messageId),
+        reply_markup: { inline_keyboard: [] },
+      }),
+    }).catch(() => null);
+  }
+
+  async #handleCallbackQuery(cb) {
+    const chatId = String(cb.message?.chat?.id ?? cb.from?.id ?? '').trim();
+    const fromId = cb.from?.id != null ? String(cb.from.id).trim() : '';
+    const data = String(cb.data || '').trim();
+    const isPrivateOwnerChat = Boolean(this.#ownerChatId && !this.#ownerChatId.startsWith('-'));
+    if (
+      !this.#ownerChatId ||
+      chatId !== this.#ownerChatId ||
+      (isPrivateOwnerChat && fromId && fromId !== this.#ownerChatId)
+    ) {
+      await this.answerCallbackQuery(cb.id, 'Unauthorized.');
+      return { accepted: false, reason: 'unauthorized_callback' };
+    }
+    const match = data.match(/^prop:(yes|no):(prop_[a-f0-9]+)$/i);
+    if (!match) {
+      await this.answerCallbackQuery(cb.id);
+      return { accepted: false, reason: 'unknown_callback' };
+    }
+    const approve = match[1].toLowerCase() === 'yes';
+    const proposalId = match[2].toLowerCase();
+    if (!this.#onProposalDecision) {
+      await this.answerCallbackQuery(cb.id, 'Proposals are not enabled.');
+      return { accepted: false, reason: 'no_proposal_handler' };
+    }
+    const result = await this.#onProposalDecision({
+      proposalId,
+      approve,
+      decidedBy: 'telegram',
+    });
+    if (cb.message?.message_id) {
+      await this.clearReplyMarkup(chatId, cb.message.message_id);
+    }
+    if (!result?.ok) {
+      const errMsg = result?.error || 'This proposal is no longer pending.';
+      await this.answerCallbackQuery(cb.id, errMsg);
+      await this.sendMessage(chatId, errMsg);
+      return { accepted: false, reason: 'proposal_not_pending', proposalId };
+    }
+    await this.answerCallbackQuery(cb.id, approve ? 'Approved — starting…' : 'Declined.');
+    return { accepted: true, command: 'proposal_decision', proposalId, approve };
+  }
+
+  async #handleHelperCommand(chatId, text) {
+    const parts = text.match(/^\/helper(?:@\S+)?(?:\s+(\S+)(?:\s+([\s\S]+))?)?$/i);
+    if (!parts) return null;
+    const sub = String(parts[1] || 'list').toLowerCase();
+    const rest = String(parts[2] || '').trim();
+
+    if (sub === 'list') {
+      if (this.#helpers.length === 0) {
+        await this.sendMessage(chatId, 'No helpers configured. Add one with:\n/helper add <chatId> <Name>');
+      } else {
+        const lines = this.#helpers.map((h) => `- ${h.name} (${h.chatId})`);
+        await this.sendMessage(chatId, `Configured helpers:\n${lines.join('\n')}`);
+      }
+      return { accepted: true, command: 'helper_list' };
+    }
+
+    if (sub === 'add') {
+      const m = rest.match(/^(-?\d{4,20})\s+([\s\S]+)$/);
+      if (!m) {
+        await this.sendMessage(chatId, 'Usage: /helper add <chatId> <Name>');
+        return { accepted: false, reason: 'invalid_helper_args' };
+      }
+      const helperId = m[1];
+      const helperName = m[2].replace(/[\r\n\t\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim().slice(0, 40)
+        || `Helper ${helperId.slice(-4)}`;
+      if (helperId === this.#ownerChatId) {
+        await this.sendMessage(chatId, 'That chat ID is already the owner.');
+        return { accepted: false, reason: 'helper_is_owner' };
+      }
+      const next = this.#helpers.filter((h) => h.chatId !== helperId);
+      next.push({ chatId: helperId, name: helperName });
+      this.#helpers = next;
+      this.#save();
+      await this.sendMessage(chatId, `Added helper: ${helperName} (${helperId}). They can now send proposals for your approval.`);
+      return { accepted: true, command: 'helper_add', helperChatId: helperId };
+    }
+
+    if (sub === 'remove' || sub === 'rm' || sub === 'del') {
+      const helperId = rest.split(/\s+/)[0] || '';
+      const before = this.#helpers.length;
+      this.#helpers = this.#helpers.filter((h) => h.chatId !== helperId);
+      if (this.#helpers.length === before) {
+        await this.sendMessage(chatId, `Helper not found: ${helperId || '(empty)'}`);
+        return { accepted: false, reason: 'helper_not_found' };
+      }
+      this.#save();
+      await this.sendMessage(chatId, `Removed helper ${helperId}.`);
+      return { accepted: true, command: 'helper_remove', helperChatId: helperId };
+    }
+
+    await this.sendMessage(chatId, 'Usage: /helper list | /helper add <chatId> <Name> | /helper remove <chatId>');
+    return { accepted: false, reason: 'unknown_helper_cmd' };
+  }
+
   async handleUpdate(update) {
     if (!update || typeof update !== 'object') return { accepted: false, reason: 'invalid_update' };
     if (Number.isInteger(update.update_id) && update.update_id >= this.#offset) {
       this.#offset = update.update_id + 1;
+    }
+
+    if (update.callback_query) {
+      return this.#handleCallbackQuery(update.callback_query);
     }
 
     const msg = update.message;
@@ -225,6 +395,7 @@ export class TelegramChannel {
       if (candidate && safeEqual(candidate, this.#pairingCode)) {
         this.#ownerChatId = chatId;
         this.#pairingCode = '';
+        this.#helpers = this.#helpers.filter((h) => h.chatId !== this.#ownerChatId);
         this.#save();
         await this.sendMessage(chatId, 'PAILA paired successfully. You can now send orders directly.');
         return { accepted: true, paired: true, ownerChatId: chatId };
@@ -234,9 +405,40 @@ export class TelegramChannel {
     }
 
     if (chatId !== this.#ownerChatId) {
-      await this.sendMessage(chatId, 'Unauthorized.');
-      return { accepted: false, reason: 'unauthorized_chat' };
+      const helper = this.#helpers.find((h) => h.chatId === chatId);
+      if (!helper) {
+        await this.sendMessage(chatId, 'Unauthorized.');
+        return { accepted: false, reason: 'unauthorized_chat' };
+      }
+      if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
+        await this.sendMessage(
+          chatId,
+          `Hi ${helper.name}! Send a message describing what you would like to suggest. Nothing runs until the owner approves it.`
+        );
+        return { accepted: true, role: 'helper', command: 'start' };
+      }
+      if (!this.#onHelperProposal) {
+        await this.sendMessage(chatId, 'Proposals are not enabled right now.');
+        return { accepted: false, reason: 'no_helper_handler' };
+      }
+      const res = await this.#onHelperProposal({
+        helperChatId: helper.chatId,
+        helperName: helper.name,
+        text,
+      });
+      if (res?.reply) {
+        await this.sendMessage(chatId, res.reply);
+      }
+      return {
+        accepted: Boolean(res?.ok !== false),
+        role: 'helper',
+        proposalId: res?.proposal?.id || null,
+        reason: res?.reason || '',
+      };
     }
+
+    const helperCmdRes = await this.#handleHelperCommand(chatId, text);
+    if (helperCmdRes) return helperCmdRes;
 
     if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
       await this.sendMessage(chatId, 'PAILA is already paired with this chat.');
@@ -410,6 +612,7 @@ export class TelegramChannel {
         const loadedUser = typeof parsed.botUsername === 'string' ? parsed.botUsername.trim().replace(/^@+/, '') : '';
         this.#botUsername = /^[A-Za-z0-9_]{3,64}$/.test(loadedUser) ? loadedUser : '';
         this.#ownerChatId = parsed.ownerChatId != null ? String(parsed.ownerChatId).trim() : '';
+        this.#helpers = normalizeHelpers(parsed.helpers).filter((h) => h.chatId !== this.#ownerChatId);
         this.#pairingCode = typeof parsed.pairingCode === 'string' ? parsed.pairingCode.trim() : '';
       }
     } catch {
@@ -424,6 +627,7 @@ export class TelegramChannel {
       botToken: this.#botToken,
       botUsername: this.#botUsername,
       ownerChatId: this.#ownerChatId,
+      helpers: this.#helpers,
       pairingCode: this.#pairingCode,
     };
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });

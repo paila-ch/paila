@@ -93,6 +93,7 @@ export class CompanionApiServer {
   #port;
   #bridgeToken;
   #orderStore;
+  #proposalStore;
   #agyRunner;
   #httpRunner;
   #runnerBackend;
@@ -106,6 +107,8 @@ export class CompanionApiServer {
   #onExecuteOrder;
   #onReplyOrder;
   #onEditLastOrder;
+  #onDecideProposal;
+  #onExpireProposals;
   #server = null;
 
   constructor({
@@ -113,6 +116,7 @@ export class CompanionApiServer {
     port = 8780,
     bridgeToken = '',
     orderStore = null,
+    proposalStore = null,
     agyRunner = null,
     httpRunner = null,
     runnerBackend = 'auto',
@@ -126,6 +130,8 @@ export class CompanionApiServer {
     onExecuteOrder = null,
     onReplyOrder = null,
     onEditLastOrder = null,
+    onDecideProposal = null,
+    onExpireProposals = null,
   } = {}) {
     const cleanHost = String(host || '127.0.0.1').trim();
     if (!LOOPBACK_HOSTS.has(cleanHost)) {
@@ -135,6 +141,7 @@ export class CompanionApiServer {
     this.#port = Number.isInteger(Number(port)) && Number(port) >= 0 ? Number(port) : 8780;
     this.#bridgeToken = String(bridgeToken || '');
     this.#orderStore = orderStore;
+    this.#proposalStore = proposalStore;
     this.#agyRunner = agyRunner;
     this.#httpRunner = httpRunner;
     this.#runnerBackend = String(runnerBackend || 'auto').trim().toLowerCase() || 'auto';
@@ -148,6 +155,8 @@ export class CompanionApiServer {
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
     this.#onEditLastOrder = onEditLastOrder;
+    this.#onDecideProposal = onDecideProposal;
+    this.#onExpireProposals = onExpireProposals;
   }
 
   get host() {
@@ -245,6 +254,54 @@ export class CompanionApiServer {
       const limit = rawLimit != null ? Number(rawLimit) : 20;
       const orders = this.#orderStore ? this.#orderStore.listOrders({ limit }) : [];
       return sendJson(res, 200, { ok: true, orders });
+    }
+
+    if (method === 'GET' && pathname === '/proposals') {
+      const status = (parsedUrl.searchParams.get('status') || '').trim().toLowerCase();
+      const rawLimit = parsedUrl.searchParams.get('limit');
+      const limit = rawLimit != null ? Number(rawLimit) : 20;
+      if (this.#proposalStore) {
+        // Route expiry through the runtime hook so helpers still get the "expired" notice;
+        // a bare expireStale() here would silently swallow it on every app poll.
+        if (this.#onExpireProposals) {
+          await this.#onExpireProposals();
+        } else {
+          this.#proposalStore.expireStale();
+        }
+      }
+      const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.min(100, Math.floor(limit)) : 20;
+      const proposals = this.#proposalStore
+        ? (status === 'pending'
+          ? this.#proposalStore.listPending().slice(0, safeLimit)
+          : this.#proposalStore.listProposals({ status, limit: safeLimit }))
+        : [];
+      return sendJson(res, 200, { ok: true, proposals });
+    }
+
+    const proposalDecideMatch = pathname.match(/^\/proposals\/([^/]+)\/decide$/);
+    if (method === 'POST' && proposalDecideMatch) {
+      if (!this.#onDecideProposal) {
+        return sendJson(res, 500, { ok: false, error: 'Proposals are not enabled' });
+      }
+      const proposalId = this.#decodeParam(proposalDecideMatch[1]);
+      const body = await readJsonBody(req);
+      if (typeof body.approve !== 'boolean') {
+        return sendJson(res, 400, { ok: false, error: 'approve boolean is required' });
+      }
+      const result = await this.#onDecideProposal({
+        proposalId,
+        approve: body.approve,
+        decidedBy: 'app',
+        asyncExecution: true,
+      });
+      if (!result?.ok) {
+        return sendJson(res, result?.status || 409, {
+          ok: false,
+          error: result?.error || 'Could not decide proposal',
+          ...(result?.proposal ? { proposal: result.proposal } : {}),
+        });
+      }
+      return sendJson(res, body.approve ? 202 : 200, result);
     }
 
     if (method === 'POST' && pathname === '/uploads') {
@@ -373,7 +430,7 @@ export class CompanionApiServer {
       }
       const telegram = this.#telegramChannel
         ? this.#telegramChannel.getStatus()
-        : { configured: false, paired: false, ownerChatId: '', pairingCode: '', botUsername: '', pairingUrl: '' };
+        : { configured: false, paired: false, ownerChatId: '', helpers: [], pairingCode: '', botUsername: '', pairingUrl: '' };
       const agyReady = Boolean(agy.installed && agy.loggedIn);
       const httpReady = Boolean(llm.configured);
       const active = this.#runnerBackend === 'http'
@@ -446,6 +503,9 @@ export class CompanionApiServer {
       if (typeof body.botToken !== 'string') {
         return sendJson(res, 400, { ok: false, error: 'botToken must be a string' });
       }
+      if (body.helpers !== undefined && !Array.isArray(body.helpers)) {
+        return sendJson(res, 400, { ok: false, error: 'helpers must be an array' });
+      }
       if (!this.#telegramChannel) {
         return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
       }
@@ -456,6 +516,9 @@ export class CompanionApiServer {
       }
       if (body.botUsername !== undefined) {
         patch.botUsername = body.botUsername;
+      }
+      if (body.helpers !== undefined) {
+        patch.helpers = body.helpers;
       }
       let status = this.#telegramChannel.configure(patch);
       if (status.configured) {

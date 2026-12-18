@@ -58,6 +58,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   telegram: Object.freeze({
     botToken: '',
     ownerChatId: '',
+    helpers: Object.freeze([]),
   }),
   support: Object.freeze({
     hubUrl: 'https://hub.paila.io',
@@ -105,6 +106,45 @@ function validateOptionalHttpUrl(raw, fieldName) {
     throw new TypeError(`${fieldName} must use http: or https:`);
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+function parseTelegramHelpers(raw) {
+  const result = [];
+  const seen = new Set();
+  const add = (chatIdRaw, nameRaw) => {
+    const chatId = String(chatIdRaw ?? '').trim();
+    if (!/^-?\d{4,20}$/.test(chatId) || seen.has(chatId)) return;
+    const name = String(nameRaw ?? '')
+      .replace(/[\r\n\t\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, ' ')
+      .trim()
+      .slice(0, 40) || `Helper ${chatId.slice(-4)}`;
+    seen.add(chatId);
+    result.push({ chatId, name });
+  };
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (item && typeof item === 'object') {
+        add(item.chatId ?? item.id, item.name);
+      } else if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (!trimmed) continue;
+        const idx = trimmed.indexOf(':');
+        if (idx > 0) add(trimmed.slice(0, idx), trimmed.slice(idx + 1));
+        else add(trimmed, '');
+      }
+    }
+    return result;
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const idx = trimmed.indexOf(':');
+      if (idx > 0) add(trimmed.slice(0, idx), trimmed.slice(idx + 1));
+      else add(trimmed, '');
+    }
+  }
+  return result;
 }
 
 function parseCsvList(raw) {
@@ -312,6 +352,7 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
     telegram: {
       botToken: String(env.PAILA_TELEGRAM_BOT_TOKEN ?? fileCfg.telegram?.botToken ?? '').trim(),
       ownerChatId: String(env.PAILA_TELEGRAM_OWNER_CHAT_ID ?? fileCfg.telegram?.ownerChatId ?? '').trim(),
+      helpers: parseTelegramHelpers(env.PAILA_TELEGRAM_HELPERS ?? fileCfg.telegram?.helpers),
     },
     support: {
       hubUrl: validateOptionalHttpUrl(

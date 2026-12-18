@@ -38,6 +38,23 @@ data class PailaOrder(
     val updatedAt: Long
 )
 
+data class PailaProposal(
+    val id: String,
+    val helperName: String,
+    val draftAction: String,
+    val status: String,
+    val orderId: String = "",
+    val summary: String = "",
+    val createdAt: Long = 0L,
+    val expiresAt: Long = 0L
+)
+
+data class ProposalDecisionResult(
+    val ok: Boolean,
+    val error: String = "",
+    val orderId: String = ""
+)
+
 data class CompanionSetupStatus(
     val reachable: Boolean,
     val agyInstalled: Boolean,
@@ -251,6 +268,67 @@ class OrderApiClient(
 
     fun listOrdersAsync(limit: Int = 20, callback: (List<PailaOrder>?) -> Unit) {
         runAsync({ listOrders(limit) }, callback)
+    }
+
+    fun listProposals(status: String = "pending", limit: Int = 20): List<PailaProposal>? {
+        val safeLimit = limit.coerceIn(1, 100)
+        val query = if (status.isNotBlank()) "?status=${URLEncoder.encode(status, "UTF-8")}&limit=$safeLimit" else "?limit=$safeLimit"
+        val res = request("GET", "/proposals$query") ?: return null
+        if (res.code !in 200..299) return null
+        return try {
+            val obj = JSONObject(res.body.trim())
+            val arr = obj.optJSONArray("proposals") ?: return emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val id = optCleanString(item, "id")
+                    val draft = optCleanString(item, "draftAction")
+                    if (id.isBlank() || draft.isBlank()) continue
+                    add(
+                        PailaProposal(
+                            id = id,
+                            helperName = optCleanString(item, "helperName").ifBlank { "Helper" },
+                            draftAction = draft,
+                            status = optCleanString(item, "status").ifBlank { "pending" },
+                            orderId = optCleanString(item, "orderId"),
+                            summary = optCleanString(item, "summary"),
+                            createdAt = item.optLong("createdAt", 0L),
+                            expiresAt = item.optLong("expiresAt", 0L)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun decideProposal(id: String, approve: Boolean): ProposalDecisionResult {
+        if (id.isBlank()) return ProposalDecisionResult(ok = false, error = "Invalid proposal ID")
+        val encoded = encodePathSegment(id)
+        val body = JSONObject().put("approve", approve)
+        val res = request("POST", "/proposals/$encoded/decide", body, timeoutMs = 10_000)
+            ?: return ProposalDecisionResult(ok = false, error = "Brain unreachable")
+        return try {
+            val obj = JSONObject(res.body.trim())
+            val ok = res.code in 200..299 && obj.optBoolean("ok", true)
+            val orderId = obj.optJSONObject("order")?.let { optCleanString(it, "id") }.orEmpty()
+            ProposalDecisionResult(
+                ok = ok,
+                error = if (ok) "" else optCleanString(obj, "error").ifBlank { "HTTP ${res.code}" },
+                orderId = orderId
+            )
+        } catch (_: Exception) {
+            ProposalDecisionResult(ok = res.code in 200..299, error = if (res.code in 200..299) "" else "HTTP ${res.code}")
+        }
+    }
+
+    fun listProposalsAsync(status: String = "pending", limit: Int = 20, callback: (List<PailaProposal>?) -> Unit) {
+        runAsync({ listProposals(status, limit) }, callback)
+    }
+
+    fun decideProposalAsync(id: String, approve: Boolean, callback: (ProposalDecisionResult) -> Unit) {
+        runAsync({ decideProposal(id, approve) }, callback)
     }
 
     fun getOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {

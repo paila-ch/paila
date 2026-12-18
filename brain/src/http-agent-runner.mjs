@@ -140,7 +140,7 @@ export class HttpAgentRunner {
     return this.getStatus();
   }
 
-  async runPrompt(prompt, { conversationId = null } = {}) {
+  async runPrompt(prompt, { conversationId = null, ephemeral = false, systemPrompt = null } = {}) {
     const cleanPrompt = String(prompt ?? '').trim();
     if (!cleanPrompt) {
       return {
@@ -162,8 +162,11 @@ export class HttpAgentRunner {
       };
     }
 
-    const convId = conversationId ? String(conversationId) : `http_${crypto.randomBytes(6).toString('hex')}`;
-    const history = this.#getHistory(convId);
+    const convId = ephemeral
+      ? null
+      : (conversationId ? String(conversationId) : `http_${crypto.randomBytes(6).toString('hex')}`);
+    const history = ephemeral ? [] : this.#getHistory(convId);
+    const effectiveSystemPrompt = systemPrompt !== null ? String(systemPrompt).trim() : this.#systemPrompt;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
@@ -171,10 +174,12 @@ export class HttpAgentRunner {
 
     try {
       const replyText = this.#provider === 'gemini'
-        ? await this.#callGemini(history, cleanPrompt, controller.signal)
-        : await this.#callOpenAiCompatible(history, cleanPrompt, controller.signal);
+        ? await this.#callGemini(history, cleanPrompt, controller.signal, effectiveSystemPrompt)
+        : await this.#callOpenAiCompatible(history, cleanPrompt, controller.signal, effectiveSystemPrompt);
 
-      this.#appendHistory(convId, cleanPrompt, replyText);
+      if (!ephemeral && convId) {
+        this.#appendHistory(convId, cleanPrompt, replyText);
+      }
       const summary = buildConciseSummary(replyText) || replyText;
       return {
         ok: true,
@@ -199,7 +204,7 @@ export class HttpAgentRunner {
     }
   }
 
-  async #callGemini(history, prompt, signal) {
+  async #callGemini(history, prompt, signal, systemPrompt = this.#systemPrompt) {
     const base = this.#endpoint || 'https://generativelanguage.googleapis.com/v1beta';
     const url = `${base}/models/${encodeURIComponent(this.#model)}:generateContent`;
     const contents = [
@@ -210,8 +215,8 @@ export class HttpAgentRunner {
       { role: 'user', parts: [{ text: prompt }] },
     ];
     const body = { contents };
-    if (this.#systemPrompt) {
-      body.systemInstruction = { parts: [{ text: this.#systemPrompt }] };
+    if (systemPrompt) {
+      body.systemInstruction = { parts: [{ text: systemPrompt }] };
     }
     const headers = {
       'Content-Type': 'application/json',
@@ -242,11 +247,11 @@ export class HttpAgentRunner {
     return text;
   }
 
-  async #callOpenAiCompatible(history, prompt, signal) {
+  async #callOpenAiCompatible(history, prompt, signal, systemPrompt = this.#systemPrompt) {
     const url = this.#endpoint;
     const messages = [];
-    if (this.#systemPrompt) {
-      messages.push({ role: 'system', content: this.#systemPrompt });
+    if (systemPrompt) {
+      messages.push({ role: 'system', content: systemPrompt });
     }
     for (const m of history) {
       messages.push({ role: m.role, content: m.text });
