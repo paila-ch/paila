@@ -61,6 +61,11 @@ export const DEFAULT_CONFIG = Object.freeze({
     clientId: '',
     clientSecret: '',
   }),
+  gmail: Object.freeze({
+    enabled: true,
+    pollIntervalMs: 60_000,
+    allowedSenders: Object.freeze([]),
+  }),
   agy: Object.freeze({
     bin: 'agy',
     mode: 'auto',
@@ -282,6 +287,23 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
     google: {
       clientId: String(env.PAILA_GOOGLE_CLIENT_ID ?? fileCfg.google?.clientId ?? '').trim(),
       clientSecret: String(env.PAILA_GOOGLE_CLIENT_SECRET ?? fileCfg.google?.clientSecret ?? '').trim(),
+    },
+    gmail: {
+      enabled: (() => {
+        const raw = env.PAILA_GMAIL_ENABLED ?? fileCfg.gmail?.enabled;
+        if (raw === undefined || raw === null || String(raw).trim() === '') {
+          return DEFAULT_CONFIG.gmail.enabled;
+        }
+        return String(raw).trim().toLowerCase() !== 'false';
+      })(),
+      pollIntervalMs: toPositiveInt(
+        env.PAILA_GMAIL_POLL_INTERVAL_MS ?? fileCfg.gmail?.pollIntervalMs,
+        DEFAULT_CONFIG.gmail.pollIntervalMs,
+        { min: 5_000, max: 3_600_000 }
+      ),
+      allowedSenders: parseCsvList(
+        env.PAILA_GMAIL_ALLOWED_SENDERS ?? fileCfg.gmail?.allowedSenders
+      ).map((addr) => addr.toLowerCase()),
     },
     agy: {
       bin: String(env.PAILA_AGY_BIN ?? fileCfg.agy?.bin ?? DEFAULT_CONFIG.agy.bin).trim() || 'agy',

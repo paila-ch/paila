@@ -16,6 +16,7 @@ import { OrderStore, isSyntheticVoicePromptText } from './order-store.mjs';
 import { AgyRunner } from './agy-runner.mjs';
 import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
+import { GmailChannel } from './gmail-channel.mjs';
 import { CompanionApiServer } from './companion-api.mjs';
 import { LanSetupServer } from './lan-setup-server.mjs';
 import { GoogleAccountManager } from './google-account.mjs';
@@ -405,6 +406,22 @@ export function createBrainRuntime(
     fetchFn,
   });
 
+  const gmailChannel = new GmailChannel({
+    googleAccount,
+    stateDir: cfg.stateDir,
+    memory,
+    enabled: cfg.gmail?.enabled ?? true,
+    pollIntervalMs: cfg.gmail?.pollIntervalMs ?? 60_000,
+    allowedSenders: cfg.gmail?.allowedSenders ?? [],
+    onOrder: async ({ prompt, source }) => {
+      while (inFlightPromise) {
+        await inFlightPromise.catch(() => {});
+      }
+      const order = orderStore.createOrder({ prompt, source: source || 'email' });
+      return executeOrder(order);
+    },
+  });
+
   const resolvedTmpDir = path.resolve(os.tmpdir());
   const resolvedStateDir = path.resolve(cfg.stateDir);
   const isolatedSkillsDir = process.env.PAILA_ACTIVE_SKILLS_DIR
@@ -463,6 +480,7 @@ export function createBrainRuntime(
     agyRunner: runner,
     httpRunner: httpAgent,
     telegramChannel,
+    gmailChannel,
     devopsService,
     skillManager,
     lanSetupServer,
@@ -574,6 +592,7 @@ async function main() {
       runtime.heartbeat.stop();
       runtime.devopsService.stop();
       await runtime.telegramChannel.stop();
+      await runtime.gmailChannel.stop();
       await runtime.lanSetupServer.stop();
       await runtime.companionApi.stop();
       process.exit(0);
@@ -589,6 +608,13 @@ async function main() {
         onError: (err) => console.error(`[paila-brain] telegram error: ${err.message}`),
       });
       console.log('[paila-brain] telegram polling started');
+    }
+    if (runtime.gmailChannel.getStatus().enabled) {
+      runtime.gmailChannel.start({
+        onError: (err) => console.error(`[paila-brain] gmail error: ${err.message}`),
+        onProcessed: (results) => console.log(`[paila-brain] gmail processed: ${JSON.stringify(results)}`),
+      });
+      console.log('[paila-brain] gmail polling started');
     }
     const verboseTicks = String(process.env.PAILA_VERBOSE_TICKS || '').trim().toLowerCase() === 'true';
     let tickLogState = null;

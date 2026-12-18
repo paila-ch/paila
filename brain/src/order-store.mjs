@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const VALID_SOURCES = new Set(['app', 'voice', 'telegram']);
+const VALID_SOURCES = new Set(['app', 'voice', 'telegram', 'email']);
 const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error']);
 
 const SYNTHETIC_VOICE_PROMPTS = [
