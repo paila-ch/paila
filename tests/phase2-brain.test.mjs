@@ -214,6 +214,30 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
 
     const rt = createBrainRuntime({ ...cfg, llm: { ...cfg.llm, fastEndpoint: `${baseUrl}/llm` } });
     await assert.rejects(() => rt.router.route({ kind: 'voice', source: 'trusted', text: 'Summarize week' }), /LLM HTTP 404/);
+
+    // BMS voltage/temperature mode configuration parsing and bounds
+    const bmsCfg = loadConfig({
+      env: {
+        PAILA_BRIDGE_URL: baseUrl,
+        PAILA_BATTERY_LOW_PCT: '15',
+        PAILA_BATTERY_LOW_MV: '3650',
+        PAILA_BATTERY_HIGH_MV: '4280',
+        PAILA_BATTERY_OVER_MAX_MV: '4400',
+        PAILA_BATTERY_HIGH_CHARGING_GRACE_MS: '1800000',
+        PAILA_BATTERY_TEMP_LOW_POWER_C: '37',
+        PAILA_BATTERY_TEMP_ALERT_C: '42',
+      },
+    });
+    assert.equal(bmsCfg.mode.batteryLowPct, 15);
+    assert.equal(bmsCfg.mode.batteryLowMv, 3650);
+    assert.equal(bmsCfg.mode.batteryHighMv, 4280);
+    assert.equal(bmsCfg.mode.batteryOverMaxMv, 4400);
+    assert.equal(bmsCfg.mode.batteryHighChargingGraceMs, 1_800_000);
+    assert.equal(bmsCfg.mode.batteryTempLowPowerC, 37);
+    assert.equal(bmsCfg.mode.batteryTempAlertC, 42);
+    assert.throws(() => loadConfig({ env: { PAILA_BATTERY_LOW_MV: '2500' } }), RangeError);
+    assert.throws(() => loadConfig({ env: { PAILA_BATTERY_OVER_MAX_MV: '5000' } }), RangeError);
+    assert.throws(() => loadConfig({ env: { PAILA_BATTERY_TEMP_ALERT_C: '25' } }), RangeError);
   });
 
   it('persists local memory, skips corrupt JSONL lines, and recalls lexically + semantically', () => {
@@ -335,6 +359,18 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
     const hot = mc.evaluate({ batteryPct: 70, batteryVoltageMv: 4000, batteryTempC: 41.2, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 66 * 60_000 });
     assert.equal(hot.mode, 'low_power');
     assert.equal(hot.alerts.some((a) => a.code === 'thermal_throttle'), true);
+
+    // Unknown batteryPct (-1) with low voltage does not emit "-1%" in alert message
+    const unknownPctLow = mc.evaluate({ batteryPct: -1, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 67 * 60_000 });
+    assert.equal(unknownPctLow.mode, 'low_power');
+    const unknownLowAlert = unknownPctLow.alerts.find((a) => a.code === 'battery_low');
+    assert.ok(unknownLowAlert && !unknownLowAlert.message.includes('-1%'));
+
+    // High-voltage charging grace timer continues across a peak > batteryOverMaxMv
+    const mcPeak = new ModeController({ batteryHighMv: 4250, batteryOverMaxMv: 4380, batteryHighChargingGraceMs: 60 * 60_000 });
+    mcPeak.evaluate({ batteryPct: 85, batteryVoltageMv: 4400, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });
+    const afterPeak = mcPeak.evaluate({ batteryPct: 86, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 60 * 60_000 });
+    assert.equal(afterPeak.alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'medium'), true);
   });
 
   it('enforces untrusted taint propagation and quarantines prompt-injection attempts', async () => {

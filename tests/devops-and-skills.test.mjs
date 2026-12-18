@@ -93,6 +93,42 @@ test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals M
     assert.ok(fs.existsSync(path.join(stateDir, 'devops-report.json')));
     const mcpDoc = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
     assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('mcp-stdio.mjs'));
+
+    // BMS drift / voltage / temperature telemetry checks (including batteryPct === -1 unknown) & modeConfig overrides
+    const runStatusCheck = async (statusData, modeConfig) => {
+      const svc = new PailaDevOpsService({
+        stateDir,
+        pailaHome: tmpDir,
+        repoRoot: fakeRepoRoot,
+        mcpConfigPath,
+        modeConfig,
+        bridgeClient: {
+          async health() { return { ok: true }; },
+          async callTool() { return { ok: true, data: statusData }; },
+        },
+      });
+      return svc.runCheck({ applyUpdates: false, pruneArtifacts: false });
+    };
+
+    const unknownPctDrift = await runStatusCheck({ batteryPct: -1, batteryVoltageMv: 3620, batteryTempC: 32, charging: false });
+    assert.equal(unknownPctDrift.ok, false);
+    assert.equal(unknownPctDrift.warnings.some((w) => w.includes('-1%')), false);
+    assert.ok(unknownPctDrift.warnings.some((w) => w.includes('Low battery voltage (3620 mV, reported unknown')));
+
+    const bmsDrift = await runStatusCheck({ batteryPct: 55, batteryVoltageMv: 3620, batteryTempC: 41.5, charging: false });
+    assert.ok(bmsDrift.warnings.some((w) => w.includes('Low battery voltage (3620 mV, reported 55%')));
+    assert.ok(bmsDrift.warnings.some((w) => w.includes('High battery temperature (41.5 °C)')));
+    assert.equal(bmsDrift.batteryVoltageMv, 3620);
+    assert.equal(bmsDrift.batteryTempC, 41.5);
+
+    const highVolt = await runStatusCheck({ batteryPct: 90, batteryVoltageMv: 4400, batteryTempC: 30, charging: true });
+    assert.ok(highVolt.warnings.some((w) => w.includes('High battery voltage (4400 mV, charging)')));
+
+    const overridden = await runStatusCheck(
+      { batteryPct: 80, batteryVoltageMv: 4280, batteryTempC: 42, charging: false },
+      { batteryHighMv: 4300, batteryTempAlertC: 43 }
+    );
+    assert.equal(overridden.ok, true);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -104,10 +140,12 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
   const fakeAdb = path.join(tmpDir, 'adb');
   fs.writeFileSync(fakeAdb, '#!/bin/sh\n', { mode: 0o755 });
 
-  // 2026-12-18 03:15 Europe/Zurich (CET = UTC+1 -> 02:15Z)
+  // 2026-12-18 03:15 Europe/Zurich (CET = UTC+1 -> 02:15Z) and 00:15 Europe/Zurich (Dec 19 -> 23:15Z)
   const quietMs = Date.parse('2026-12-18T02:15:00Z');
+  const midnightMs = Date.parse('2026-12-18T23:15:00Z');
   const dayMs = Date.parse('2026-12-18T11:15:00Z');
   const rebootCalls = [];
+  const adbCmds = [];
   const sentMessages = [];
   let adbConnected = false;
   let busy = false;
@@ -126,7 +164,10 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
       getStatus: () => ({ paired: true, ownerChatId: '12345' }),
       sendMessage: async (chatId, text) => { sentMessages.push({ chatId, text }); },
     },
-    execFn: async (_cmd, args) => {
+    execFn: async (cmd, args) => {
+      if (args[0] === 'devices' || args[0] === 'connect' || args[2] === 'reboot') {
+        adbCmds.push(cmd);
+      }
       if (args[0] === 'devices') {
         return { stdout: adbConnected ? 'List of devices attached\n127.0.0.1:5555\tdevice\n' : 'List of devices attached\n' };
       }
@@ -141,6 +182,16 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
     let r = await makeService({ nowFn: () => dayMs }).runCheck({ applyUpdates: false, pruneArtifacts: false });
     assert.equal(r.bmsReboot.reason, 'outside_window');
     assert.equal(rebootCalls.length, 0);
+
+    // Blank/null/boolean bmsRebootHour must default to 3, NOT coerce to 0 (midnight)
+    r = await makeService({ nowFn: () => midnightMs, bmsRebootHour: '  ' }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'outside_window');
+    r = await makeService({ nowFn: () => midnightMs, bmsRebootHour: null }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'outside_window');
+
+    // Non-finite uptimeFn must not bypass uptime check
+    r = await makeService({ uptimeFn: () => NaN }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'uptime_below_threshold');
 
     // Uptime below threshold
     r = await makeService({ uptimeFn: () => 10 * 86_400 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
@@ -158,20 +209,33 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
     assert.ok(r.recommendations.some((m) => m.includes('BMS calibration reboot')));
     assert.equal(rebootCalls.length, 0);
 
-    // ADB connected -> triggers reboot once + notifies owner
+    // ADB connected -> triggers reboot once using adbBinPath + notifies owner
     adbConnected = true;
     r = await makeService().runCheck({ applyUpdates: false, pruneArtifacts: false });
     assert.equal(r.bmsReboot.triggered, true);
     assert.equal(rebootCalls.length, 1);
     assert.equal(sentMessages.length, 1);
+    assert.ok(adbCmds.length > 0 && adbCmds.every((c) => c === fakeAdb));
 
     // Second check within 24h -> cooldown
     r = await makeService({ nowFn: () => quietMs + 30 * 60_000 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
     assert.equal(r.bmsReboot.reason, 'cooldown');
     assert.equal(rebootCalls.length, 1);
 
-    // Disabled by default when bmsRebootDays omitted (0)
+    // Explicit midnight hour (0) works once cooldown expires
+    r = await makeService({ nowFn: () => quietMs + 24 * 3_600_000 - 2 * 3_600_000 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.reason, 'outside_window');
+    r = await makeService({
+      nowFn: () => midnightMs + 24 * 3_600_000,
+      bmsRebootHour: 0,
+    }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.triggered, true);
+    assert.equal(rebootCalls.length, 2);
+
+    // Disabled by default when bmsRebootDays omitted (0) or boolean true
     r = await makeService({ bmsRebootDays: 0 }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.bmsReboot.enabled, false);
+    r = await makeService({ bmsRebootDays: true }).runCheck({ applyUpdates: false, pruneArtifacts: false });
     assert.equal(r.bmsReboot.enabled, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

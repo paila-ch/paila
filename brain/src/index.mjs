@@ -443,11 +443,12 @@ export function createBrainRuntime(
     updateChannel: process.env.PAILA_UPDATE_CHANNEL || 'main',
     intervalMs: Number(process.env.PAILA_DEVOPS_INTERVAL_MS || 30 * 60 * 1000),
     autoUpdate: String(process.env.PAILA_DEVOPS_AUTO_UPDATE || 'true').toLowerCase() !== 'false',
+    modeConfig: cfg.mode,
     bmsRebootDays: Number(process.env.PAILA_BMS_REBOOT_DAYS || 0),
-    bmsRebootHour: process.env.PAILA_BMS_REBOOT_HOUR !== undefined && process.env.PAILA_BMS_REBOOT_HOUR !== ''
+    bmsRebootHour: String(process.env.PAILA_BMS_REBOOT_HOUR ?? '').trim() !== ''
       ? Number(process.env.PAILA_BMS_REBOOT_HOUR)
       : 3,
-    bmsRebootTz: process.env.PAILA_BMS_REBOOT_TZ || 'Europe/Zurich',
+    bmsRebootTz: String(process.env.PAILA_BMS_REBOOT_TZ || '').trim() || 'Europe/Zurich',
     fetchFn,
     isBusyFn: isOrderBusy,
   });

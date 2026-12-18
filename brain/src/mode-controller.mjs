@@ -68,9 +68,11 @@ export class ModeController {
     if (lowByPct || lowByVoltage) {
       const driftNote = lowByVoltage && !lowByPct && batteryPct >= 0
         ? ` (voltage ${batteryVoltageMv} mV vs reported ${batteryPct}% — possible BMS drift)`
-        : batteryVoltageMv !== null
+        : batteryPct >= 0 && batteryVoltageMv !== null
           ? ` (${batteryPct}%, ${batteryVoltageMv} mV)`
-          : ` (${batteryPct}%, not charging)`;
+          : batteryVoltageMv !== null
+            ? ` (unknown %, ${batteryVoltageMv} mV, not charging)`
+            : ` (${batteryPct}%, not charging)`;
       alerts.push({
         code: 'battery_low',
         severity: 'high',
@@ -84,7 +86,13 @@ export class ModeController {
         severity: 'high',
         message: `Battery voltage ${batteryVoltageMv} mV exceeds safe max (${this.#cfg.batteryOverMaxMv} mV).`,
       });
-      if (!charging) this.#highVoltChargingSince = null;
+      if (charging) {
+        if (this.#highVoltChargingSince === null || now < this.#highVoltChargingSince) {
+          this.#highVoltChargingSince = now;
+        }
+      } else {
+        this.#highVoltChargingSince = null;
+      }
     } else if (batteryVoltageMv !== null && batteryVoltageMv > this.#cfg.batteryHighMv) {
       if (!charging) {
         this.#highVoltChargingSince = null;
@@ -94,7 +102,7 @@ export class ModeController {
           message: `Battery voltage ${batteryVoltageMv} mV is above ${this.#cfg.batteryHighMv} mV while not charging.`,
         });
       } else {
-        if (this.#highVoltChargingSince === null) {
+        if (this.#highVoltChargingSince === null || now < this.#highVoltChargingSince) {
           this.#highVoltChargingSince = now;
         } else if (now - this.#highVoltChargingSince >= this.#cfg.batteryHighChargingGraceMs) {
           const mins = Math.round((now - this.#highVoltChargingSince) / 60_000);

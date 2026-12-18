@@ -68,6 +68,7 @@ export class PailaDevOpsService {
   #adbBinPath;
   #nowFn;
   #uptimeFn;
+  #modeCfg;
 
   constructor({
     stateDir,
@@ -92,6 +93,7 @@ export class PailaDevOpsService {
     adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
     nowFn = () => Date.now(),
     uptimeFn = () => os.uptime(),
+    modeConfig = {},
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -100,14 +102,22 @@ export class PailaDevOpsService {
     this.#mcpConfigPath = mcpConfigPath;
     this.#reportFile = path.join(stateDir, 'devops-report.json');
     this.#bmsRebootStateFile = path.join(stateDir, 'bms-reboot-state.json');
-    const parsedDays = Number(bmsRebootDays);
+    const isNumOrNonEmptyStr = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '');
+    const parsedDays = isNumOrNonEmptyStr(bmsRebootDays) ? Number(bmsRebootDays) : NaN;
     this.#bmsRebootDays = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.floor(parsedDays) : 0;
-    const parsedHour = Number(bmsRebootHour);
+    const parsedHour = isNumOrNonEmptyStr(bmsRebootHour) ? Number(bmsRebootHour) : NaN;
     this.#bmsRebootHour = Number.isInteger(parsedHour) && parsedHour >= 0 && parsedHour <= 23 ? parsedHour : 3;
-    this.#bmsRebootTz = String(bmsRebootTz || 'Europe/Zurich');
+    this.#bmsRebootTz = String(bmsRebootTz || '').trim() || 'Europe/Zurich';
     this.#adbBinPath = String(adbBinPath || '/data/data/com.termux/files/usr/bin/adb');
     this.#nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.#uptimeFn = typeof uptimeFn === 'function' ? uptimeFn : () => os.uptime();
+    this.#modeCfg = {
+      batteryLowPct: Number.isFinite(modeConfig?.batteryLowPct) ? modeConfig.batteryLowPct : 20,
+      batteryLowMv: Number.isFinite(modeConfig?.batteryLowMv) ? modeConfig.batteryLowMv : 3700,
+      batteryHighMv: Number.isFinite(modeConfig?.batteryHighMv) ? modeConfig.batteryHighMv : 4250,
+      batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4380,
+      batteryTempAlertC: Number.isFinite(modeConfig?.batteryTempAlertC) ? modeConfig.batteryTempAlertC : 41,
+    };
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
     this.#googleAccount = googleAccount;
@@ -162,7 +172,7 @@ export class PailaDevOpsService {
       return { ok: true, skipped: true, reason: 'DevOps check already in progress', lastReport: this.#lastReport };
     }
     this.#running = true;
-    const startedAt = new Date().toISOString();
+    const startedAt = new Date(this.#nowFn()).toISOString();
     const actions = [];
     const warnings = [];
     const recommendations = [];
@@ -188,16 +198,25 @@ export class PailaDevOpsService {
           warnings.push(`Bridge unreachable: ${err?.message || err}`);
         }
       }
-      if (deviceStatus?.batteryPct != null && deviceStatus.batteryPct < 20 && !deviceStatus.charging) {
-        warnings.push(`Low battery (${deviceStatus.batteryPct}%, unplugged)`);
-      } else if (deviceStatus?.batteryVoltageMv != null && deviceStatus.batteryVoltageMv > 0 && deviceStatus.batteryVoltageMv < 3700 && !deviceStatus.charging) {
-        warnings.push(`Low battery voltage (${deviceStatus.batteryVoltageMv} mV, reported ${deviceStatus.batteryPct ?? '?'}%, unplugged — possible BMS drift)`);
+      const batteryPct = Number.isFinite(deviceStatus?.batteryPct) && deviceStatus.batteryPct >= 0
+        ? deviceStatus.batteryPct
+        : null;
+      const batteryVoltageMv = Number.isFinite(deviceStatus?.batteryVoltageMv) && deviceStatus.batteryVoltageMv > 0
+        ? deviceStatus.batteryVoltageMv
+        : null;
+      const batteryTempC = Number.isFinite(deviceStatus?.batteryTempC)
+        ? deviceStatus.batteryTempC
+        : null;
+      if (batteryPct !== null && batteryPct < this.#modeCfg.batteryLowPct && !deviceStatus.charging) {
+        warnings.push(`Low battery (${batteryPct}%, unplugged)`);
+      } else if (batteryVoltageMv !== null && batteryVoltageMv < this.#modeCfg.batteryLowMv && !deviceStatus.charging) {
+        warnings.push(`Low battery voltage (${batteryVoltageMv} mV, reported ${batteryPct !== null ? `${batteryPct}%` : 'unknown'}, unplugged — possible BMS drift)`);
       }
-      if (deviceStatus?.batteryVoltageMv != null && (deviceStatus.batteryVoltageMv > 4380 || (!deviceStatus.charging && deviceStatus.batteryVoltageMv > 4250))) {
-        warnings.push(`High battery voltage (${deviceStatus.batteryVoltageMv} mV${deviceStatus.charging ? ', charging' : ', unplugged'})`);
+      if (batteryVoltageMv !== null && (batteryVoltageMv > this.#modeCfg.batteryOverMaxMv || (!deviceStatus.charging && batteryVoltageMv > this.#modeCfg.batteryHighMv))) {
+        warnings.push(`High battery voltage (${batteryVoltageMv} mV${deviceStatus.charging ? ', charging' : ', unplugged'})`);
       }
-      if (deviceStatus?.batteryTempC != null && deviceStatus.batteryTempC >= 41) {
-        warnings.push(`High battery temperature (${deviceStatus.batteryTempC} °C)`);
+      if (batteryTempC !== null && batteryTempC >= this.#modeCfg.batteryTempAlertC) {
+        warnings.push(`High battery temperature (${batteryTempC} °C)`);
       }
 
       // 2. Disk hygiene & log rotation
@@ -476,7 +495,9 @@ export class PailaDevOpsService {
     if (this.#bmsRebootDays <= 0) return { enabled: false, triggered: false, reason: 'disabled' };
     const now = this.#nowFn();
     const minUptimeSec = this.#bmsRebootDays * 86_400;
-    if (uptimeSec < minUptimeSec) return { enabled: true, triggered: false, reason: 'uptime_below_threshold' };
+    if (!Number.isFinite(uptimeSec) || uptimeSec < minUptimeSec) {
+      return { enabled: true, triggered: false, reason: 'uptime_below_threshold' };
+    }
     const hour = this.#getHourInTimeZone(now);
     if (hour !== this.#bmsRebootHour) return { enabled: true, triggered: false, reason: 'outside_window' };
     if (this.#isBusyFn()) return { enabled: true, triggered: false, reason: 'busy' };
@@ -510,7 +531,7 @@ export class PailaDevOpsService {
     }
     const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
     try {
-      await this.#execFn('adb', ['-s', '127.0.0.1:5555', 'reboot'], { env });
+      await this.#execFn(this.#adbBinPath, ['-s', '127.0.0.1:5555', 'reboot'], { env });
     } catch {
       // ignore if reboot command fails or process is terminated mid-call
     }
@@ -522,13 +543,13 @@ export class PailaDevOpsService {
     res.available = true;
     const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
     try {
-      const list = await this.#execFn('adb', ['devices'], { env });
+      const list = await this.#execFn(this.#adbBinPath, ['devices'], { env });
       if (String(list.stdout || '').includes('127.0.0.1:5555\tdevice')) {
         res.connected5555 = true;
         return res;
       }
-      await this.#execFn('adb', ['connect', '127.0.0.1:5555'], { env }).catch(() => {});
-      const list2 = await this.#execFn('adb', ['devices'], { env });
+      await this.#execFn(this.#adbBinPath, ['connect', '127.0.0.1:5555'], { env }).catch(() => {});
+      const list2 = await this.#execFn(this.#adbBinPath, ['devices'], { env });
       if (String(list2.stdout || '').includes('127.0.0.1:5555\tdevice')) {
         res.connected5555 = true;
         res.reconnected = true;
