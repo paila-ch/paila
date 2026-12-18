@@ -153,6 +153,7 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
   const makeService = (overrides = {}) => new PailaDevOpsService({
     stateDir,
     pailaHome: tmpDir,
+    mcpConfigPath: path.join(tmpDir, 'mcp_config.json'),
     adbBinPath: fakeAdb,
     bmsRebootDays: 14,
     bmsRebootHour: 3,
