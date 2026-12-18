@@ -168,6 +168,14 @@ export class PailaDevOpsService {
       }
       if (deviceStatus?.batteryPct != null && deviceStatus.batteryPct < 20 && !deviceStatus.charging) {
         warnings.push(`Low battery (${deviceStatus.batteryPct}%, unplugged)`);
+      } else if (deviceStatus?.batteryVoltageMv != null && deviceStatus.batteryVoltageMv > 0 && deviceStatus.batteryVoltageMv < 3700 && !deviceStatus.charging) {
+        warnings.push(`Low battery voltage (${deviceStatus.batteryVoltageMv} mV, reported ${deviceStatus.batteryPct ?? '?'}%, unplugged — possible BMS drift)`);
+      }
+      if (deviceStatus?.batteryVoltageMv != null && (deviceStatus.batteryVoltageMv > 4380 || (!deviceStatus.charging && deviceStatus.batteryVoltageMv > 4250))) {
+        warnings.push(`High battery voltage (${deviceStatus.batteryVoltageMv} mV${deviceStatus.charging ? ', charging' : ', unplugged'})`);
+      }
+      if (deviceStatus?.batteryTempC != null && deviceStatus.batteryTempC >= 41) {
+        warnings.push(`High battery temperature (${deviceStatus.batteryTempC} °C)`);
       }
 
       // 2. Disk hygiene & log rotation
@@ -273,6 +281,8 @@ export class PailaDevOpsService {
         },
         bridgeOk,
         batteryPct: deviceStatus?.batteryPct ?? null,
+        batteryVoltageMv: deviceStatus?.batteryVoltageMv ?? null,
+        batteryTempC: deviceStatus?.batteryTempC ?? null,
         charging: deviceStatus?.charging ?? null,
         agy: agyStatus,
         googleConnected: Boolean(google?.connected),

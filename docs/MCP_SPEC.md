@@ -19,7 +19,7 @@ Enforced in native Kotlin code, never in prompts:
 | **Tier 2 (Owner Approval)** | Always requires single-use, TTL-bound owner approval (`approvalId` + `approvalToken`) cryptographically bound to exact `toolName` + canonical JSON `argsHash`; denied when `PolicyGate.paused` is active | `phone.call_place`, `phone.kiosk_mode`, `phone.sms_send` (non-allowlisted), `phone.ui_act` (settings/banking/wallet/bridge), any Tier 1/2 call triggered by `source="untrusted"` |
 
 ## Registered Tools
-1. `phone.device_status` (T0) — Battery %, charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).
+1. `phone.device_status` (T0) — Battery %, voltage (`batteryVoltageMv`), current (`batteryCurrentUa`), charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).
 2. `phone.notifications_list` (T0) — Active notifications with `canReply` indicator.
 3. `phone.notify_reply` (T1) — Headless `RemoteInput` direct reply (WhatsApp, Threema, Signal, Telegram, SMS). Authoritative package name resolved from the tracked notification key.
 4. `phone.sms_list` (T0) — Recent SMS on PAILA's own SIM.

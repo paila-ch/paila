@@ -297,6 +297,46 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
     assert.ok(thermal.alerts.some((a) => a.code === 'thermal_throttle'));
   });
 
+  it('guards against BMS percentage drift using voltage, grace window, and batteryTempC fallback', () => {
+    const mc = new ModeController({ batteryLowPct: 20, batteryLowMv: 3700, batteryHighMv: 4250, batteryOverMaxMv: 4380 });
+    const t0 = 1_700_000_000_000;
+
+    // Drifted fuel gauge claims 52%, but voltage is below 3700 mV unplugged
+    const driftLow = mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });
+    assert.equal(driftLow.mode, 'low_power');
+    assert.equal(driftLow.reason, 'battery_conservation');
+    const lowAlert = driftLow.alerts.find((a) => a.code === 'battery_low');
+    assert.ok(lowAlert && /BMS drift/.test(lowAlert.message));
+
+    // Charging above 4250 mV is tolerated during the 60-min CV grace window
+    const hvStart = mc.evaluate({ batteryPct: 80, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });
+    assert.equal(hvStart.alerts.some((a) => a.code === 'battery_overvoltage'), false);
+    const hvMid = mc.evaluate({ batteryPct: 82, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 30 * 60_000 });
+    assert.equal(hvMid.alerts.some((a) => a.code === 'battery_overvoltage'), false);
+    const hvLate = mc.evaluate({ batteryPct: 85, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 60 * 60_000 });
+    assert.equal(hvLate.alerts.some((a) => a.code === 'battery_overvoltage'), true);
+
+    // Dropping below 4250 mV resets the grace timer
+    mc.evaluate({ batteryPct: 79, batteryVoltageMv: 4100, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 61 * 60_000 });
+    const hvReset = mc.evaluate({ batteryPct: 80, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 62 * 60_000 });
+    assert.equal(hvReset.alerts.some((a) => a.code === 'battery_overvoltage'), false);
+
+    // Exceeding 4380 mV or > 4250 mV while unplugged alerts immediately
+    const hvMax = mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4400, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 63 * 60_000 });
+    assert.equal(hvMax.alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'high'), true);
+    const hvUnplugged = mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4290, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 64 * 60_000 });
+    assert.equal(hvUnplugged.alerts.some((a) => a.code === 'battery_overvoltage'), true);
+
+    // batteryTempC fallback when Android thermalStatus HAL stays 0
+    const warm = mc.evaluate({ batteryPct: 70, batteryVoltageMv: 4000, batteryTempC: 38.5, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 65 * 60_000 });
+    assert.equal(warm.mode, 'low_power');
+    assert.equal(warm.reason, 'thermal_protection');
+    assert.equal(warm.alerts.some((a) => a.code === 'thermal_throttle'), false);
+    const hot = mc.evaluate({ batteryPct: 70, batteryVoltageMv: 4000, batteryTempC: 41.2, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 66 * 60_000 });
+    assert.equal(hot.mode, 'low_power');
+    assert.equal(hot.alerts.some((a) => a.code === 'thermal_throttle'), true);
+  });
+
   it('enforces untrusted taint propagation and quarantines prompt-injection attempts', async () => {
     const memory = new LocalMemoryStore({ stateDir: path.join(tmpDir, 'router-mem') });
     const mockLlm = {

@@ -33,6 +33,11 @@ class DeviceStatusProvider(private val context: Context) {
         }
         val tempTenthsC = batteryIntent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
         val batteryTempC = tempTenthsC / 10.0
+        val rawVoltageMv = batteryIntent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
+        val batteryVoltageMv = if (rawVoltageMv > 0) rawVoltageMv else null
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val rawCurrentUa = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Int.MIN_VALUE
+        val batteryCurrentUa = if (rawCurrentUa != Int.MIN_VALUE) rawCurrentUa else null
 
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val screenInteractive = pm.isInteractive
@@ -57,6 +62,8 @@ class DeviceStatusProvider(private val context: Context) {
             .put("charging", charging)
             .put("chargeSource", chargeSource)
             .put("batteryTempC", batteryTempC)
+            .put("batteryVoltageMv", batteryVoltageMv ?: JSONObject.NULL)
+            .put("batteryCurrentUa", batteryCurrentUa ?: JSONObject.NULL)
             .put("chargeCapAlert", chargeCapAlert)
             .put("screenInteractive", screenInteractive)
             .put("thermalStatus", thermalStatus)

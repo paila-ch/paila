@@ -12,6 +12,12 @@ export const DEFAULT_CONFIG = Object.freeze({
     lowPowerMultiplier: 3,
     chargeCapAlertPct: 80,
     batteryLowPct: 20,
+    batteryLowMv: 3700,
+    batteryHighMv: 4250,
+    batteryOverMaxMv: 4380,
+    batteryHighChargingGraceMs: 60 * 60_000,
+    batteryTempLowPowerC: 38,
+    batteryTempAlertC: 41,
     thermalThrottleLevel: 3,
   }),
   edgeVoice: Object.freeze({
@@ -181,6 +187,36 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         env.PAILA_BATTERY_LOW_PCT ?? fileCfg.mode?.batteryLowPct,
         DEFAULT_CONFIG.mode.batteryLowPct,
         { min: 5, max: 50 }
+      ),
+      batteryLowMv: toPositiveInt(
+        env.PAILA_BATTERY_LOW_MV ?? fileCfg.mode?.batteryLowMv,
+        DEFAULT_CONFIG.mode.batteryLowMv,
+        { min: 3000, max: 4000 }
+      ),
+      batteryHighMv: toPositiveInt(
+        env.PAILA_BATTERY_HIGH_MV ?? fileCfg.mode?.batteryHighMv,
+        DEFAULT_CONFIG.mode.batteryHighMv,
+        { min: 4000, max: 4450 }
+      ),
+      batteryOverMaxMv: toPositiveInt(
+        env.PAILA_BATTERY_OVER_MAX_MV ?? fileCfg.mode?.batteryOverMaxMv,
+        DEFAULT_CONFIG.mode.batteryOverMaxMv,
+        { min: 4100, max: 4550 }
+      ),
+      batteryHighChargingGraceMs: toPositiveInt(
+        env.PAILA_BATTERY_HIGH_CHARGING_GRACE_MS ?? fileCfg.mode?.batteryHighChargingGraceMs,
+        DEFAULT_CONFIG.mode.batteryHighChargingGraceMs,
+        { min: 60_000, max: 6 * 3_600_000 }
+      ),
+      batteryTempLowPowerC: toPositiveInt(
+        env.PAILA_BATTERY_TEMP_LOW_POWER_C ?? fileCfg.mode?.batteryTempLowPowerC,
+        DEFAULT_CONFIG.mode.batteryTempLowPowerC,
+        { min: 30, max: 50 }
+      ),
+      batteryTempAlertC: toPositiveInt(
+        env.PAILA_BATTERY_TEMP_ALERT_C ?? fileCfg.mode?.batteryTempAlertC,
+        DEFAULT_CONFIG.mode.batteryTempAlertC,
+        { min: 32, max: 55 }
       ),
       thermalThrottleLevel: toPositiveInt(
         env.PAILA_THERMAL_THROTTLE_LEVEL ?? fileCfg.mode?.thermalThrottleLevel,
