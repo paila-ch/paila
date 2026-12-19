@@ -785,12 +785,22 @@ class MainActivity : Activity() {
             addView(quickScroll)
         }
         val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
-            typeBoxExpanded = !typeBoxExpanded
-            refreshCurrentScreen()
-            if (typeBoxExpanded) {
-                focusInputWithKeyboard(orderInput)
+            val latest = cachedOrders.firstOrNull()
+            if (latest != null) {
+                typeBoxExpanded = false
+                editingLastPrompt = false
+                selectedOrderId = latest.id
+                selectedOrderDetail = latest
+                showScreen(Screen.ORDER_DETAIL)
+                activeReplyInputRef?.let { focusInputWithKeyboard(it) }
             } else {
-                hideKeyboard(orderInput)
+                typeBoxExpanded = !typeBoxExpanded
+                refreshCurrentScreen()
+                if (typeBoxExpanded) {
+                    focusInputWithKeyboard(orderInput)
+                } else {
+                    hideKeyboard(orderInput)
+                }
             }
         }
         val pauseButton = ui.pill("", PillStyle.QUIET) { togglePauseSwitch() }
@@ -3783,9 +3793,14 @@ class MainActivity : Activity() {
                         if (!isFinishing && !isDestroyed) {
                             if (created != null) {
                                 brainReachable = true
+                                typeBoxExpanded = false
+                                editingLastPrompt = false
                                 pendingSubmittedOrderId = created.id
                                 upsertCachedOrder(created)
+                                selectedOrderId = created.id
+                                selectedOrderDetail = created
                                 showWhisper(tr("Sprachnachricht gesendet ✓", "Voice message sent ✓"))
+                                showScreen(Screen.ORDER_DETAIL)
                                 fetchOrders(force = true)
                             } else {
                                 brainReachable = false
