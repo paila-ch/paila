@@ -668,3 +668,24 @@ test('draftHelperProposal instructs LLM to translate into device language', asyn
   assert.match(seenSystemPrompt, /de-DE/);
   assert.match(seenSystemPrompt, /übersetze/i);
 });
+
+test('draftHelperProposal prompt forbids confusing times like 17:00 with phone numbers', async () => {
+  let dePrompt = '';
+  let enPrompt = '';
+  await draftHelperProposal({
+    rawText: 'Call me back at 17:00',
+    helperName: 'Stephan',
+    lang: 'de-DE',
+    httpRunner: { isConfigured: () => true, async runPrompt(_p, o) { dePrompt = o.systemPrompt; return { ok: true, text: 'Stephan um 17:00 Uhr zurückrufen' }; } },
+  });
+  await draftHelperProposal({
+    rawText: 'Call me back at 17:00',
+    helperName: 'Stephan',
+    lang: 'en-US',
+    httpRunner: { isConfigured: () => true, async runPrompt(_p, o) { enPrompt = o.systemPrompt; return { ok: true, text: 'call Stephan back at 17:00' }; } },
+  });
+  assert.match(dePrompt, /17:00/);
+  assert.match(dePrompt, /Telefonnummern/);
+  assert.match(enPrompt, /17:00/);
+  assert.match(enPrompt, /phone number/i);
+});
