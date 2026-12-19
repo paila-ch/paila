@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import { loadConfig } from '../brain/src/config.mjs';
 import { ProposalStore, MAX_PENDING_PER_HELPER } from '../brain/src/proposal-store.mjs';
-import { draftHelperProposal, formatProposalPrompt } from '../brain/src/proposal-drafter.mjs';
+import { detectDeviceLocale, draftHelperProposal, formatProposalPrompt } from '../brain/src/proposal-drafter.mjs';
 import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
 import { createBrainRuntime } from '../brain/src/index.mjs';
 
@@ -529,7 +529,7 @@ test('TelegramChannel callback answers truthfully on stale proposals, blocks mis
   }
 });
 
-test('Telegram approval runs asynchronously, speaks proposal with trusted TTS source, and /setup/telegram validates helpers', async () => {
+test('Telegram approval runs asynchronously, does not auto-TTS incoming proposals, and /setup/telegram validates helpers', async () => {
   const dir = makeTmpDir();
   const prevLang = process.env.PAILA_UI_LANG;
   process.env.PAILA_UI_LANG = 'en';
@@ -581,15 +581,13 @@ test('Telegram approval runs asynchronously, speaks proposal with trusted TTS so
     assert.equal(badSetup.status, 400);
     assert.equal(rt.telegramChannel.getStatus().helpers.length, 1);
 
-    // Helper submits proposal -> bridge TTS called with trusted source (so PolicyGate does not spawn phantom Tier-2 card)
+    // Helper submits proposal -> must NOT automatically call bridge TTS
     const propRes = await rt.telegramChannel.handleUpdate({
       update_id: 1,
       message: { chat: { id: 20002 }, text: 'Please call me at 17:00' },
     });
     assert.equal(propRes.accepted, true);
-    assert.equal(spokenCalls.length, 1);
-    assert.equal(spokenCalls[0].name, 'phone.audio_speak');
-    assert.equal(spokenCalls[0].meta.source, 'trusted');
+    assert.equal(spokenCalls.length, 0);
 
     // Uppercase status=PENDING still works on GET /proposals
     const pendingRes = await fetch(`${info.url}/proposals?status=PENDING`, {
@@ -629,4 +627,44 @@ test('Telegram approval runs asynchronously, speaks proposal with trusted TTS so
     else process.env.PAILA_UI_LANG = prevLang;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('detectDeviceLocale prefers PAILA_UI_LANG, then Android getprop locale, then LANG/Intl', () => {
+  assert.equal(
+    detectDeviceLocale({ env: { PAILA_UI_LANG: 'de_CH.UTF-8' }, execFileSyncFn: () => 'en-US\n' }),
+    'de-CH'
+  );
+  assert.equal(
+    detectDeviceLocale({
+      env: {},
+      execFileSyncFn: (_cmd, args) => (args[0] === 'persist.sys.locale' ? 'de-DE\n' : 'en-US\n'),
+    }),
+    'de-DE'
+  );
+  assert.equal(
+    detectDeviceLocale({
+      env: {},
+      execFileSyncFn: (_cmd, args) => (args[0] === 'persist.sys.locale' ? '\n' : 'fr-CH\n'),
+    }),
+    'fr-CH'
+  );
+});
+
+test('draftHelperProposal instructs LLM to translate into device language', async () => {
+  let seenSystemPrompt = '';
+  const draft = await draftHelperProposal({
+    rawText: 'Hello, call me at 17:00',
+    helperName: 'Stephan',
+    lang: 'de-DE',
+    httpRunner: {
+      isConfigured: () => true,
+      async runPrompt(_prompt, opts = {}) {
+        seenSystemPrompt = opts.systemPrompt || '';
+        return { ok: true, text: 'Stephan um 17:00 zurückrufen' };
+      },
+    },
+  });
+  assert.equal(draft, 'Stephan um 17:00 zurückrufen');
+  assert.match(seenSystemPrompt, /de-DE/);
+  assert.match(seenSystemPrompt, /übersetze/i);
 });

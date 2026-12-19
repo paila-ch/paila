@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { buildConciseSummary } from './agy-runner.mjs';
 
 const VALID_PROVIDERS = new Set(['gemini', 'openai']);
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const MAX_CONVERSATIONS = 50;
 const MAX_TURNS_PER_CONVERSATION = 20;

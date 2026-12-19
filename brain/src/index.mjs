@@ -14,7 +14,7 @@ import { ApprovalRelay } from './approval-relay.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
 import { OrderStore, isSyntheticVoicePromptText } from './order-store.mjs';
 import { ProposalStore, MAX_PENDING_PER_HELPER } from './proposal-store.mjs';
-import { draftHelperProposal, formatProposalPrompt } from './proposal-drafter.mjs';
+import { detectDeviceLocale, draftHelperProposal, formatProposalPrompt } from './proposal-drafter.mjs';
 import { AgyRunner } from './agy-runner.mjs';
 import { HttpAgentRunner } from './http-agent-runner.mjs';
 import { TelegramChannel } from './telegram-channel.mjs';
@@ -122,7 +122,8 @@ export function createBrainRuntime(
 
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
-  const proposalLang = String(process.env.PAILA_UI_LANG || 'en').trim().toLowerCase().startsWith('de') ? 'de' : 'en';
+  const deviceLocale = detectDeviceLocale();
+  const proposalLang = deviceLocale.toLowerCase().startsWith('de') ? 'de' : 'en';
   const runner = agyRunner ?? new AgyRunner(cfg.agy);
   const httpAgent = httpRunner ?? new HttpAgentRunner({
     stateDir: cfg.stateDir,
@@ -418,7 +419,7 @@ export function createBrainRuntime(
         rawText: text,
         helperName,
         httpRunner: httpAgent,
-        lang: proposalLang,
+        lang: deviceLocale,
       });
     } catch (err) {
       return {
@@ -457,16 +458,7 @@ export function createBrainRuntime(
       await telegramChannel.sendMessage(tgStatus.ownerChatId, promptText, { replyMarkup }).catch(() => {});
     }
 
-    // Best-effort read-aloud so a cognitively impaired owner hears the proposal calmly.
-    // Spoken text is Brain-formatted and sanitized; use 'trusted' so PolicyGate allows Tier-1 TTS
-    // instead of escalating phone.audio_speak into a phantom orphaned Tier-2 approval card.
-    if (!isOrderBusy()) {
-      try {
-        await voice.speak(promptText, { source: 'trusted' });
-      } catch {
-        // Ignore bridge TTS errors when Android bridge is unavailable
-      }
-    }
+    // Do not auto-TTS incoming helper proposals; wait for owner interaction on the device/Telegram.
 
     const reply = proposalLang === 'de'
       ? `Als Vorschlag weitergeleitet: „${draftAction}“ — warte auf das OK.`
