@@ -225,6 +225,14 @@ class OrderApiClient(
         return parseOrderResponse(res.body)
     }
 
+    fun cancelOrder(id: String): PailaOrder? {
+        if (id.isBlank()) return null
+        val encoded = encodePathSegment(id)
+        val res = request("POST", "/orders/$encoded/cancel", JSONObject()) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
     fun getSetupStatus(): CompanionSetupStatus {
         val res = request("GET", "/setup/status") ?: return unreachableSetupStatus()
         if (res.code !in 200..299) return unreachableSetupStatus()
@@ -492,6 +500,10 @@ class OrderApiClient(
         callback: (PailaOrder?) -> Unit
     ) {
         runAsync({ replyOrder(id, text, attachments) }, callback)
+    }
+
+    fun cancelOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {
+        runAsync({ cancelOrder(id) }, callback)
     }
 
     private fun attachmentsToJson(attachments: List<UploadedAttachment>): JSONArray {

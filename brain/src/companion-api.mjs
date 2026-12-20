@@ -327,6 +327,28 @@ export class CompanionApiServer {
       return sendJson(res, 200, { ok: true, orders });
     }
 
+    const orderCancelMatch = pathname.match(/^\/orders\/([^/]+)\/cancel$/);
+    if (method === 'POST' && orderCancelMatch) {
+      if (!this.#orderStore) {
+        return sendJson(res, 500, { ok: false, error: 'Order store unavailable' });
+      }
+      const orderId = this.#decodeParam(orderCancelMatch[1]);
+      let order;
+      try {
+        order = this.#orderStore.getOrder(orderId);
+      } catch {
+        return sendJson(res, 404, { ok: false, error: `Order not found: ${orderId}` });
+      }
+      if (order.status === 'running' || order.status === 'waiting_approval' || order.status === 'pending') {
+        this.#orderStore.addStep(orderId, { label: 'Cancelled by user', ok: false });
+        order = this.#orderStore.updateOrder(orderId, {
+          status: 'cancelled',
+          summary: order.summary || 'Cancelled by user.',
+        });
+      }
+      return sendJson(res, 200, { ok: true, order });
+    }
+
     if (method === 'GET' && pathname === '/proposals') {
       const status = (parsedUrl.searchParams.get('status') || '').trim().toLowerCase();
       const rawLimit = parsedUrl.searchParams.get('limit');

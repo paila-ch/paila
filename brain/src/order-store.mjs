@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const VALID_SOURCES = new Set(['app', 'voice', 'telegram', 'email', 'proposal']);
-const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error']);
+const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error', 'cancelled']);
 
 const SYNTHETIC_VOICE_PROMPTS = [
   'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.',
