@@ -366,9 +366,10 @@ object PailaHumanFormatter {
     /** Returns true for periodic read-only heartbeat polls that shouldn't crowd the Face's Today list. */
     fun isBackgroundPollTool(toolName: String): Boolean = toolName in BACKGROUND_POLL_TOOLS
 
-    /** Flattens basic Markdown (`###`, `**bold**`, `` `code` ``, `- bullets`) for single-line previews. */
+    /** Flattens basic Markdown (`###`, `**bold**`, `` `code` ``, `- bullets`, `[label](url)`) for single-line previews. */
     fun stripMarkdownForPreview(raw: String): String {
-        val noHeadings = MD_HEADING_RE.replace(raw, "")
+        val noLinks = raw.replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+        val noHeadings = MD_HEADING_RE.replace(noLinks, "")
         val noBullets = MD_BULLET_RE.replace(noHeadings, "• ")
         val noEmph = MD_EMPH_RE.replace(noBullets) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }
         return WHITESPACE_RUN.replace(noEmph, " ").trim()
