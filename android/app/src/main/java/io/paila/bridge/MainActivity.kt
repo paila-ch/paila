@@ -4271,7 +4271,7 @@ class MainActivity : Activity() {
         ).coerceAtLeast(rate / 5)
         val recorder = try {
             android.media.AudioRecord(
-                android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                android.media.MediaRecorder.AudioSource.MIC,
                 rate,
                 android.media.AudioFormat.CHANNEL_IN_MONO,
                 android.media.AudioFormat.ENCODING_PCM_16BIT,
