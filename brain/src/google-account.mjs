@@ -110,6 +110,7 @@ export class GoogleAccountManager {
   #pending = new Map();
   #accountGeneration = 0;
   #refreshInFlight = null;
+  #eventsCache = { ts: 0, items: [] };
 
   constructor({
     stateDir,
@@ -632,6 +633,94 @@ export class GoogleAccountManager {
       attachments: paths.map((p) => path.basename(p)),
       messageId: res.data?.id || '',
     };
+  }
+
+  /**
+   * Lists upcoming events merged across the account's own (primary) calendar and
+   * any non-hidden secondary calendars (e.g. shared "Wir für Mämeli"), excluding
+   * public holiday calendars. Results are cached for 2 minutes.
+   */
+  async listUpcomingEvents({ maxResults = 3, force = false } = {}) {
+    const limit = Math.max(1, Math.min(20, Number(maxResults) || 3));
+    const status = this.getStatus();
+    if (!status.connected) return [];
+
+    const nowMs = this.#nowFn();
+    if (!force && this.#eventsCache.ts > 0 && nowMs - this.#eventsCache.ts < 120_000) {
+      return this.#eventsCache.items.slice(0, limit);
+    }
+
+    const token = await this.getAccessToken();
+    if (!token) return [];
+    const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+
+    const listRes = await this.#fetchFn('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
+      headers,
+      signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+    });
+    if (!listRes.ok) {
+      throw new Error(`Calendar list failed (${listRes.status})`);
+    }
+    const listData = await listRes.json().catch(() => ({}));
+    const calendars = Array.isArray(listData?.items) ? listData.items : [];
+    const activeCalendars = calendars.filter((cal) => {
+      if (!cal?.id) return false;
+      if (cal.id.includes('#holiday@group.v.calendar.google.com')) return false;
+      if (cal.primary) return true;
+      return cal.hidden !== true;
+    });
+    if (activeCalendars.length === 0) {
+      activeCalendars.push({ id: 'primary', summary: '', primary: true });
+    }
+
+    const timeMin = new Date(nowMs).toISOString();
+    const perCalLimit = Math.max(limit, 5);
+    const results = await Promise.all(activeCalendars.map(async (cal) => {
+      try {
+        const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events`
+          + `?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(timeMin)}&maxResults=${perCalLimit}`;
+        const res = await this.#fetchFn(url, {
+          headers,
+          signal: AbortSignal.timeout(OAUTH_HTTP_TIMEOUT_MS),
+        });
+        if (!res.ok) return [];
+        const data = await res.json().catch(() => ({}));
+        const items = Array.isArray(data?.items) ? data.items : [];
+        const calName = cal.primary ? '' : String(cal.summaryOverride || cal.summary || '').trim();
+        return items
+          .filter((ev) => ev?.status !== 'cancelled' && (ev?.start?.dateTime || ev?.start?.date))
+          .map((ev) => {
+            const allDay = Boolean(!ev.start?.dateTime && ev.start?.date);
+            const start = String(ev.start?.dateTime || ev.start?.date || '');
+            const end = String(ev.end?.dateTime || ev.end?.date || '');
+            return {
+              id: String(ev.id || `${cal.id}:${start}`),
+              summary: String(ev.summary || '(Ohne Titel)').trim(),
+              start,
+              end,
+              allDay,
+              calendarName: calName,
+              primary: Boolean(cal.primary),
+            };
+          });
+      } catch {
+        return [];
+      }
+    }));
+
+    const seen = new Set();
+    const merged = results
+      .flat()
+      .sort((a, b) => Date.parse(a.start) - Date.parse(b.start))
+      .filter((ev) => {
+        const key = `${ev.summary.toLowerCase()}|${ev.start}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+
+    this.#eventsCache = { ts: nowMs, items: merged };
+    return merged.slice(0, limit);
   }
 
   renderCallbackHtml(result) {

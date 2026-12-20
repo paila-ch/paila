@@ -717,6 +717,20 @@ export class CompanionApiServer {
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
+    if (method === 'GET' && pathname === '/upcoming-events') {
+      if (!this.#googleAccount) {
+        return sendJson(res, 200, { ok: true, events: [] });
+      }
+      const limit = Math.max(1, Math.min(10, Number(parsedUrl.searchParams.get('limit')) || 3));
+      const force = parsedUrl.searchParams.get('force') === '1';
+      try {
+        const events = await this.#googleAccount.listUpcomingEvents({ maxResults: limit, force });
+        return sendJson(res, 200, { ok: true, events });
+      } catch (err) {
+        return sendJson(res, 502, { ok: false, error: err?.message || 'Could not load calendar events', events: [] });
+      }
+    }
+
     if (method === 'GET' && pathname === '/ui-profile') {
       if (!this.#uiProfileStore) {
         return sendJson(res, 500, { ok: false, error: 'UI profile store not available' });

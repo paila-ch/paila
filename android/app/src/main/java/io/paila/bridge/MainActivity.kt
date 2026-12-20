@@ -813,7 +813,8 @@ class MainActivity : Activity() {
             isSpeakingTts = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true,
             typeBoxExpanded = typeBoxExpanded,
             activeWhisper = whisperMessage.ifBlank { unpairedHint },
-            pinnedActions = PailaTheme.pinnedActions(this)
+            pinnedActions = PailaTheme.pinnedActions(this),
+            upcomingEvents = cachedUpcomingEvents
         )
     }
 
@@ -3819,7 +3820,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private var cachedUpcomingEvents: List<UpcomingCalendarEvent> = emptyList()
+    private var lastUpcomingEventsFetchAt: Long = 0L
+
+    private fun refreshUpcomingEventsIfDue() {
+        if (PailaTheme.uiProfile(this) != UiProfile.SIMPLE) return
+        val now = System.currentTimeMillis()
+        if (cachedUpcomingEvents.isNotEmpty() && now - lastUpcomingEventsFetchAt < 120_000L) return
+        lastUpcomingEventsFetchAt = now
+        orderApiClient.getUpcomingEventsAsync(3) { events ->
+            if (isFinishing || isDestroyed) return@getUpcomingEventsAsync
+            cachedUpcomingEvents = events
+            if (currentScreen == Screen.FACE) refreshCurrentScreen()
+        }
+    }
+
     private fun fetchUiProfile() {
+        refreshUpcomingEventsIfDue()
         if (uiProfilePollInFlight) return
         uiProfilePollInFlight = true
         orderApiClient.getUiProfileAsync { remote ->

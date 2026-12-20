@@ -16,6 +16,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Compact upcoming calendar event merged from own (primary) and shared calendars. */
+data class UpcomingCalendarEvent(
+    val id: String,
+    val summary: String,
+    val start: String,
+    val end: String,
+    val allDay: Boolean,
+    val calendarName: String,
+    val primary: Boolean
+)
+
 /** Immutable snapshot of live companion state consumed by [PailaFaceView]. */
 data class FaceSnapshot(
     val state: CompanionState,
@@ -34,7 +45,8 @@ data class FaceSnapshot(
     val isSpeakingTts: Boolean,
     val typeBoxExpanded: Boolean,
     val activeWhisper: String,
-    val pinnedActions: List<PinnedAction>
+    val pinnedActions: List<PinnedAction>,
+    val upcomingEvents: List<UpcomingCalendarEvent> = emptyList()
 )
 
 /** Callbacks connecting [PailaFaceView] back to Activity navigation, API calls, and shared builders. */
@@ -465,6 +477,13 @@ object PailaFaceView {
             layoutParams = ui.blockParams(bottomMarginDp = 6)
         }
 
+        // Calm Gentle-Connection-style upcoming appointments card (merged own + shared calendars)
+        val upcomingContainer = ui.card().apply {
+            visibility = View.GONE
+            setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(12))
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+
         // Compact Type button + fallback inline composer (only shown if no prior order exists yet)
         val orderInput = callbacks.onStyledChatInput(tr(locale, "Was soll ich für dich tun?", "What can I do for you?"))
         val attachmentsRow = LinearLayout(context).apply {
@@ -518,6 +537,7 @@ object PailaFaceView {
             addView(stopSpeakingBtn)
             addView(resumeButton)
             addView(talkButton)
+            addView(upcomingContainer)
             addView(pinnedContainer)
             addView(typeButton)
             addView(typeCard)
@@ -577,6 +597,43 @@ object PailaFaceView {
 
                 typeCard.visibility = if (snap.typeBoxExpanded) View.VISIBLE else View.GONE
                 typeButton.update(if (snap.typeBoxExpanded) tr(locale, "⌨  Schliessen", "⌨  Close") else tr(locale, "⌨  Tippen", "⌨  Type"))
+
+                val upcoming = snap.upcomingEvents.take(3)
+                upcomingContainer.visibility = if (upcoming.isNotEmpty()) View.VISIBLE else View.GONE
+                val upcomingSig = upcoming.joinToString("|") { "${it.id}:${it.start}:${it.summary}:${it.calendarName}" }
+                callbacks.onRenderIfChanged("simple_upcoming", upcomingSig) {
+                    upcomingContainer.removeAllViews()
+                    upcomingContainer.addView(
+                        ui.text(tr(locale, "📅 Nächste Termine", "📅 Upcoming"), 13f, palette.textMuted, bold = true),
+                        ui.blockParams(bottomMarginDp = 8)
+                    )
+                    val outDateFmt = SimpleDateFormat("EEE, d. MMM", if (locale == UiLocale.DE) Locale.GERMAN else Locale.ENGLISH)
+                    val outTimeFmt = SimpleDateFormat("HH:mm", if (locale == UiLocale.DE) Locale.GERMAN else Locale.ENGLISH)
+                    val isoDateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+                    val isoDateTimeFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
+                    upcoming.forEachIndexed { idx, ev ->
+                        val dateLabel = try {
+                            if (ev.allDay) {
+                                isoDateFmt.parse(ev.start.take(10))?.let { outDateFmt.format(it) } ?: ev.start.take(10)
+                            } else {
+                                isoDateTimeFmt.parse(ev.start.take(19))?.let { "${outDateFmt.format(it)} · ${outTimeFmt.format(it)}" } ?: ev.start.take(16)
+                            }
+                        } catch (_: Exception) {
+                            ev.start.take(10)
+                        }
+                        val row = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = ui.blockParams(topMarginDp = if (idx > 0) 6 else 0, bottomMarginDp = 0)
+                        }
+                        val metaText = if (ev.calendarName.isNotBlank()) "$dateLabel  ·  ${ev.calendarName}" else dateLabel
+                        row.addView(ui.text(metaText, 12f, palette.accent, bold = true))
+                        row.addView(ui.text(ev.summary, 15f, palette.textPrimary).apply {
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        upcomingContainer.addView(row)
+                    }
+                }
 
                 val actions = snap.pinnedActions.take(PailaHumanFormatter.MAX_PINNED_ACTIONS)
                 val pinnedEnabled = !snap.paused && snap.state != CompanionState.OFFLINE && !snap.isOrderBusy

@@ -370,6 +370,46 @@ class OrderApiClient(
         runAsync({ getUiProfile() }, callback)
     }
 
+    /** Returns empty list cleanly on 404/network/parse error so older brains never break. */
+    fun getUpcomingEvents(limit: Int = 3): List<UpcomingCalendarEvent> {
+        val safeLimit = limit.coerceIn(1, 10)
+        val res = request("GET", "/upcoming-events?limit=$safeLimit") ?: return emptyList()
+        if (res.code !in 200..299) return emptyList()
+        return parseUpcomingEventsResponse(res.body)
+    }
+
+    fun getUpcomingEventsAsync(limit: Int = 3, callback: (List<UpcomingCalendarEvent>) -> Unit) {
+        runAsync({ getUpcomingEvents(limit) }, callback)
+    }
+
+    private fun parseUpcomingEventsResponse(body: String): List<UpcomingCalendarEvent> {
+        return try {
+            val root = JSONObject(body)
+            val arr = root.optJSONArray("events") ?: return emptyList()
+            val out = ArrayList<UpcomingCalendarEvent>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val start = obj.optString("start", "").trim()
+                val summary = obj.optString("summary", "").trim()
+                if (start.isEmpty() || summary.isEmpty()) continue
+                out.add(
+                    UpcomingCalendarEvent(
+                        id = obj.optString("id", "$i:$start"),
+                        summary = summary,
+                        start = start,
+                        end = obj.optString("end", ""),
+                        allDay = obj.optBoolean("allDay", false),
+                        calendarName = obj.optString("calendarName", "").trim(),
+                        primary = obj.optBoolean("primary", false)
+                    )
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
     fun updateUiProfileAsync(
         profile: String? = null,
         theme: String? = null,
