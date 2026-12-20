@@ -111,6 +111,7 @@ class MainActivity : Activity() {
     private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT }
     private data class LiveChatEntry(val role: String, var text: String)
     private val liveChatEntries = ArrayList<LiveChatEntry>()
+    private var liveChatArchived = false
 
     private data class LiveSnapshot(
         val paused: Boolean,
@@ -639,7 +640,7 @@ class MainActivity : Activity() {
     /** @return true when the back press was consumed by in-app navigation. */
     private fun navigateBack(): Boolean = when {
         screen == Screen.LIVE_CHAT -> {
-            if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
+            // Keep Live Chat running in the background; only "End voice session" stops it.
             selectedOrderId = null
             selectedOrderDetail = null
             showScreen(Screen.FACE)
@@ -3892,7 +3893,11 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun launchVoiceOrder() {
         if (liveVoiceClient != null || liveVoiceConnecting) {
-            toggleInAppVoiceRecording(forReply = false)
+            if (screen != Screen.LIVE_CHAT) {
+                showScreen(Screen.LIVE_CHAT)
+            } else {
+                toggleInAppVoiceRecording(forReply = false)
+            }
             return
         }
         if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
@@ -4033,6 +4038,7 @@ class MainActivity : Activity() {
             return
         }
         liveChatEntries.clear()
+        liveChatArchived = false
         // No whisper here: LIVE_CHAT shows its own status, and an E-Ink Face whisper never fades.
         showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
@@ -4086,6 +4092,7 @@ class MainActivity : Activity() {
                 }
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
                     android.util.Log.i("GeminiLive", "onClosed fallback=$fallbackNeeded reason=$reason")
+                    archiveLiveChatToHistory()
                     stopDirectLiveAudio()
                     refreshCurrentScreen()
                 }
@@ -4561,7 +4568,24 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun archiveLiveChatToHistory() {
+        if (liveChatArchived || liveChatEntries.isEmpty()) return
+        val snapshot = liveChatEntries
+            .filter { it.role != "system" && it.text.isNotBlank() }
+            .map { it.role to it.text }
+        if (snapshot.isEmpty()) return
+        liveChatArchived = true
+        orderApiClient.saveLiveTranscriptAsync(snapshot) { saved ->
+            if (isFinishing || isDestroyed) return@saveLiveTranscriptAsync
+            if (saved != null) {
+                upsertCachedOrder(saved)
+                refreshCurrentScreen()
+            }
+        }
+    }
+
     internal fun stopDirectLiveSession() {
+        archiveLiveChatToHistory()
         liveVoiceGeneration++
         liveVoiceConnecting = false
         liveHandoffCalls.clear()

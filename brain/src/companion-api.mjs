@@ -327,6 +327,27 @@ export class CompanionApiServer {
       return sendJson(res, 200, { ok: true, orders });
     }
 
+    if (method === 'POST' && pathname === '/orders/live-transcript') {
+      if (!this.#orderStore) {
+        return sendJson(res, 500, { ok: false, error: 'Order store unavailable' });
+      }
+      const body = await readJsonBody(req);
+      const messages = Array.isArray(body?.messages) ? body.messages : [];
+      if (messages.length === 0) {
+        return sendJson(res, 400, { ok: false, error: 'messages array must be non-empty' });
+      }
+      try {
+        const order = this.#orderStore.saveLiveTranscript({
+          messages,
+          title: typeof body?.title === 'string' ? body.title : '',
+          summary: typeof body?.summary === 'string' ? body.summary : '',
+        });
+        return sendJson(res, 201, { ok: true, order });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid live transcript' });
+      }
+    }
+
     const orderCancelMatch = pathname.match(/^\/orders\/([^/]+)\/cancel$/);
     if (method === 'POST' && orderCancelMatch) {
       if (!this.#orderStore) {

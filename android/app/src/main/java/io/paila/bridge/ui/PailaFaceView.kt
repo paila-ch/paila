@@ -325,7 +325,7 @@ object PailaFaceView {
             }
             talkButton.update(
                 when {
-                    snap.isLiveVoiceActive -> tr(locale, "⏹  Gespräch beenden", "⏹  End voice session")
+                    snap.isLiveVoiceActive -> tr(locale, "🟢  Zurück zum Live-Gespräch", "🟢  Return to Live Chat")
                     snap.isRecordingFace -> tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
                     else -> tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
                 }
@@ -678,7 +678,7 @@ object PailaFaceView {
                 talkButton.visibility = if (talkVisible) View.VISIBLE else View.GONE
                 talkButton.update(
                     when {
-                        snap.isLiveVoiceActive -> tr(locale, "⏹  Gespräch beenden", "⏹  End voice session")
+                        snap.isLiveVoiceActive -> tr(locale, "🟢  Zurück zum Live-Gespräch", "🟢  Return to Live Chat")
                         snap.isRecordingFace -> tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
                         else -> tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
                     }

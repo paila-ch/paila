@@ -244,6 +244,20 @@ class OrderApiClient(
         return parseOrderResponse(res.body)
     }
 
+    fun saveLiveTranscript(messages: List<Pair<String, String>>): PailaOrder? {
+        if (messages.isEmpty()) return null
+        val arr = JSONArray()
+        messages.forEach { (role, text) ->
+            if (text.isNotBlank()) {
+                arr.put(JSONObject().put("role", if (role == "user") "user" else "assistant").put("text", text.trim()))
+            }
+        }
+        if (arr.length() == 0) return null
+        val res = request("POST", "/orders/live-transcript", JSONObject().put("messages", arr)) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
     fun getSetupStatus(): CompanionSetupStatus {
         val res = request("GET", "/setup/status") ?: return unreachableSetupStatus()
         if (res.code !in 200..299) return unreachableSetupStatus()
@@ -515,6 +529,10 @@ class OrderApiClient(
 
     fun cancelOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {
         runAsync({ cancelOrder(id) }, callback)
+    }
+
+    fun saveLiveTranscriptAsync(messages: List<Pair<String, String>>, callback: (PailaOrder?) -> Unit = {}) {
+        runAsync({ saveLiveTranscript(messages) }, callback)
     }
 
     private fun attachmentsToJson(attachments: List<UploadedAttachment>): JSONArray {
