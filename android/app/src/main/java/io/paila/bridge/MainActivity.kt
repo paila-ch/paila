@@ -4331,10 +4331,11 @@ class MainActivity : Activity() {
         if (pcmBytes.isEmpty()) return
         val safeRate = if (sampleRateHz > 0) sampleRateHz else 24000
         val chunkMs = (pcmBytes.size * 1000L) / (safeRate * 2L)
-        val muteUntil = android.os.SystemClock.elapsedRealtime() + chunkMs + 450L
-        if (muteUntil > liveSpeakerMuteUntilMs) liveSpeakerMuteUntilMs = muteUntil
         synchronized(liveSpkLock) {
             if (liveVoiceClient?.isReady() != true) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            val base = if (liveSpeakerMuteUntilMs > now) liveSpeakerMuteUntilMs else (now + 350L)
+            liveSpeakerMuteUntilMs = base + chunkMs
             ensureLiveSpeakerThreadLocked()
             if (liveSpkThread == null) return
             if (!liveAudioQueue.offer(LiveAudioItem(pcmBytes, sampleRateHz, livePlaybackEpoch))) {
@@ -4351,9 +4352,6 @@ class MainActivity : Activity() {
                 liveAudioTrackRate > 0 -> liveAudioTrackRate
                 else -> 24000
             }
-            val chunkMs = (item.pcmBytes.size * 1000L) / (rate * 2L)
-            val muteUntil = android.os.SystemClock.elapsedRealtime() + chunkMs + 450L
-            if (muteUntil > liveSpeakerMuteUntilMs) liveSpeakerMuteUntilMs = muteUntil
             var track = liveAudioTrack
             if (track != null && liveAudioTrackRate != rate) {
                 try { track.stop(); track.release() } catch (_: Exception) {}
@@ -4440,6 +4438,7 @@ class MainActivity : Activity() {
     private fun stopDirectLivePlayback() {
         synchronized(liveSpkLock) {
             livePlaybackEpoch++
+            liveSpeakerMuteUntilMs = 0L
             liveAudioQueue.clear()
         }
         // Pause before taking the lock: it wakes a speaker thread blocked in write() on a full buffer.
@@ -4518,13 +4517,7 @@ class MainActivity : Activity() {
         if (client == null || client !== liveVoiceClient) return
         val isGerman = locale == UiLocale.DE
         val announcement = GeminiLiveProtocol.calmHandoffAnnouncement(isGerman)
-        val rate = PailaTheme.ttsRate(this)
-        PailaBridgeService.activeMediaProvider?.speak(
-            text = announcement,
-            locale = javaLocale(),
-            rate = rate,
-            flush = true
-        )
+        // Silent background handoff: never speak local TTS over Gemini Live 4.
         showWhisper(announcement)
         // "app", not "voice": this is plain text, and Gemini speaks the result from the tool response,
         // so the Brain must neither ask for a [TRANSCRIPT] line nor speak the reply a second time.
