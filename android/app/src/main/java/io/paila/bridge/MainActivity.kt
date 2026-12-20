@@ -108,7 +108,9 @@ import java.util.Locale
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL }
+    private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT }
+    private data class LiveChatEntry(val role: String, var text: String)
+    private val liveChatEntries = ArrayList<LiveChatEntry>()
 
     private data class LiveSnapshot(
         val paused: Boolean,
@@ -515,6 +517,7 @@ class MainActivity : Activity() {
             Screen.SETTINGS -> buildSettings(column, stickyHeader)
             Screen.DEVELOPER -> buildDeveloper(column, stickyHeader)
             Screen.ORDER_DETAIL -> buildOrderDetail(column, stickyHeader, stickyFooter)
+            Screen.LIVE_CHAT -> buildLiveChat(column, stickyHeader, stickyFooter)
         }
 
         val frame = FrameLayout(this).apply {
@@ -635,6 +638,11 @@ class MainActivity : Activity() {
 
     /** @return true when the back press was consumed by in-app navigation. */
     private fun navigateBack(): Boolean = when {
+        screen == Screen.LIVE_CHAT -> {
+            if (isLiveVoiceActive()) stopDirectLiveSession()
+            showScreen(Screen.FACE)
+            true
+        }
         screen == Screen.ORDER_DETAIL -> {
             selectedOrderId = null
             selectedOrderDetail = null
@@ -2808,6 +2816,132 @@ class MainActivity : Activity() {
     // Order Detail & Companion API Helpers
     // ---------------------------------------------------------------------------------------
 
+    private fun appendLiveTranscript(role: String, delta: String) {
+        if (delta.isEmpty()) return
+        val last = liveChatEntries.lastOrNull()
+        if (last != null && last.role == role) {
+            val sep = if (last.text.isNotEmpty() && !last.text.last().isWhitespace() && !delta.first().isWhitespace() &&
+                delta.first() !in charArrayOf('.', ',', '!', '?', ';', ':', '\'', '"', ')') {
+                " "
+            } else {
+                ""
+            }
+            last.text = last.text + sep + delta
+        } else {
+            liveChatEntries.add(LiveChatEntry(role, delta.trimStart()))
+            if (liveChatEntries.size > 60) liveChatEntries.removeAt(0)
+        }
+        if (screen == Screen.LIVE_CHAT) {
+            refreshCurrentScreen()
+            activeScrollView?.post { activeScrollView?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun buildLiveChat(column: LinearLayout, stickyHeader: LinearLayout, stickyFooter: LinearLayout): () -> Unit {
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ui.dp(16), ui.dp(12), ui.dp(16), ui.dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val backBtn = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) {
+            if (isLiveVoiceActive()) stopDirectLiveSession()
+            showScreen(Screen.FACE)
+        }
+        val titleView = ui.text(tr("🟢 Live-Gespräch", "🟢 Live Chat"), 18f, palette.textPrimary, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = ui.dp(12)
+            }
+        }
+        headerRow.addView(backBtn)
+        headerRow.addView(titleView)
+        stickyHeader.addView(headerRow)
+        stickyHeader.visibility = View.VISIBLE
+
+        val statusView = ui.text("", 14f, palette.textSecondary).apply {
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+        column.addView(statusView)
+
+        val transcriptBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 16)
+        }
+        column.addView(transcriptBox)
+
+        val footerBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val stopOrTalkBtn = ui.pill(tr("⏹  Gespräch beenden", "⏹  End voice session"), PillStyle.PRIMARY) {
+            toggleInAppVoiceRecording(forReply = false)
+        }
+        footerBox.addView(stopOrTalkBtn, ui.blockParams(bottomMarginDp = 0))
+        stickyFooter.addView(footerBox)
+        stickyFooter.visibility = View.VISIBLE
+
+        val refresh = {
+            val isLive = isLiveVoiceActive()
+            val isFallbackRec = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true
+            titleView.text = when {
+                isLive -> tr("🟢 Live-Gespräch", "🟢 Live Chat")
+                isFallbackRec -> tr("🔴 Sprachaufnahme", "🔴 Voice recording")
+                else -> tr("Live-Gespräch", "Live Chat")
+            }
+            statusView.text = when {
+                isLive -> tr("Ich höre zu — sprich einfach los.", "I'm listening — just start speaking.")
+                isFallbackRec -> tr("Aufnahme läuft — tippe unten zum Senden.", "Recording — tap below to send.")
+                else -> tr("Gespräch beendet.", "Voice session ended.")
+            }
+            stopOrTalkBtn.text = when {
+                isLive -> tr("⏹  Gespräch beenden", "⏹  End voice session")
+                isFallbackRec -> tr("⏹  Aufnahme senden", "⏹  Stop & send recording")
+                else -> tr("🎤  Sprich mit mir", "🎤  Talk to me")
+            }
+
+            transcriptBox.removeAllViews()
+            if (liveChatEntries.isEmpty()) {
+                val emptyCard = ui.card().apply {
+                    addView(ui.text(
+                        tr("Sobald du sprichst, erscheinen deine Worte und meine Antworten live hier.", "As you speak, your words and my replies appear live here."),
+                        15f,
+                        palette.textSecondary
+                    ))
+                }
+                transcriptBox.addView(emptyCard, ui.blockParams(bottomMarginDp = 10))
+            } else {
+                for (entry in liveChatEntries) {
+                    val label = when (entry.role) {
+                        "user" -> tr("Du", "You")
+                        "system" -> tr("Hintergrund", "Background")
+                        else -> "PAILA"
+                    }
+                    val accentColor = when (entry.role) {
+                        "user" -> palette.accent
+                        "system" -> palette.textSecondary
+                        else -> palette.textPrimary
+                    }
+                    val card = ui.card().apply {
+                        addView(ui.text(label, 12f, accentColor, bold = true))
+                        addView(ui.text(entry.text, 16f, palette.textPrimary).apply {
+                            setPadding(0, ui.dp(4), 0, 0)
+                        })
+                    }
+                    transcriptBox.addView(card, ui.blockParams(bottomMarginDp = 10))
+                }
+            }
+        }
+        refresh()
+        return refresh
+    }
+
     private fun buildOrderDetail(column: LinearLayout, stickyHeader: LinearLayout, stickyFooter: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val headerChip = ui.chip("")
@@ -3882,8 +4016,9 @@ class MainActivity : Activity() {
             refreshCurrentScreen()
             return
         }
+        liveChatEntries.clear()
         showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
-        refreshCurrentScreen()
+        showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
@@ -3899,11 +4034,15 @@ class MainActivity : Activity() {
                     refreshCurrentScreen()
                 }
                 override fun onInputTranscript(delta: String) {
-                    if (delta.isNotBlank()) android.util.Log.i("GeminiLive", "inputTranscript len=${delta.length}")
+                    if (delta.isNotBlank()) {
+                        android.util.Log.i("GeminiLive", "inputTranscript len=${delta.length}")
+                        appendLiveTranscript("user", delta)
+                    }
                 }
                 override fun onOutputTranscript(delta: String) {
                     if (delta.isNotBlank()) {
                         android.util.Log.i("GeminiLive", "outputTranscript len=${delta.length}")
+                        appendLiveTranscript("assistant", delta)
                         showWhisper(delta.take(140))
                     }
                 }
@@ -3911,6 +4050,10 @@ class MainActivity : Activity() {
                     playDirectLiveAudioChunk(pcmBytes, sampleRateHz)
                 }
                 override fun onHandOffToBrain(request: HandOffRequest) {
+                    appendLiveTranscript(
+                        "system",
+                        tr("Ich kümmere mich im Hintergrund darum: ", "Handling in background: ") + request.request
+                    )
                     showWhisper(tr("Ich kümmere mich im Hintergrund darum…", "Handling that in the background…"))
                 }
                 override fun onInterrupted() {
@@ -4471,7 +4614,7 @@ class MainActivity : Activity() {
     }
 
     private fun shouldPollCurrentScreen(): Boolean = when (screen) {
-        Screen.FACE, Screen.ORDER_DETAIL, Screen.ALL_TODAY -> true
+        Screen.FACE, Screen.ORDER_DETAIL, Screen.ALL_TODAY, Screen.LIVE_CHAT -> true
         Screen.SUPPORT -> false
         Screen.WIZARD -> wizardStep >= 3
         Screen.SETTINGS, Screen.DEVELOPER -> true
