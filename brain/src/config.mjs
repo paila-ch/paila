@@ -76,6 +76,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   agy: Object.freeze({
     bin: 'agy',
     mode: 'auto',
+    model: '',
     skipPermissions: process.platform === 'android',
     timeoutMs: 120_000,
   }),
@@ -385,6 +386,7 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
     agy: {
       bin: String(env.PAILA_AGY_BIN ?? fileCfg.agy?.bin ?? DEFAULT_CONFIG.agy.bin).trim() || 'agy',
       mode: String(env.PAILA_AGY_MODE ?? fileCfg.agy?.mode ?? DEFAULT_CONFIG.agy.mode).trim() || 'auto',
+      model: String(env.PAILA_AGY_MODEL ?? fileCfg.agy?.model ?? DEFAULT_CONFIG.agy.model).trim(),
       skipPermissions: (() => {
         const raw = env.PAILA_AGY_SKIP_PERMISSIONS ?? fileCfg.agy?.skipPermissions;
         if (raw === undefined || raw === null || String(raw).trim() === '') {

@@ -83,6 +83,7 @@ export function buildConciseSummary(rawText, maxLen = 600) {
 export class AgyRunner {
   #bin;
   #mode;
+  #model;
   #skipPermissions;
   #timeoutMs;
   #spawnFn;
@@ -91,6 +92,7 @@ export class AgyRunner {
   constructor({
     bin = 'agy',
     mode = 'auto',
+    model = '',
     skipPermissions = process.platform === 'android',
     timeoutMs = 120_000,
     spawnFn = null,
@@ -98,6 +100,7 @@ export class AgyRunner {
   } = {}) {
     this.#bin = String(bin || 'agy').trim() || 'agy';
     this.#mode = String(mode || 'auto').trim() || 'auto';
+    this.#model = String(model || '').trim();
     this.#skipPermissions = Boolean(skipPermissions);
     this.#timeoutMs = Math.max(100, Number(timeoutMs) || 120_000);
     this.#spawnFn = typeof spawnFn === 'function' ? spawnFn : nodeSpawn;
@@ -141,6 +144,9 @@ export class AgyRunner {
     const args = this.#skipPermissions
       ? [`--print=${cleanPrompt}`, '--dangerously-skip-permissions']
       : [`--print=${cleanPrompt}`, '--mode', this.#mode];
+    if (this.#model) {
+      args.push('--model', this.#model);
+    }
     if (useStream) {
       args.push('--output-format', 'stream-json');
     }
