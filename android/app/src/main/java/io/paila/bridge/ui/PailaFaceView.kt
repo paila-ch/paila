@@ -750,7 +750,12 @@ object PailaFaceView {
                             if (ev.allDay) {
                                 isoDateFmt.parse(ev.start.take(10))?.let { outDateFmt.format(it) } ?: ev.start.take(10)
                             } else {
-                                isoDateTimeFmt.parse(ev.start.take(19))?.let { "${outDateFmt.format(it)} · ${outTimeFmt.format(it)}" } ?: ev.start.take(16)
+                                val parsed = try {
+                                    Date.from(java.time.OffsetDateTime.parse(ev.start).toInstant())
+                                } catch (_: Exception) {
+                                    isoDateTimeFmt.parse(ev.start.take(19))
+                                }
+                                parsed?.let { "${outDateFmt.format(it)} · ${outTimeFmt.format(it)}" } ?: ev.start.take(16)
                             }
                         } catch (_: Exception) {
                             ev.start.take(10)
