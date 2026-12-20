@@ -3758,6 +3758,13 @@ class MainActivity : Activity() {
             showWhisper(tr("Sprachnachricht wird noch gesendet…", "Voice message is still sending…"))
             return
         }
+        if (liveVoiceClient != null) {
+            stopDirectLiveAudio()
+            stopDirectLiveSession()
+            showWhisper(tr("Gespräch beendet.", "Voice session ended."))
+            refreshCurrentScreen()
+            return
+        }
         val media = PailaBridgeService.activeMediaProvider
         if (media == null) {
             showWhisper(tr("Mikrofon startet noch…", "Microphone is still starting…"))
@@ -3845,13 +3852,45 @@ class MainActivity : Activity() {
             showWhisper(tr("Bitte Mikrofon-Berechtigung erlauben und nochmal tippen.", "Please allow microphone permission and tap again."))
             return
         }
-        if (!media.startInteractiveRecording()) {
-            showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
-            return
-        }
         inAppRecordingForReply = forReply
-        showWhisper(tr("🔴 Aufnahme läuft — nochmal tippen zum Senden.", "🔴 Recording — tap again to send."))
+        showWhisper(tr("Verbinde mit Gemini Live…", "Connecting to Gemini Live…"))
         refreshCurrentScreen()
+        startDirectLiveSession(
+            listener = object : GeminiLiveClient.Listener {
+                override fun onReady() {
+                    startDirectLiveAudio()
+                    showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
+                    refreshCurrentScreen()
+                }
+                override fun onInputTranscript(delta: String) {}
+                override fun onOutputTranscript(delta: String) {
+                    if (delta.isNotBlank()) showWhisper(delta.take(140))
+                }
+                override fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
+                    playDirectLiveAudioChunk(pcmBytes, sampleRateHz)
+                }
+                override fun onHandOffToBrain(request: HandOffRequest) {
+                    showWhisper(tr("Ich kümmere mich im Hintergrund darum…", "Handling that in the background…"))
+                }
+                override fun onInterrupted() {
+                    stopDirectLivePlayback()
+                }
+                override fun onTurnComplete() {}
+                override fun onClosed(fallbackNeeded: Boolean, reason: String) {
+                    stopDirectLiveAudio()
+                    refreshCurrentScreen()
+                }
+            },
+            onFallbackNeeded = {
+                stopDirectLiveAudio()
+                if (!media.startInteractiveRecording()) {
+                    showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+                    return@startDirectLiveSession
+                }
+                showWhisper(tr("🔴 Aufnahme läuft — nochmal tippen zum Senden.", "🔴 Recording — tap again to send."))
+                refreshCurrentScreen()
+            }
+        )
     }
 
     /**
@@ -3929,7 +3968,106 @@ class MainActivity : Activity() {
         }
     }
 
+    @Volatile
+    private var liveAudioActive = false
+    private var liveAudioRecord: android.media.AudioRecord? = null
+    private var liveAudioTrack: android.media.AudioTrack? = null
+    private var liveAudioTrackRate = 0
+
+    private fun startDirectLiveAudio() {
+        stopDirectLiveAudio()
+        val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
+        val minBuf = android.media.AudioRecord.getMinBufferSize(
+            rate,
+            android.media.AudioFormat.CHANNEL_IN_MONO,
+            android.media.AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(rate / 5)
+        val recorder = try {
+            android.media.AudioRecord(
+                android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                rate,
+                android.media.AudioFormat.CHANNEL_IN_MONO,
+                android.media.AudioFormat.ENCODING_PCM_16BIT,
+                minBuf
+            )
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (recorder.state != android.media.AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return
+        }
+        liveAudioRecord = recorder
+        liveAudioActive = true
+        recorder.startRecording()
+        Thread({
+            val buf = ByteArray(3200)
+            while (liveAudioActive) {
+                val read = recorder.read(buf, 0, buf.size)
+                if (read > 0) {
+                    val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                    liveVoiceClient?.sendAudioPcm(chunk, rate)
+                }
+            }
+        }, "paila-live-mic").start()
+    }
+
+    @Synchronized
+    private fun playDirectLiveAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
+        if (pcmBytes.isEmpty()) return
+        val rate = if (sampleRateHz > 0) sampleRateHz else 24000
+        var track = liveAudioTrack
+        if (track == null || liveAudioTrackRate != rate) {
+            try { track?.stop(); track?.release() } catch (_: Exception) {}
+            val minBuf = android.media.AudioTrack.getMinBufferSize(
+                rate,
+                android.media.AudioFormat.CHANNEL_OUT_MONO,
+                android.media.AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(rate / 5)
+            track = android.media.AudioTrack.Builder()
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    android.media.AudioFormat.Builder()
+                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf)
+                .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            liveAudioTrack = track
+            liveAudioTrackRate = rate
+        }
+        try { track.write(pcmBytes, 0, pcmBytes.size) } catch (_: Exception) {}
+    }
+
+    @Synchronized
+    private fun stopDirectLivePlayback() {
+        try { liveAudioTrack?.pause(); liveAudioTrack?.flush(); liveAudioTrack?.play() } catch (_: Exception) {}
+    }
+
+    private fun stopDirectLiveAudio() {
+        liveAudioActive = false
+        val rec = liveAudioRecord
+        liveAudioRecord = null
+        try { rec?.stop(); rec?.release() } catch (_: Exception) {}
+        synchronized(this) {
+            val trk = liveAudioTrack
+            liveAudioTrack = null
+            liveAudioTrackRate = 0
+            try { trk?.stop(); trk?.release() } catch (_: Exception) {}
+        }
+    }
+
     internal fun stopDirectLiveSession() {
+        stopDirectLiveAudio()
         liveVoiceGeneration++
         liveHandoffCalls.clear()
         val current = liveVoiceClient
