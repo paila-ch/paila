@@ -3916,7 +3916,9 @@ class MainActivity : Activity() {
                 override fun onInterrupted() {
                     stopDirectLivePlayback()
                 }
-                override fun onTurnComplete() {}
+                override fun onTurnComplete() {
+                    flushDirectLivePlaybackStart()
+                }
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
                     android.util.Log.i("GeminiLive", "onClosed fallback=$fallbackNeeded reason=$reason")
                     stopDirectLiveAudio()
@@ -4046,6 +4048,8 @@ class MainActivity : Activity() {
     private val liveAudioLock = Any()
     private var liveAudioTrack: android.media.AudioTrack? = null
     private var liveAudioTrackRate = 0
+    private var liveAudioTrackStarted = false
+    private var liveAudioTrackBufferedBytes = 0
 
     private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveAudio()
@@ -4112,7 +4116,7 @@ class MainActivity : Activity() {
                     rate,
                     android.media.AudioFormat.CHANNEL_OUT_MONO,
                     android.media.AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(rate)
+                ).coerceAtLeast(rate * 2) // 1s of 16-bit mono PCM headroom to prevent underruns
                 track = try {
                     android.media.AudioTrack.Builder()
                         .setAudioAttributes(
@@ -4138,22 +4142,43 @@ class MainActivity : Activity() {
                     try { track.release() } catch (_: Exception) {}
                     return
                 }
-                try {
-                    track.play()
-                } catch (_: Exception) {
-                    try { track.release() } catch (_: Exception) {}
-                    return
-                }
                 liveAudioTrack = track
                 liveAudioTrackRate = rate
+                liveAudioTrackStarted = false
+                liveAudioTrackBufferedBytes = 0
             }
-            try { track.write(pcmBytes, 0, pcmBytes.size) } catch (_: Exception) {}
+            try {
+                val written = track.write(pcmBytes, 0, pcmBytes.size, android.media.AudioTrack.WRITE_BLOCKING)
+                if (written > 0 && !liveAudioTrackStarted) {
+                    liveAudioTrackBufferedBytes += written
+                    if (liveAudioTrackBufferedBytes >= rate / 4) { // ~125ms jitter pre-buffer
+                        track.play()
+                        liveAudioTrackStarted = true
+                    }
+                }
+            } catch (_: Exception) {}
         }
     }
 
     private fun stopDirectLivePlayback() {
         synchronized(liveAudioLock) {
-            try { liveAudioTrack?.pause(); liveAudioTrack?.flush(); liveAudioTrack?.play() } catch (_: Exception) {}
+            try {
+                liveAudioTrack?.pause()
+                liveAudioTrack?.flush()
+            } catch (_: Exception) {}
+            liveAudioTrackStarted = false
+            liveAudioTrackBufferedBytes = 0
+        }
+    }
+
+    private fun flushDirectLivePlaybackStart() {
+        synchronized(liveAudioLock) {
+            val trk = liveAudioTrack ?: return
+            if (!liveAudioTrackStarted && liveAudioTrackBufferedBytes > 0) {
+                try { trk.play(); liveAudioTrackStarted = true } catch (_: Exception) {}
+            }
+            liveAudioTrackStarted = false
+            liveAudioTrackBufferedBytes = 0
         }
     }
 
@@ -4167,6 +4192,8 @@ class MainActivity : Activity() {
             val trk = liveAudioTrack
             liveAudioTrack = null
             liveAudioTrackRate = 0
+            liveAudioTrackStarted = false
+            liveAudioTrackBufferedBytes = 0
             try { trk?.stop(); trk?.release() } catch (_: Exception) {}
         }
     }
