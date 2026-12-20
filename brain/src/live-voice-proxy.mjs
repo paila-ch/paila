@@ -207,7 +207,15 @@ export function buildLiveSystemInstruction({
   enableBrainHandoff = false,
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
-  const isGerman = !String(language || 'de').trim().toLowerCase().startsWith('en');
+  const cleanLang = String(language || 'de').trim().toLowerCase();
+  const isGerman = cleanLang.startsWith('de');
+  const isEnglish = cleanLang.startsWith('en');
+  const langLabel = isGerman ? 'German' : isEnglish ? 'English' : cleanLang;
+  const langGuard = isGerman
+    ? 'Antworte immer auf Deutsch.'
+    : isEnglish
+      ? 'Always reply in English.'
+      : `Always reply in the user's device language (${langLabel}).`;
   const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
 
   if (cleanMode === 'transcribe') {
@@ -226,6 +234,7 @@ export function buildLiveSystemInstruction({
     if (isGerman) {
       return [
         SIMPLE_CALM_GERMAN_INSTRUCTION,
+        langGuard,
         'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
         handoffNote,
@@ -233,6 +242,7 @@ export function buildLiveSystemInstruction({
     }
     return [
       SIMPLE_CALM_ENGLISH_INSTRUCTION,
+      langGuard,
       'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
       handoffNote,
@@ -242,7 +252,7 @@ export function buildLiveSystemInstruction({
   const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
-  return handoffNote ? `${base} ${handoffNote}` : base;
+  return [base, langGuard, handoffNote].filter(Boolean).join(' ');
 }
 
 export function buildGeminiBidiSetupMessage({
