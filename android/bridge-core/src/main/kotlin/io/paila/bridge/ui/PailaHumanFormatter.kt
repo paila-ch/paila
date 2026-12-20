@@ -359,6 +359,7 @@ object PailaHumanFormatter {
         "phone.nfc_last",
         "phone.call_status"
     )
+    private val MD_LINK_RE = Regex("""\[([^\]]+)\]\([^)]+\)""")
     private val MD_HEADING_RE = Regex("(?m)^#{1,6}\\s+")
     private val MD_BULLET_RE = Regex("(?m)^\\s*[-*]\\s+")
     private val MD_EMPH_RE = Regex("\\*\\*([^*]+)\\*\\*|`([^`]+)`")
@@ -368,7 +369,7 @@ object PailaHumanFormatter {
 
     /** Flattens basic Markdown (`###`, `**bold**`, `` `code` ``, `- bullets`, `[label](url)`) for single-line previews. */
     fun stripMarkdownForPreview(raw: String): String {
-        val noLinks = raw.replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+        val noLinks = MD_LINK_RE.replace(raw, "$1")
         val noHeadings = MD_HEADING_RE.replace(noLinks, "")
         val noBullets = MD_BULLET_RE.replace(noHeadings, "• ")
         val noEmph = MD_EMPH_RE.replace(noBullets) { m -> m.groupValues[1].ifEmpty { m.groupValues[2] } }

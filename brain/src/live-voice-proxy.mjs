@@ -207,7 +207,8 @@ export function buildLiveSystemInstruction({
   enableBrainHandoff = false,
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
-  const cleanLang = String(language || 'de').trim().toLowerCase();
+  const langMatch = String(language || '').trim().toLowerCase().match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*/);
+  const cleanLang = (langMatch ? langMatch[0].slice(0, 16) : '') || 'de';
   const isGerman = cleanLang.startsWith('de');
   const isEnglish = cleanLang.startsWith('en');
   const langLabel = isGerman ? 'German' : isEnglish ? 'English' : cleanLang;

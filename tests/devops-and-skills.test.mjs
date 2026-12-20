@@ -352,6 +352,74 @@ test('OrderStore.editLastUserMessage resets conversationId/summary and Companion
   }
 });
 
+test('POST /orders/:id/cancel marks a running order cancelled and the finishing turn keeps it cancelled', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-cancel-'));
+  const prevPailaHome = process.env.PAILA_HOME;
+  process.env.PAILA_HOME = tmpDir;
+
+  let releaseRunner;
+  const runnerGate = new Promise((resolve) => { releaseRunner = resolve; });
+  let runnerFinished = false;
+  const cfg = loadConfig({ env: { PAILA_STATE_DIR: path.join(tmpDir, 'state'), PAILA_BRIDGE_TOKEN: 'tok123' } });
+  const rt = createBrainRuntime(
+    { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+    {
+      agyRunner: {
+        async checkAvailable() { return { installed: true, loggedIn: true }; },
+        async runPrompt(_prompt, { onProgress } = {}) {
+          onProgress?.({ type: 'text', text: 'Half-streamed draft' });
+          await runnerGate;
+          onProgress?.({ type: 'step', label: 'Late tool step' });
+          onProgress?.({ type: 'text', text: 'Late draft after cancel' });
+          runnerFinished = true;
+          return { ok: true, text: 'Late reply', summary: 'Late reply', conversationId: 'conv_c' };
+        },
+      },
+    }
+  );
+  const { url } = await rt.companionApi.start();
+  const headers = { Authorization: 'Bearer tok123', 'Content-Type': 'application/json' };
+
+  try {
+    const created = await (await fetch(`${url}/orders`, {
+      method: 'POST', headers, body: JSON.stringify({ prompt: 'Long task', source: 'app' }),
+    })).json();
+    const orderId = created.order.id;
+
+    const unauth = await fetch(`${url}/orders/${orderId}/cancel`, { method: 'POST' });
+    assert.equal(unauth.status, 401);
+    const missing = await fetch(`${url}/orders/nope/cancel`, { method: 'POST', headers, body: '{}' });
+    assert.equal(missing.status, 404);
+
+    // Wait briefly so the initial draft has been persisted before cancel.
+    await new Promise((r) => setTimeout(r, 25));
+
+    const cancelRes = await fetch(`${url}/orders/${orderId}/cancel`, { method: 'POST', headers, body: '{}' });
+    assert.equal(cancelRes.status, 200);
+    const cancelledOrder = (await cancelRes.json()).order;
+    assert.equal(cancelledOrder.status, 'cancelled');
+    assert.equal(cancelledOrder.messages.some((m) => m.role === 'assistant'), false);
+
+    releaseRunner();
+    for (let i = 0; i < 40 && !runnerFinished; i++) await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 30));
+    const after = (await (await fetch(`${url}/orders/${orderId}`, { headers })).json()).order;
+    assert.equal(after.status, 'cancelled');
+    assert.equal(after.messages.some((m) => m.role === 'assistant'), false);
+    assert.equal(after.steps.some((s) => /Late tool step/.test(s.label)), false);
+
+    // Cancelling a finished order is a no-op that returns it unchanged.
+    const again = await (await fetch(`${url}/orders/${orderId}/cancel`, { method: 'POST', headers, body: '{}' })).json();
+    assert.equal(again.order.status, 'cancelled');
+  } finally {
+    if (prevPailaHome === undefined) delete process.env.PAILA_HOME;
+    else process.env.PAILA_HOME = prevPailaHome;
+    await rt.telegramChannel.stop();
+    await rt.companionApi.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('provision-adb.mjs CLI accepts standalone --adb-tunnel-apk with --dry-run', async () => {
   const { stdout } = await execFileAsync(
     process.execPath,

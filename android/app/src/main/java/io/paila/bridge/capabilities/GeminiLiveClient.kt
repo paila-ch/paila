@@ -170,37 +170,45 @@ class GeminiLiveClient(
     }
 
     private fun runSession(auth: AuthMode, setupPayload: String) {
-        val wsUrl: String
-        val authHeaderName: String
-        val authHeaderValue: String
-        when (auth) {
-            is AuthMode.EphemeralToken -> {
-                wsUrl = auth.wsUrl.trim()
-                val tok = auth.token.trim()
-                if (tok.isEmpty()) {
-                    notifyClosedOnce(fallbackNeeded = true, reason = "Empty ephemeral token")
-                    return
-                }
-                activeSecret = tok
-                authHeaderName = "Authorization"
-                authHeaderValue = "Token $tok"
-            }
-            is AuthMode.RestrictedApiKey -> {
-                wsUrl = auth.wsUrl.trim()
-                val key = auth.apiKey.trim()
-                if (key.isEmpty()) {
-                    notifyClosedOnce(fallbackNeeded = true, reason = "Empty restricted key")
-                    return
-                }
-                activeSecret = key
-                authHeaderName = "x-goog-api-key"
-                authHeaderValue = key
-            }
-        }
-
         var fallbackNeeded = true
         var closeReason = "Connection closed"
         try {
+            val wsUrl: String
+            val authHeaderName: String
+            val authHeaderValue: String
+            when (auth) {
+                is AuthMode.EphemeralToken -> {
+                    wsUrl = auth.wsUrl.trim()
+                    val tok = auth.token.trim()
+                    if (tok.isEmpty()) {
+                        closeReason = "Empty ephemeral token"
+                        return
+                    }
+                    if (containsCrLf(tok)) {
+                        closeReason = "Invalid ephemeral token"
+                        return
+                    }
+                    activeSecret = tok
+                    authHeaderName = "Authorization"
+                    authHeaderValue = "Token $tok"
+                }
+                is AuthMode.RestrictedApiKey -> {
+                    wsUrl = auth.wsUrl.trim()
+                    val key = auth.apiKey.trim()
+                    if (key.isEmpty()) {
+                        closeReason = "Empty restricted key"
+                        return
+                    }
+                    if (containsCrLf(key)) {
+                        closeReason = "Invalid restricted key"
+                        return
+                    }
+                    activeSecret = key
+                    authHeaderName = "x-goog-api-key"
+                    authHeaderValue = key
+                }
+            }
+
             val uri = URI(wsUrl)
             val scheme = uri.scheme?.lowercase().orEmpty()
             val isTls = when (scheme) {
@@ -208,7 +216,7 @@ class GeminiLiveClient(
                 "ws", "http" -> false
                 else -> throw IllegalArgumentException("Unsupported WebSocket scheme")
             }
-            val host = uri.host?.takeIf { it.isNotBlank() }
+            val host = uri.host?.takeIf { it.isNotBlank() && !containsCrLf(it) }
                 ?: throw IllegalArgumentException("Missing WebSocket host")
             val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
             val pathAndQuery = buildString {
@@ -216,6 +224,9 @@ class GeminiLiveClient(
                 if (!uri.rawQuery.isNullOrEmpty()) {
                     append('?').append(uri.rawQuery)
                 }
+            }
+            if (containsCrLf(pathAndQuery)) {
+                throw IllegalArgumentException("Invalid WebSocket request target")
             }
 
             val sock = openSocket(host, port, isTls)
@@ -239,7 +250,7 @@ class GeminiLiveClient(
             closeReason = if (ready.get()) "Remote closed" else "Closed before setupComplete"
         } catch (e: Exception) {
             if (!closed.get()) {
-                fallbackNeeded = true
+                fallbackNeeded = !ready.get()
                 closeReason = scrubSecret(e.message ?: e.javaClass.simpleName)
             } else {
                 fallbackNeeded = false
@@ -257,6 +268,8 @@ class GeminiLiveClient(
             notifyClosedOnce(fallbackNeeded = if (closed.get()) false else fallbackNeeded, reason = closeReason)
         }
     }
+
+    private fun containsCrLf(value: String): Boolean = value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0
 
     private fun openSocket(host: String, port: Int, isTls: Boolean): Socket {
         val raw = Socket()

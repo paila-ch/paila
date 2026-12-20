@@ -202,7 +202,8 @@ class MainActivity : Activity() {
     private var voiceSuggestionsNote = ""
     private var inAppRecordingForReply = false
     private var voiceUploadInFlight = false
-    private var liveVoiceClient: GeminiLiveClient? = null
+    @Volatile private var liveVoiceClient: GeminiLiveClient? = null
+    private var liveVoiceConnecting = false
     /** Bumped on every start/stop so a token that arrives late never opens a session nobody wants. */
     private var liveVoiceGeneration = 0
     /** Brain order id -> Live 4 tool call id still waiting for its result. */
@@ -612,6 +613,9 @@ class MainActivity : Activity() {
             PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
             inAppRecordingForReply = false
         }
+        if (next != screen && (liveVoiceClient != null || liveVoiceConnecting)) {
+            stopDirectLiveSession()
+        }
         if (screen == Screen.SETTINGS && next != Screen.SETTINGS && !SherpaVoiceManager.isBusy()) {
             voiceSwitchStatus = ""
         }
@@ -760,11 +764,14 @@ class MainActivity : Activity() {
                 onStopSpeaking = { PailaBridgeService.activeMediaProvider?.stopSpeaking() },
                 onStopActiveOrder = {
                     val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id
+                        ?: selectedOrderDetail?.takeIf { isRunningOrderStatus(it.status) }?.id
                     if (!runningId.isNullOrBlank()) {
                         orderApiClient.cancelOrderAsync(runningId) { updated ->
                             if (isFinishing || isDestroyed) return@cancelOrderAsync
                             if (updated != null) {
                                 upsertCachedOrder(updated)
+                                if (selectedOrderDetail?.id == updated.id) selectedOrderDetail = updated
+                                if (pendingSubmittedOrderId == updated.id) pendingSubmittedOrderId = null
                                 showWhisper(tr("Abgebrochen.", "Stopped."))
                                 refreshCurrentScreen()
                             }
@@ -843,6 +850,9 @@ class MainActivity : Activity() {
             PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
             inAppRecordingForReply = false
         }
+        if ((snap.paused || approvalTakeover) && (liveVoiceClient != null || liveVoiceConnecting)) {
+            stopDirectLiveSession()
+        }
         val unpairedHint = if (cachedSetupStatus?.reachable == true && cachedSetupStatus?.telegramPaired == false) {
             tr("Noch nicht mit deinem Handy verbunden.", "Not connected to your phone yet.")
         } else {
@@ -861,6 +871,7 @@ class MainActivity : Activity() {
             isOrderBusy = isAnyOrderRunning(),
             voiceAvailable = isVoiceInputAvailable(),
             isRecordingFace = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && !inAppRecordingForReply,
+            isLiveVoiceActive = liveVoiceClient != null || liveVoiceConnecting,
             voiceUploadInFlight = voiceUploadInFlight,
             isSpeakingTts = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true,
             typeBoxExpanded = typeBoxExpanded,
@@ -2801,7 +2812,8 @@ class MainActivity : Activity() {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val headerChip = ui.chip("")
         val pinNoteBtn = ui.pill(tr("📌 Merken", "📌 Pin"), PillStyle.QUIET) {
-            val order = cachedOrders.firstOrNull { it.id == selectedOrderId }
+            val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
+                ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
             val text = order?.messages
                 ?.lastOrNull { it.role.equals("assistant", ignoreCase = true) && it.text.isNotBlank() }
                 ?.text?.trim()
@@ -2809,7 +2821,7 @@ class MainActivity : Activity() {
                 ?: order?.summary?.trim().orEmpty()
             if (text.isNotBlank()) {
                 val current = PailaTheme.pinnedNote(this@MainActivity)
-                if (current == text.take(500)) {
+                if (current == text.take(500).trim()) {
                     PailaTheme.setPinnedNote(this@MainActivity, "")
                     showWhisper(tr("Notiz entfernt.", "Note unpinned."))
                 } else {
@@ -2876,12 +2888,16 @@ class MainActivity : Activity() {
             ui.text("⏳", 16f, palette.accent, bold = true)
         }
         val onStopOrder: () -> Unit = {
-            val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id ?: selectedOrderId
+            val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id
+                ?: selectedOrderDetail?.takeIf { isRunningOrderStatus(it.status) }?.id
+                ?: selectedOrderId
             if (!runningId.isNullOrBlank()) {
                 orderApiClient.cancelOrderAsync(runningId) { updated ->
                     if (isFinishing || isDestroyed) return@cancelOrderAsync
                     if (updated != null) {
                         upsertCachedOrder(updated)
+                        if (selectedOrderDetail?.id == updated.id) selectedOrderDetail = updated
+                        if (pendingSubmittedOrderId == updated.id) pendingSubmittedOrderId = null
                         showWhisper(tr("Abgebrochen.", "Stopped."))
                         refreshCurrentScreen()
                     }
@@ -3725,6 +3741,10 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION")
     private fun launchVoiceOrder() {
+        if (liveVoiceClient != null || liveVoiceConnecting) {
+            toggleInAppVoiceRecording(forReply = false)
+            return
+        }
         if (PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
             toggleInAppVoiceRecording(forReply = false)
             return
@@ -3758,8 +3778,7 @@ class MainActivity : Activity() {
             showWhisper(tr("Sprachnachricht wird noch gesendet…", "Voice message is still sending…"))
             return
         }
-        if (liveVoiceClient != null) {
-            stopDirectLiveAudio()
+        if (liveVoiceClient != null || liveVoiceConnecting) {
             stopDirectLiveSession()
             showWhisper(tr("Gespräch beendet.", "Voice session ended."))
             refreshCurrentScreen()
@@ -3853,12 +3872,27 @@ class MainActivity : Activity() {
             return
         }
         inAppRecordingForReply = forReply
-        showWhisper(tr("Verbinde mit Gemini Live…", "Connecting to Gemini Live…"))
+        if (forReply) {
+            if (!media.startInteractiveRecording()) {
+                inAppRecordingForReply = false
+                showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+                return
+            }
+            showWhisper(tr("🔴 Aufnahme läuft — nochmal tippen zum Senden.", "🔴 Recording — tap again to send."))
+            refreshCurrentScreen()
+            return
+        }
+        showWhisper(tr("Einen Moment…", "One moment…"))
         refreshCurrentScreen()
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
-                    startDirectLiveAudio()
+                    if (!startDirectLiveAudio()) {
+                        stopDirectLiveSession()
+                        showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+                        refreshCurrentScreen()
+                        return
+                    }
                     showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
                     refreshCurrentScreen()
                 }
@@ -3885,6 +3919,7 @@ class MainActivity : Activity() {
                 stopDirectLiveAudio()
                 if (!media.startInteractiveRecording()) {
                     showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+                    refreshCurrentScreen()
                     return@startDirectLiveSession
                 }
                 showWhisper(tr("🔴 Aufnahme läuft — nochmal tippen zum Senden.", "🔴 Recording — tap again to send."))
@@ -3904,6 +3939,8 @@ class MainActivity : Activity() {
     ) {
         stopDirectLiveSession()
         val generation = liveVoiceGeneration
+        liveVoiceConnecting = true
+        refreshCurrentScreen()
         val profileName = if (PailaTheme.uiProfile(this) == UiProfile.SIMPLE) "simple" else "standard"
         val lang = if (locale == UiLocale.DE) "de" else "en"
         val voice = SherpaVoiceManager.effectiveVoiceId(this)
@@ -3913,6 +3950,7 @@ class MainActivity : Activity() {
             sherpaVoice = voice
         ) { token ->
             if (isFinishing || isDestroyed || generation != liveVoiceGeneration) return@requestLiveTokenAsync
+            liveVoiceConnecting = false
             if (token == null) {
                 onFallbackNeeded("token_unavailable")
                 return@requestLiveTokenAsync
@@ -3920,33 +3958,58 @@ class MainActivity : Activity() {
             var clientRef: GeminiLiveClient? = null
             val client = GeminiLiveClient(object : GeminiLiveClient.Listener {
                 override fun onReady() {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onReady() }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onReady()
+                        }
+                    }
                 }
                 override fun onInputTranscript(delta: String) {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onInputTranscript(delta) }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onInputTranscript(delta)
+                        }
+                    }
                 }
                 override fun onOutputTranscript(delta: String) {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onOutputTranscript(delta) }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onOutputTranscript(delta)
+                        }
+                    }
                 }
                 override fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
-                    listener.onAudioChunk(pcmBytes, sampleRateHz)
+                    // Runs on the socket thread: drop late chunks so a closed session can't reopen an AudioTrack.
+                    val active = liveVoiceClient
+                    if (active != null && active === clientRef && active.isReady()) {
+                        listener.onAudioChunk(pcmBytes, sampleRateHz)
+                    }
                 }
                 override fun onHandOffToBrain(request: HandOffRequest) {
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
                             handleLiveBrainHandoff(request, clientRef)
                             listener.onHandOffToBrain(request)
                         }
                     }
                 }
                 override fun onInterrupted() {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onInterrupted() }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onInterrupted()
+                        }
+                    }
                 }
                 override fun onTurnComplete() {
-                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onTurnComplete() }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onTurnComplete()
+                        }
+                    }
                 }
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
                     runOnUiThread {
+                        if (generation != liveVoiceGeneration) return@runOnUiThread
                         if (liveVoiceClient === clientRef) liveVoiceClient = null
                         if (!isFinishing && !isDestroyed) {
                             listener.onClosed(fallbackNeeded, reason)
@@ -3965,16 +4028,18 @@ class MainActivity : Activity() {
                 includeBrainHandoff = true,
                 customToolDeclaration = token.toolJson
             )
+            refreshCurrentScreen()
         }
     }
 
     @Volatile
     private var liveAudioActive = false
-    private var liveAudioRecord: android.media.AudioRecord? = null
+    @Volatile private var liveAudioRecord: android.media.AudioRecord? = null
+    private val liveAudioLock = Any()
     private var liveAudioTrack: android.media.AudioTrack? = null
     private var liveAudioTrackRate = 0
 
-    private fun startDirectLiveAudio() {
+    private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveAudio()
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
@@ -3992,73 +4057,105 @@ class MainActivity : Activity() {
             )
         } catch (_: Exception) {
             null
-        } ?: return
+        } ?: return false
         if (recorder.state != android.media.AudioRecord.STATE_INITIALIZED) {
             recorder.release()
-            return
+            return false
+        }
+        try {
+            recorder.startRecording()
+        } catch (_: Exception) {
+            recorder.release()
+            return false
         }
         liveAudioRecord = recorder
         liveAudioActive = true
-        recorder.startRecording()
         Thread({
             val buf = ByteArray(3200)
-            while (liveAudioActive) {
-                val read = recorder.read(buf, 0, buf.size)
-                if (read > 0) {
-                    val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                    liveVoiceClient?.sendAudioPcm(chunk, rate)
+            try {
+                while (liveAudioActive && liveAudioRecord === recorder) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read < 0) break // ERROR_* (e.g. dead object): don't spin
+                    if (read > 0) {
+                        val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        liveVoiceClient?.sendAudioPcm(chunk, rate)
+                    }
                 }
+            } finally {
+                // Only this thread releases, so read() never races a release() from the UI thread.
+                try { recorder.stop() } catch (_: Exception) {}
+                recorder.release()
             }
         }, "paila-live-mic").start()
+        return true
     }
 
-    @Synchronized
     private fun playDirectLiveAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
         if (pcmBytes.isEmpty()) return
-        val rate = if (sampleRateHz > 0) sampleRateHz else 24000
-        var track = liveAudioTrack
-        if (track == null || liveAudioTrackRate != rate) {
-            try { track?.stop(); track?.release() } catch (_: Exception) {}
-            val minBuf = android.media.AudioTrack.getMinBufferSize(
-                rate,
-                android.media.AudioFormat.CHANNEL_OUT_MONO,
-                android.media.AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(rate / 5)
-            track = android.media.AudioTrack.Builder()
-                .setAudioAttributes(
-                    android.media.AudioAttributes.Builder()
-                        .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+        synchronized(liveAudioLock) {
+            if (liveVoiceClient?.isReady() != true) return
+            val rate = if (sampleRateHz > 0) sampleRateHz else 24000
+            var track = liveAudioTrack
+            if (track == null || liveAudioTrackRate != rate) {
+                try { track?.stop(); track?.release() } catch (_: Exception) {}
+                liveAudioTrack = null
+                liveAudioTrackRate = 0
+                val minBuf = android.media.AudioTrack.getMinBufferSize(
+                    rate,
+                    android.media.AudioFormat.CHANNEL_OUT_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(rate / 5)
+                track = try {
+                    android.media.AudioTrack.Builder()
+                        .setAudioAttributes(
+                            android.media.AudioAttributes.Builder()
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            android.media.AudioFormat.Builder()
+                                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                                .setSampleRate(rate)
+                                .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(minBuf)
+                        .setTransferMode(android.media.AudioTrack.MODE_STREAM)
                         .build()
-                )
-                .setAudioFormat(
-                    android.media.AudioFormat.Builder()
-                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(rate)
-                        .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(minBuf)
-                .setTransferMode(android.media.AudioTrack.MODE_STREAM)
-                .build()
-            track.play()
-            liveAudioTrack = track
-            liveAudioTrackRate = rate
+                } catch (_: Exception) {
+                    null
+                } ?: return
+                if (track.state != android.media.AudioTrack.STATE_INITIALIZED) {
+                    try { track.release() } catch (_: Exception) {}
+                    return
+                }
+                try {
+                    track.play()
+                } catch (_: Exception) {
+                    try { track.release() } catch (_: Exception) {}
+                    return
+                }
+                liveAudioTrack = track
+                liveAudioTrackRate = rate
+            }
+            try { track.write(pcmBytes, 0, pcmBytes.size) } catch (_: Exception) {}
         }
-        try { track.write(pcmBytes, 0, pcmBytes.size) } catch (_: Exception) {}
     }
 
-    @Synchronized
     private fun stopDirectLivePlayback() {
-        try { liveAudioTrack?.pause(); liveAudioTrack?.flush(); liveAudioTrack?.play() } catch (_: Exception) {}
+        synchronized(liveAudioLock) {
+            try { liveAudioTrack?.pause(); liveAudioTrack?.flush(); liveAudioTrack?.play() } catch (_: Exception) {}
+        }
     }
 
     private fun stopDirectLiveAudio() {
         liveAudioActive = false
         val rec = liveAudioRecord
         liveAudioRecord = null
-        try { rec?.stop(); rec?.release() } catch (_: Exception) {}
-        synchronized(this) {
+        // stop() unblocks a pending read(); the mic thread releases the recorder.
+        try { rec?.stop() } catch (_: Exception) {}
+        synchronized(liveAudioLock) {
             val trk = liveAudioTrack
             liveAudioTrack = null
             liveAudioTrackRate = 0
@@ -4067,12 +4164,13 @@ class MainActivity : Activity() {
     }
 
     internal fun stopDirectLiveSession() {
-        stopDirectLiveAudio()
         liveVoiceGeneration++
+        liveVoiceConnecting = false
         liveHandoffCalls.clear()
         val current = liveVoiceClient
         liveVoiceClient = null
         current?.close()
+        stopDirectLiveAudio()
     }
 
     /** Answers pending `hand_off_to_brain` calls once their Brain order finished; Gemini waits for this reply. */
@@ -4093,9 +4191,10 @@ class MainActivity : Activity() {
     }
 
     private fun handleLiveBrainHandoff(req: HandOffRequest, client: GeminiLiveClient?) {
+        if (client == null || client !== liveVoiceClient) return
         val isGerman = locale == UiLocale.DE
         val announcement = GeminiLiveProtocol.calmHandoffAnnouncement(isGerman)
-        val rate = if (PailaTheme.uiProfile(this) == UiProfile.SIMPLE) 0.7f else 1.0f
+        val rate = PailaTheme.ttsRate(this)
         PailaBridgeService.activeMediaProvider?.speak(
             text = announcement,
             locale = javaLocale(),
@@ -4103,18 +4202,20 @@ class MainActivity : Activity() {
             flush = true
         )
         showWhisper(announcement)
-        orderApiClient.createOrderAsync(req.request, "voice") { created ->
+        // "app", not "voice": this is plain text, and Gemini speaks the result from the tool response,
+        // so the Brain must neither ask for a [TRANSCRIPT] line nor speak the reply a second time.
+        orderApiClient.createOrderAsync(req.request, "app") { created ->
             if (isFinishing || isDestroyed) return@createOrderAsync
             if (created == null) {
                 brainReachable = false
                 val offlineNotice = GeminiLiveProtocol.calmOfflineNotice(isGerman)
-                client?.sendToolResponse(req.callId, offlineNotice, ok = false)
+                client.sendToolResponse(req.callId, offlineNotice, ok = false)
                 showWhisper(offlineNotice)
                 refreshCurrentScreen()
                 return@createOrderAsync
             }
             brainReachable = true
-            if (client != null && client === liveVoiceClient) liveHandoffCalls[created.id] = req.callId
+            if (client === liveVoiceClient) liveHandoffCalls[created.id] = req.callId
             pendingSubmittedOrderId = created.id
             upsertCachedOrder(created)
             selectedOrderId = created.id

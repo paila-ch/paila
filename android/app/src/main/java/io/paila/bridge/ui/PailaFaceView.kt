@@ -42,6 +42,7 @@ data class FaceSnapshot(
     val isOrderBusy: Boolean,
     val voiceAvailable: Boolean,
     val isRecordingFace: Boolean,
+    val isLiveVoiceActive: Boolean = false,
     val voiceUploadInFlight: Boolean,
     val isSpeakingTts: Boolean,
     val typeBoxExpanded: Boolean,
@@ -312,7 +313,8 @@ object PailaFaceView {
             callbacks.onRenderAttachments(faceAttachmentsRow, faceAttachmentsScroll)
             sendOrderButton.isEnabled = !snap.isOrderBusy
             sendOrderButton.alpha = if (snap.isOrderBusy) 0.4f else 1f
-            val talkVisible = snap.voiceAvailable || snap.isRecordingFace
+            val talkActive = snap.isRecordingFace || snap.isLiveVoiceActive
+            val talkVisible = snap.voiceAvailable || talkActive
             talkButton.visibility = if (talkVisible) View.VISIBLE else View.GONE
             (typeToggleButton.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 val expectedMargin = if (talkVisible) ui.dp(10) else 0
@@ -322,12 +324,15 @@ object PailaFaceView {
                 }
             }
             talkButton.update(
-                if (snap.isRecordingFace) tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
-                else tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
+                when {
+                    snap.isLiveVoiceActive -> tr(locale, "⏹  Gespräch beenden", "⏹  End voice session")
+                    snap.isRecordingFace -> tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
+                    else -> tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
+                }
             )
-            if (talkButton.tag != snap.isRecordingFace) {
-                talkButton.tag = snap.isRecordingFace
-                ui.stylePill(talkButton, if (snap.isRecordingFace) PillStyle.ACCENT else PillStyle.PRIMARY)
+            if (talkButton.tag != talkActive) {
+                talkButton.tag = talkActive
+                ui.stylePill(talkButton, if (talkActive) PillStyle.ACCENT else PillStyle.PRIMARY)
             }
 
             if (approvalTakeover) {
@@ -357,7 +362,7 @@ object PailaFaceView {
                 ui.setPillEnabled(
                     talkButton,
                     (!snap.paused && !snap.voiceUploadInFlight && (snap.state != CompanionState.OFFLINE || (snap.brainReachable && !snap.internetReachable))) ||
-                        snap.isRecordingFace
+                        talkActive
                 )
 
                 callbacks.onRenderToday(todayList, allLink)
@@ -592,7 +597,7 @@ object PailaFaceView {
         val isWideLandscape =
             context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
                 context.resources.configuration.screenWidthDp >= 720
-        if (isWideLandscape) {
+        val wideContentRow: LinearLayout? = if (isWideLandscape) {
             // Balanced 2-column bedside layout: info on the left (clock + halo + note + upcoming),
             // actions on the right (talk, replay, pinned actions, type, recent conversations).
             column.removeView(hero)
@@ -619,8 +624,10 @@ object PailaFaceView {
                 )
             }
             column.addView(contentRow)
+            contentRow
         } else {
             column.addView(simpleControls)
+            null
         }
 
         return {
@@ -632,8 +639,12 @@ object PailaFaceView {
 
             val approvalTakeover = !snap.paused && (snap.pendingApprovals.isNotEmpty() || snap.pendingProposals.isNotEmpty())
             approvalsContainer.visibility = if (approvalTakeover) View.VISIBLE else View.GONE
-            hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
-            simpleControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            if (wideContentRow != null) {
+                wideContentRow.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            } else {
+                hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+                simpleControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
+            }
 
             callbacks.onRenderAttachments(attachmentsRow, attachmentsScroll)
             sendOrderButton.isEnabled = !snap.isOrderBusy
@@ -662,20 +673,24 @@ object PailaFaceView {
                 stopOrderBtn.visibility = if (snap.isOrderBusy) View.VISIBLE else View.GONE
                 resumeButton.visibility = if (snap.paused) View.VISIBLE else View.GONE
 
-                val talkVisible = snap.voiceAvailable || snap.isRecordingFace
+                val talkActive = snap.isRecordingFace || snap.isLiveVoiceActive
+                val talkVisible = snap.voiceAvailable || talkActive
                 talkButton.visibility = if (talkVisible) View.VISIBLE else View.GONE
                 talkButton.update(
-                    if (snap.isRecordingFace) tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
-                    else tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
+                    when {
+                        snap.isLiveVoiceActive -> tr(locale, "⏹  Gespräch beenden", "⏹  End voice session")
+                        snap.isRecordingFace -> tr(locale, "⏹  Aufnahme senden", "⏹  Send recording")
+                        else -> tr(locale, "🎤  Sprich mit mir", "🎤  Talk to me")
+                    }
                 )
-                if (talkButton.tag != snap.isRecordingFace) {
-                    talkButton.tag = snap.isRecordingFace
-                    ui.stylePill(talkButton, if (snap.isRecordingFace) PillStyle.ACCENT else PillStyle.PRIMARY)
+                if (talkButton.tag != talkActive) {
+                    talkButton.tag = talkActive
+                    ui.stylePill(talkButton, if (talkActive) PillStyle.ACCENT else PillStyle.PRIMARY)
                 }
                 ui.setPillEnabled(
                     talkButton,
                     (!snap.paused && !snap.voiceUploadInFlight && (snap.state != CompanionState.OFFLINE || (snap.brainReachable && !snap.internetReachable))) ||
-                        snap.isRecordingFace
+                        talkActive
                 )
 
                 typeCard.visibility = if (snap.typeBoxExpanded) View.VISIBLE else View.GONE

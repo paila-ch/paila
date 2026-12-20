@@ -44,4 +44,6 @@ The APK/repo **never** contains a hardcoded Gemini API key.
 ## Implementation Status (2026-12-20)
 - **Brain:** `POST /voice/live/token` mints a single-use token; every failure returns `fallback: "proxy"`. On the proxy, `/voice/live?handoff=1` declares the tool and clients answer it with `{ "type": "tool_response", "callId", "result", "ok" }`.
 - **Android:** `GeminiLiveClient` (raw WebSocket instead of OkHttp, no new dependency) plus `MainActivity.startDirectLiveSession`. When the order finishes, its summary is returned to the session as the tool response.
-- **Open:** no screen starts a direct session yet; microphone streaming, `AudioTrack` playback and the caregiver-entered key are not implemented.
+- **Android Talk button (in-app STT mode):** opens the direct session, streams 16 kHz PCM from `AudioRecord` and plays model audio via `AudioTrack`; a second tap ends it. Without a token or before `setupComplete` it falls back to the old record-and-upload flow. Handoff orders are created with source `app`, so the Brain neither asks for a transcript nor speaks the result itself. Gemini speaks it from the tool response.
+- **Stop:** `POST /orders/:id/cancel` marks a running order `cancelled`; the agy turn is not killed, but when it finishes, its reply is dropped and the status stays `cancelled`.
+- **Open:** caregiver-entered restricted key.

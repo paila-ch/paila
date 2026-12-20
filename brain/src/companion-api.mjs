@@ -333,13 +333,12 @@ export class CompanionApiServer {
         return sendJson(res, 500, { ok: false, error: 'Order store unavailable' });
       }
       const orderId = this.#decodeParam(orderCancelMatch[1]);
-      let order;
-      try {
-        order = this.#orderStore.getOrder(orderId);
-      } catch {
-        return sendJson(res, 404, { ok: false, error: `Order not found: ${orderId}` });
+      let order = this.#orderStore.getOrder(orderId); // null when unknown
+      if (!order) {
+        return sendJson(res, 404, { ok: false, error: 'Order not found' });
       }
       if (order.status === 'running' || order.status === 'waiting_approval' || order.status === 'pending') {
+        this.#orderStore.finalizeDraftMessage(orderId, '');
         this.#orderStore.addStep(orderId, { label: 'Cancelled by user', ok: false });
         order = this.#orderStore.updateOrder(orderId, {
           status: 'cancelled',

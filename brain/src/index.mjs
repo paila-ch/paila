@@ -210,6 +210,10 @@ export function createBrainRuntime(
           clearTimeout(draftTimer);
           draftTimer = null;
         }
+        if (turnClosed || orderStore.getOrder(orderId)?.status === 'cancelled') {
+          pendingDraftText = '';
+          return;
+        }
         const raw = pendingDraftText;
         if (!raw.trim()) return;
         pendingDraftText = '';
@@ -228,6 +232,7 @@ export function createBrainRuntime(
       const onProgress = (event) => {
         // A killed runner may still drain buffered output after the turn was finalized.
         if (turnClosed || !event || typeof event !== 'object') return;
+        if (orderStore.getOrder(orderId)?.status === 'cancelled') return;
         if (event.type === 'step' && typeof event.label === 'string') {
           const label = event.label.trim();
           if (label && label !== lastStepLabel) {
@@ -313,6 +318,10 @@ export function createBrainRuntime(
         }
       }
 
+      // POST /orders/:id/cancel only flags the order; keep that verdict and stay silent.
+      if (orderStore.getOrder(orderId)?.status === 'cancelled') {
+        return orderStore.finalizeDraftMessage(orderId, ''); // drop any half-streamed draft
+      }
       const rawReplyText = String(res.text || res.summary || res.error || '').trim();
       const parsedReply = applyTranscriptIfFound(rawReplyText);
       const replyText = String(parsedReply.body || '').trim() || parsedReply.transcript || rawReplyText;
