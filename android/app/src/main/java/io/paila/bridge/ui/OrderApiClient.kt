@@ -93,6 +93,13 @@ data class VoiceSuggestionsResult(
     val error: String = ""
 )
 
+data class RemoteUiProfile(
+    val profile: UiProfile,
+    val theme: String,
+    val pinnedActions: List<PinnedAction>,
+    val updatedAt: Long
+)
+
 /**
  * Lightweight dependency-free HTTP client for the local PAILA Brain Companion API (127.0.0.1:8780).
  */
@@ -329,6 +336,82 @@ class OrderApiClient(
 
     fun decideProposalAsync(id: String, approve: Boolean, callback: (ProposalDecisionResult) -> Unit) {
         runAsync({ decideProposal(id, approve) }, callback)
+    }
+
+    /** Returns null cleanly on 404/network/parse error so older brains never break. */
+    fun getUiProfile(): RemoteUiProfile? {
+        val res = request("GET", "/ui-profile") ?: return null
+        if (res.code !in 200..299) return null
+        return parseUiProfileResponse(res.body)
+    }
+
+    fun updateUiProfile(
+        profile: String? = null,
+        theme: String? = null,
+        pinnedActions: List<PinnedAction>? = null
+    ): RemoteUiProfile? {
+        val body = JSONObject()
+        if (profile != null) body.put("profile", profile)
+        if (theme != null) body.put("theme", theme)
+        if (pinnedActions != null) {
+            val arr = JSONArray()
+            PailaHumanFormatter.sanitizePinnedActions(pinnedActions).forEach { a ->
+                arr.put(JSONObject().put("label", a.label).put("prompt", a.prompt))
+            }
+            body.put("pinnedActions", arr)
+        }
+        if (body.length() == 0) return null
+        val res = request("POST", "/ui-profile", body) ?: return null
+        if (res.code !in 200..299) return null
+        return parseUiProfileResponse(res.body)
+    }
+
+    fun getUiProfileAsync(callback: (RemoteUiProfile?) -> Unit) {
+        runAsync({ getUiProfile() }, callback)
+    }
+
+    fun updateUiProfileAsync(
+        profile: String? = null,
+        theme: String? = null,
+        pinnedActions: List<PinnedAction>? = null,
+        callback: (RemoteUiProfile?) -> Unit = {}
+    ) {
+        runAsync({ updateUiProfile(profile, theme, pinnedActions) }, callback)
+    }
+
+    private fun parseUiProfileResponse(rawBody: String): RemoteUiProfile? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val root = JSONObject(trimmed)
+            if (!root.optBoolean("ok", true)) return null
+            val nested = root.optJSONObject("uiProfile")
+            val obj = nested ?: root
+            if (nested == null && !obj.has("profile") && !obj.has("theme") && !obj.has("updatedAt")) {
+                return null
+            }
+            val profile = PailaHumanFormatter.normalizeUiProfile(optCleanString(obj, "profile"))
+            val theme = PailaHumanFormatter.normalizeThemePreference(optCleanString(obj, "theme"))
+            val arr = obj.optJSONArray("pinnedActions")
+            val rawActions = if (arr != null) {
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        add(PinnedAction(optCleanString(item, "label"), optCleanString(item, "prompt")))
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            RemoteUiProfile(
+                profile = profile,
+                theme = theme,
+                pinnedActions = PailaHumanFormatter.sanitizePinnedActions(rawActions),
+                updatedAt = obj.optLong("updatedAt", 0L).coerceAtLeast(0L)
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun getOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {

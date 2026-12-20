@@ -25,6 +25,7 @@ import { GoogleAccountManager } from './google-account.mjs';
 import { PailaDevOpsService } from './devops-service.mjs';
 import { PailaSkillManager } from './skill-manager.mjs';
 import { VoiceAdvisor } from './voice-advisor.mjs';
+import { UiProfileStore } from './ui-profile-store.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -122,6 +123,7 @@ export function createBrainRuntime(
 
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
+  const uiProfileStore = new UiProfileStore({ stateDir: cfg.stateDir }).load();
   const deviceLocale = detectDeviceLocale();
   const proposalLang = deviceLocale.toLowerCase().startsWith('de') ? 'de' : 'en';
   const runner = agyRunner ?? new AgyRunner(cfg.agy);
@@ -604,6 +606,20 @@ export function createBrainRuntime(
     onSupport: ({ note, channel }) => requestHubSupport({ note, channel }),
     onHelperProposal: (payload) => handleHelperProposal(payload),
     onProposalDecision: (payload) => decideHelperProposal({ ...payload, asyncExecution: true }),
+    onUiProfile: ({ action, profile, theme }) => {
+      if (action === 'get') {
+        return { ok: true, uiProfile: uiProfileStore.getProfile() };
+      }
+      try {
+        const updated = uiProfileStore.update({
+          ...(profile !== undefined ? { profile } : {}),
+          ...(theme !== undefined ? { theme } : {}),
+        });
+        return { ok: true, uiProfile: updated };
+      } catch (err) {
+        return { ok: false, error: err instanceof TypeError ? err.message : 'Could not save UI profile' };
+      }
+    },
   });
 
   const lanSetupServer = new LanSetupServer({
@@ -679,6 +695,7 @@ export function createBrainRuntime(
     bridgeToken: cfg.bridgeToken,
     orderStore,
     proposalStore,
+    uiProfileStore,
     agyRunner: runner,
     httpRunner: httpAgent,
     runnerBackend,
@@ -708,6 +725,7 @@ export function createBrainRuntime(
     heartbeat,
     orderStore,
     proposalStore,
+    uiProfileStore,
     agyRunner: runner,
     httpRunner: httpAgent,
     telegramChannel,

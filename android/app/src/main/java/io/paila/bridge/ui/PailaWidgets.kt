@@ -22,9 +22,9 @@ enum class PillStyle { PRIMARY, ACCENT, SECONDARY, QUIET }
 class PailaWidgets(private val context: Context, val palette: PailaPalette) {
 
     private val density = context.resources.displayMetrics.density
-    private val strokePx = dp(if (palette.animate) 1 else 2)
-    /** Larger typography across the companion UI, with extra legibility in Paper / E-Ink mode. */
-    private val fontScale = if (palette.animate) 1.15f else 1.35f
+    private val strokePx = dp(palette.borderWidthDp)
+    /** Larger typography across the companion UI, controlled explicitly per palette. */
+    private val fontScale = palette.fontScale
 
     fun dp(value: Int): Int = if (value <= 0) 0 else (value * density + 0.5f).toInt().coerceAtLeast(1)
 
@@ -57,7 +57,7 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
 
     /** Full-width warning strip inside a card. */
     fun banner(value: CharSequence, color: Int = palette.amber): TextView = text(value, 14f, color, bold = true).apply {
-        val fill = if (palette.animate) PailaTheme.withAlpha(color, 0.12f) else palette.card
+        val fill = if (!palette.isEInk) PailaTheme.withAlpha(color, 0.12f) else palette.card
         background = PailaTheme.roundedBox(fill, color, strokePx, dp(12).toFloat())
         setPadding(dp(12), dp(10), dp(12), dp(10))
         layoutParams = blockParams(bottomMarginDp = 12)
@@ -68,7 +68,7 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
             text = label
             isAllCaps = false
             stateListAnimator = null
-            val minH = dp(if (palette.animate) 56 else 64)
+            val minH = dp(palette.minButtonHeightDp)
             minHeight = minH
             minimumHeight = minH
             gravity = Gravity.CENTER
@@ -115,7 +115,11 @@ class PailaWidgets(private val context: Context, val palette: PailaPalette) {
             pill(label, if (value == selected) PillStyle.ACCENT else PillStyle.SECONDARY) {
                 if (value != selected) onSelect(value)
             }.apply {
-                val maxChoiceSp = if (palette.animate) 16 else 19
+                val maxChoiceSp = when {
+                    palette.isEInk -> 19
+                    palette.fontScale >= 1.24f -> 17
+                    else -> 16
+                }
                 minWidth = 0
                 minimumWidth = 0
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, maxChoiceSp.toFloat())

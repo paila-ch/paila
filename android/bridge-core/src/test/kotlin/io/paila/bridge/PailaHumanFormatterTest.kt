@@ -6,7 +6,9 @@ import io.paila.bridge.policy.PolicyDecision
 import io.paila.bridge.policy.PolicyGate
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.PailaHumanFormatter
+import io.paila.bridge.ui.PinnedAction
 import io.paila.bridge.ui.UiLocale
+import io.paila.bridge.ui.UiProfile
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -462,5 +464,75 @@ class PailaHumanFormatterTest {
                 UiLocale.DE
             )
         )
+    }
+
+    @Test
+    fun resolveThemeModeKeepsEInkLockedToPaperAndUsesScheduleAndLuxOnPhones() {
+        // E-Ink stays locked to paper in auto regardless of hour or ambient lux.
+        assertEquals("paper", PailaHumanFormatter.resolveThemeMode("auto", "ONYX", "BOOX", "Palma", hourOfDay = 23, ambientLux = 0f))
+        assertEquals("paper", PailaHumanFormatter.resolveThemeMode("auto", "Rakuten", "Kobo", "Libra", hourOfDay = 12, ambientLux = 300f))
+        assertEquals("paper", PailaHumanFormatter.resolveThemeMode(null, "reMarkable", "reMarkable", "Paper Pro", hourOfDay = 2, ambientLux = null))
+
+        // Explicit skins always override auto, even on E-Ink or during opposite hours.
+        assertEquals("night", PailaHumanFormatter.resolveThemeMode("night", "samsung", "samsung", "SM-G975F", hourOfDay = 13, ambientLux = 500f))
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("warm_day", "samsung", "samsung", "SM-G975F", hourOfDay = 23, ambientLux = 0f))
+        assertEquals("amber_night", PailaHumanFormatter.resolveThemeMode("amber_night", "samsung", "samsung", "SM-G975F", hourOfDay = 12, ambientLux = 800f))
+        assertEquals("paper", PailaHumanFormatter.resolveThemeMode("paper", "samsung", "samsung", "SM-G975F", hourOfDay = 22, ambientLux = 1f))
+
+        // Non-E-Ink auto: 07:00-20:59 with bright/null lux -> warm_day; < 8 lux or 21:00-06:59 -> amber_night.
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 7, ambientLux = null))
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 20, ambientLux = 8.0f))
+        assertEquals("amber_night", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 14, ambientLux = 7.9f))
+        assertEquals("amber_night", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 14, ambientLux = 0f))
+        assertEquals("amber_night", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 21, ambientLux = 250f))
+        assertEquals("amber_night", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 6, ambientLux = null))
+
+        // Negative or non-finite lux readings are ignored rather than forcing night mode.
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 14, ambientLux = -5f))
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("auto", "samsung", "samsung", "SM-G975F", hourOfDay = 14, ambientLux = Float.NaN))
+        assertEquals("warm_day", PailaHumanFormatter.resolveThemeMode("unknown_skin", "samsung", "samsung", "SM-G975F", hourOfDay = 14, ambientLux = null))
+    }
+
+    @Test
+    fun normalizeUiProfileAndSanitizePinnedActions() {
+        assertEquals(UiProfile.SIMPLE, PailaHumanFormatter.normalizeUiProfile("simple"))
+        assertEquals(UiProfile.SIMPLE, PailaHumanFormatter.normalizeUiProfile("  SIMPLE "))
+        assertEquals(UiProfile.STANDARD, PailaHumanFormatter.normalizeUiProfile("standard"))
+        assertEquals(UiProfile.STANDARD, PailaHumanFormatter.normalizeUiProfile("invalid"))
+        assertEquals(UiProfile.STANDARD, PailaHumanFormatter.normalizeUiProfile(null))
+
+        val sanitized = PailaHumanFormatter.sanitizePinnedActions(
+            listOf(
+                PinnedAction("  \u202E", "ignored because blank label"),
+                PinnedAction("Wetter\nheute\u202E", "Wie wird das Wetter\t\u0007 heute in Bern?"),
+                PinnedAction("A".repeat(40), "B".repeat(300)),
+                PinnedAction("Termine", "Was steht heute im Kalender?"),
+                PinnedAction("Vierte Aktion", "Should be dropped by max-3 cap")
+            )
+        )
+        assertEquals(3, sanitized.size)
+        assertEquals("Wetter heute", sanitized[0].label)
+        assertEquals("Wie wird das Wetter heute in Bern?", sanitized[0].prompt)
+        assertEquals(PailaHumanFormatter.MAX_PINNED_LABEL_CHARS, sanitized[1].label.length)
+        assertEquals(PailaHumanFormatter.MAX_PINNED_PROMPT_CHARS, sanitized[1].prompt.length)
+        assertEquals("Termine", sanitized[2].label)
+
+        // An emoji split by the length cap is dropped instead of leaving a broken glyph.
+        val cutEmoji = PailaHumanFormatter.sanitizePinnedActions(listOf(PinnedAction("A".repeat(27) + "\uD83D\uDCDE", "Ruf an")))
+        assertEquals("A".repeat(27), cutEmoji[0].label)
+
+        val roundTrip = PailaHumanFormatter.parsePinnedActionsJson(PailaHumanFormatter.serializePinnedActionsJson(sanitized))
+        assertEquals(sanitized, roundTrip)
+        assertEquals(emptyList<PinnedAction>(), PailaHumanFormatter.parsePinnedActionsJson("{not-an-array"))
+
+        // Turkish locale must not break ASCII wire-value lowercasing ('I' -> dotless 'ı').
+        val prevLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("tr", "TR"))
+            assertEquals(UiProfile.SIMPLE, PailaHumanFormatter.normalizeUiProfile("SIMPLE"))
+            assertEquals("night", PailaHumanFormatter.normalizeThemePreference("NIGHT"))
+        } finally {
+            java.util.Locale.setDefault(prevLocale)
+        }
     }
 }

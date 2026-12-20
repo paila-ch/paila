@@ -1,6 +1,8 @@
 package io.paila.bridge.ui
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 
 /** UI language of PAILA's on-phone companion face. */
 enum class UiLocale {
@@ -13,6 +15,20 @@ enum class UiLocale {
             if (language?.trim()?.lowercase()?.startsWith("de") == true) DE else EN
     }
 }
+
+/** Companion Face layout profile: full hub ([STANDARD]) vs calm senior/docked face ([SIMPLE]). */
+enum class UiProfile(val wireValue: String) {
+    STANDARD("standard"),
+    SIMPLE("simple");
+
+    companion object {
+        fun fromWireValue(raw: String?): UiProfile =
+            if (raw?.trim()?.lowercase(Locale.ROOT) == SIMPLE.wireValue) SIMPLE else STANDARD
+    }
+}
+
+/** One caregiver-pinned one-tap action displayed on the Simple Face. */
+data class PinnedAction(val label: String, val prompt: String)
 
 /** Visual and emotional state of the companion face (halo + headline). */
 enum class CompanionState {
@@ -49,8 +65,30 @@ data class FormattedUserMessage(
  */
 object PailaHumanFormatter {
 
+    const val THEME_AUTO = "auto"
     const val THEME_PAPER = "paper"
     const val THEME_NIGHT = "night"
+    const val THEME_WARM_DAY = "warm_day"
+    const val THEME_AMBER_NIGHT = "amber_night"
+
+    const val PROFILE_STANDARD = "standard"
+    const val PROFILE_SIMPLE = "simple"
+
+    const val AUTO_DAY_START_HOUR = 7
+    const val AUTO_NIGHT_START_HOUR = 21
+    const val AUTO_DARK_LUX_THRESHOLD = 8f
+
+    const val MAX_PINNED_ACTIONS = 3
+    const val MAX_PINNED_LABEL_CHARS = 28
+    const val MAX_PINNED_PROMPT_CHARS = 240
+
+    val SUPPORTED_THEMES: Set<String> = setOf(
+        THEME_AUTO,
+        THEME_PAPER,
+        THEME_NIGHT,
+        THEME_WARM_DAY,
+        THEME_AMBER_NIGHT
+    )
 
     private const val MAX_VALUE_CHARS = 48
     private const val MAX_PREVIEW_CHARS = 90
@@ -229,9 +267,87 @@ object PailaHumanFormatter {
         }
     }
 
-    fun selectDefaultThemeMode(manufacturer: String, brand: String, model: String): String {
-        val fingerprint = listOf(manufacturer, brand, model).joinToString(" ").lowercase()
-        return if (EINK_MARKERS.any { fingerprint.contains(it) }) THEME_PAPER else THEME_NIGHT
+    fun isEInkDevice(manufacturer: String, brand: String, model: String): Boolean {
+        val fingerprint = listOf(manufacturer, brand, model).joinToString(" ").lowercase(Locale.ROOT)
+        return EINK_MARKERS.any { fingerprint.contains(it) }
+    }
+
+    fun selectDefaultThemeMode(manufacturer: String, brand: String, model: String): String =
+        if (isEInkDevice(manufacturer, brand, model)) THEME_PAPER else THEME_NIGHT
+
+    fun normalizeThemePreference(raw: String?): String {
+        val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return if (clean in SUPPORTED_THEMES) clean else THEME_AUTO
+    }
+
+    /**
+     * Resolves an effective skin mode (`paper`, `night`, `warm_day`, `amber_night`):
+     * - Explicit themes (`paper`, `night`, `warm_day`, `amber_night`) always win.
+     * - In `auto` mode:
+     *   - E-Ink devices (Onyx/Boox, Kobo, reMarkable, PocketBook) remain locked to `paper`.
+     *   - Non-E-Ink devices select `amber_night` in low light (`ambientLux` in `0..<8` lux) or
+     *     night hours (`21:00–06:59`), and `warm_day` during daytime (`07:00–20:59`).
+     */
+    fun resolveThemeMode(
+        preference: String?,
+        manufacturer: String,
+        brand: String,
+        model: String,
+        hourOfDay: Int,
+        ambientLux: Float? = null
+    ): String {
+        val pref = normalizeThemePreference(preference)
+        if (pref != THEME_AUTO) return pref
+        if (isEInkDevice(manufacturer, brand, model)) return THEME_PAPER
+        val normalizedHour = ((hourOfDay % 24) + 24) % 24
+        val isNightHour = normalizedHour !in AUTO_DAY_START_HOUR until AUTO_NIGHT_START_HOUR
+        val isDarkLux = ambientLux != null && ambientLux.isFinite() && ambientLux >= 0f && ambientLux < AUTO_DARK_LUX_THRESHOLD
+        return if (isDarkLux || isNightHour) THEME_AMBER_NIGHT else THEME_WARM_DAY
+    }
+
+    fun normalizeUiProfile(raw: String?): UiProfile = UiProfile.fromWireValue(raw)
+
+    /**
+     * Sanitizes caregiver-pinned actions: strips control/bidi characters, collapses whitespace,
+     * caps lengths (label <= 28, prompt <= 240), drops blank entries, and keeps at most 3 items.
+     */
+    fun sanitizePinnedActions(raw: List<PinnedAction>): List<PinnedAction> {
+        val out = ArrayList<PinnedAction>(MAX_PINNED_ACTIONS)
+        for (item in raw) {
+            if (out.size >= MAX_PINNED_ACTIONS) break
+            val label = sanitizePlain(item.label, MAX_PINNED_LABEL_CHARS)
+            val prompt = sanitizePlain(item.prompt, MAX_PINNED_PROMPT_CHARS)
+            if (label.isNotEmpty() && prompt.isNotEmpty()) {
+                out.add(PinnedAction(label = label, prompt = prompt))
+            }
+        }
+        return out
+    }
+
+    fun parsePinnedActionsJson(rawJson: String?): List<PinnedAction> {
+        val trimmed = rawJson?.trim().orEmpty()
+        if (trimmed.isEmpty()) return emptyList()
+        return try {
+            val arr = JSONArray(trimmed)
+            val raw = ArrayList<PinnedAction>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val label = if (obj.isNull("label")) "" else obj.optString("label", "")
+                val prompt = if (obj.isNull("prompt")) "" else obj.optString("prompt", "")
+                raw.add(PinnedAction(label = label, prompt = prompt))
+            }
+            sanitizePinnedActions(raw)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun serializePinnedActionsJson(actions: List<PinnedAction>): String {
+        val arr = JSONArray()
+        for (action in sanitizePinnedActions(actions)) {
+            arr.put(JSONObject().put("label", action.label).put("prompt", action.prompt))
+        }
+        return arr.toString()
     }
 
     private val BOTFATHER_TOKEN_RE = Regex("^\\d{6,15}:[A-Za-z0-9_-]{30,64}$")
@@ -775,4 +891,9 @@ object PailaHumanFormatter {
         val flat = UNSAFE_CHARS.replace(value, " ").replace(WHITESPACE_RUN, " ").trim()
         return if (flat.length <= maxChars) flat else flat.take(maxChars - 1).trimEnd() + "…"
     }
+
+    private fun sanitizePlain(value: String, maxChars: Int): String =
+        UNSAFE_CHARS.replace(value, " ").replace(WHITESPACE_RUN, " ").trim().take(maxChars)
+            .trimEnd { it.isHighSurrogate() } // never keep half an emoji at the cut
+            .trim()
 }

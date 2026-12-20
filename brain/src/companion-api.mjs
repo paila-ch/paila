@@ -103,6 +103,7 @@ export class CompanionApiServer {
   #devopsService;
   #skillManager;
   #voiceAdvisor;
+  #uiProfileStore;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -126,6 +127,7 @@ export class CompanionApiServer {
     devopsService = null,
     skillManager = null,
     voiceAdvisor = null,
+    uiProfileStore = null,
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -151,6 +153,7 @@ export class CompanionApiServer {
     this.#devopsService = devopsService;
     this.#skillManager = skillManager;
     this.#voiceAdvisor = voiceAdvisor;
+    this.#uiProfileStore = uiProfileStore;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -712,6 +715,33 @@ export class CompanionApiServer {
         useLlm: body.useLlm !== false,
       });
       return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    if (method === 'GET' && pathname === '/ui-profile') {
+      if (!this.#uiProfileStore) {
+        return sendJson(res, 500, { ok: false, error: 'UI profile store not available' });
+      }
+      return sendJson(res, 200, { ok: true, uiProfile: this.#uiProfileStore.getProfile() });
+    }
+
+    if (method === 'POST' && pathname === '/ui-profile') {
+      if (!this.#uiProfileStore) {
+        return sendJson(res, 500, { ok: false, error: 'UI profile store not available' });
+      }
+      const body = await readJsonBody(req);
+      try {
+        const uiProfile = this.#uiProfileStore.update({
+          ...(body.profile !== undefined ? { profile: body.profile } : {}),
+          ...(body.theme !== undefined ? { theme: body.theme } : {}),
+          ...(body.pinnedActions !== undefined ? { pinnedActions: body.pinnedActions } : {}),
+        });
+        return sendJson(res, 200, { ok: true, uiProfile });
+      } catch (err) {
+        if (!(err instanceof TypeError)) {
+          return sendJson(res, 500, { ok: false, error: 'Could not save UI profile' });
+        }
+        return sendJson(res, 400, { ok: false, error: err.message });
+      }
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

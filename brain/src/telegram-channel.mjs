@@ -56,6 +56,7 @@ export class TelegramChannel {
   #onSupport;
   #onHelperProposal;
   #onProposalDecision;
+  #onUiProfile;
   #awaitingSupportNote = false;
   #fetchFn;
   #running = false;
@@ -74,6 +75,7 @@ export class TelegramChannel {
     onSupport = null,
     onHelperProposal = null,
     onProposalDecision = null,
+    onUiProfile = null,
     fetchFn = fetch,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
@@ -82,6 +84,7 @@ export class TelegramChannel {
     this.#onSupport = onSupport;
     this.#onHelperProposal = onHelperProposal;
     this.#onProposalDecision = onProposalDecision;
+    this.#onUiProfile = onUiProfile;
     this.#fetchFn = fetchFn;
 
     this.#load();
@@ -369,6 +372,63 @@ export class TelegramChannel {
     return { accepted: false, reason: 'unknown_helper_cmd' };
   }
 
+  async #handleUiProfileCommand(chatId, text) {
+    const modeMatch = text.match(/^\/mode(?:@\S+)?(?:\s+([\s\S]+))?$/i);
+    if (modeMatch) {
+      if (!this.#onUiProfile) {
+        await this.sendMessage(chatId, 'UI mode control is not enabled.');
+        return { accepted: false, reason: 'no_ui_profile_handler' };
+      }
+      const rawArg = String(modeMatch[1] || '').trim().toLowerCase();
+      if (!rawArg) {
+        const res = await this.#onUiProfile({ action: 'get' });
+        const cur = res?.uiProfile?.profile || 'standard';
+        await this.sendMessage(chatId, `Current UI mode: ${cur}\nUsage: /mode standard | simple`);
+        return { accepted: true, command: 'mode_get', profile: cur };
+      }
+      if (rawArg !== 'standard' && rawArg !== 'simple') {
+        await this.sendMessage(chatId, 'Usage: /mode standard | simple');
+        return { accepted: false, reason: 'invalid_mode_arg' };
+      }
+      const res = await this.#onUiProfile({ action: 'set', profile: rawArg });
+      if (!res?.ok) {
+        await this.sendMessage(chatId, res?.error || 'Could not update UI mode.');
+        return { accepted: false, reason: 'mode_update_failed' };
+      }
+      await this.sendMessage(chatId, `UI mode set to ${res.uiProfile.profile}.`);
+      return { accepted: true, command: 'mode_set', profile: res.uiProfile.profile };
+    }
+
+    const themeMatch = text.match(/^\/theme(?:@\S+)?(?:\s+([\s\S]+))?$/i);
+    if (themeMatch) {
+      if (!this.#onUiProfile) {
+        await this.sendMessage(chatId, 'Theme control is not enabled.');
+        return { accepted: false, reason: 'no_ui_profile_handler' };
+      }
+      const rawArg = String(themeMatch[1] || '').trim().toLowerCase();
+      if (!rawArg) {
+        const res = await this.#onUiProfile({ action: 'get' });
+        const cur = res?.uiProfile?.theme || 'auto';
+        await this.sendMessage(chatId, `Current theme: ${cur}\nUsage: /theme auto | paper | night | warm_day | amber_night`);
+        return { accepted: true, command: 'theme_get', theme: cur };
+      }
+      const allowed = new Set(['auto', 'paper', 'night', 'warm_day', 'amber_night']);
+      if (!allowed.has(rawArg)) {
+        await this.sendMessage(chatId, 'Usage: /theme auto | paper | night | warm_day | amber_night');
+        return { accepted: false, reason: 'invalid_theme_arg' };
+      }
+      const res = await this.#onUiProfile({ action: 'set', theme: rawArg });
+      if (!res?.ok) {
+        await this.sendMessage(chatId, res?.error || 'Could not update theme.');
+        return { accepted: false, reason: 'theme_update_failed' };
+      }
+      await this.sendMessage(chatId, `Theme set to ${res.uiProfile.theme}.`);
+      return { accepted: true, command: 'theme_set', theme: res.uiProfile.theme };
+    }
+
+    return null;
+  }
+
   async handleUpdate(update) {
     if (!update || typeof update !== 'object') return { accepted: false, reason: 'invalid_update' };
     if (Number.isInteger(update.update_id) && update.update_id >= this.#offset) {
@@ -439,6 +499,9 @@ export class TelegramChannel {
 
     const helperCmdRes = await this.#handleHelperCommand(chatId, text);
     if (helperCmdRes) return helperCmdRes;
+
+    const uiProfileCmdRes = await this.#handleUiProfileCommand(chatId, text);
+    if (uiProfileCmdRes) return uiProfileCmdRes;
 
     if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
       await this.sendMessage(chatId, 'PAILA is already paired with this chat.');

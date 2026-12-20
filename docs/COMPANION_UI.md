@@ -10,6 +10,7 @@
    - Voice-first bottom bar (**🎤 Talk to me** primary button + collapsible **⌨ Type** box) and a merged **Today** list (up to 4 rows) with a paged **All** screen (`Screen.ALL_TODAY`, no E-Ink scrolling).
    - **Support** pill next to *Say Hi* / pause opens `Screen.SUPPORT`: an automatic device check runs on open (`POST <hub>/api/paila/support` with `history` + `localSnapshot`), replies render as a Markdown chat thread with **Send to Support** for follow-ups, and a quiet **Allow temporary remote access** button opens the support tunnel only on an explicit tap (the automatic check never does). An active Support thread is pinned as the first Today row.
    - **Order Detail** (`Screen.ORDER_DETAIL`): chat thread with a pinned composer. While an order runs the app polls every 1 s (otherwise 4 s) and shows live tool steps plus the partial reply, which the Brain streams from `agy --output-format stream-json` as a trailing message with `draft: true`. In-app voice messages are replaced by their transcript (the reply's leading `[TRANSCRIPT]` line). **🔊 Speak** reads a reply aloud and turns into **⏹ Stop**.
+   - **Simple mode** (*Settings → Mode*, `ui_profile=simple`): a calm senior/docked Face with clock, date, halo, one oversized Talk button, a Type button and up to 3 caregiver-pinned action pills. Approvals still take over the screen. Settings open only by pressing and holding `⚙` (or the wordmark).
 2. **4-Step Onboarding Wizard (in PAILA's voice)** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
    - Step 1 *Hello*: pre-filled language & theme, one *"Looks good →"* tap.
    - Step 2 *My senses*: auto-grants runtime permissions on Device Owner; otherwise walks through each permission.
@@ -24,11 +25,23 @@
 ## Themes
 - **Night (OLED/LCD):** True-black `#000000` canvas, breathing/orbit halo (`ValueAnimator`) only while `WORKING` or `WAITING_APPROVAL` (stopped when idle `LIVE`, detached, hidden, paused or offline); idle `LIVE` stays static and uses a 1-minute ±2.5 dp pixel-shift ticker against burn-in to cut idle CPU/GPU draw.
 - **Paper (E-Ink/daylight):** Pure `#FFFFFF` canvas, `#000000` ink, crisp 2 dp borders, zero animation/translucency, shape + glyph (`✓ ⏳ !`) state encoding, and signature-gated redraws.
+- **Warm Day:** cream `#FAF7F2` canvas, charcoal ink and larger text and buttons.
+- **Amber Night:** true-black, low-blue evening palette with amber accents.
+- **Auto:** `paper` on E-Ink devices. Other devices use `amber_night` from 21:00 to 06:59 or below 8 lux, else `warm_day`. This is evaluated when a screen is built and on resume (never while a typed draft is visible), not continuously.
+
+## Remote UI profile
+The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-profile.json` (0600).
+- **API:** `GET /ui-profile` and `POST /ui-profile` on the Companion API (Bearer token) with any of `profile` (`standard`, `simple`), `theme` (see below) and `pinnedActions` (`[{label, prompt}]`, max 3, label ≤ 28 and prompt ≤ 240 characters). Pinned actions can only be set here.
+- **Telegram (owner chat only):** `/mode standard | simple` and `/theme auto | paper | night | warm_day | amber_night`; without an argument they show the current value.
+- **Sync:** the app polls on the Face and in Settings and applies newer `updatedAt` values. Choices made in the app are posted back (and re-sent on the next poll if the Brain was unreachable), and the merged response is applied. While the Brain has no stored profile, the app seeds it with the phone's own choices.
 
 ## Preferences (`paila_bridge_prefs`)
 | Key | Values | Default |
 | --- | --- | --- |
-| `ui_theme` | `auto`, `paper`, `night` | `auto` → `paper` on Onyx/Boox/Kobo/reMarkable/PocketBook, else `night` |
+| `ui_theme` | `auto`, `paper`, `night`, `warm_day`, `amber_night` | `auto` → `paper` on Onyx/Boox/Kobo/reMarkable/PocketBook, else `warm_day` / `amber_night` by hour and ambient light |
+| `ui_profile` | `standard`, `simple` | `standard` |
+| `ui_pinned_actions` | JSON array of `{label, prompt}` (max 3) | empty |
+| `ui_profile_synced_at` | epoch ms of the last applied Brain profile | `0` |
 | `ui_lang` | `auto`, `de`, `en` | `auto` → `de` if `Locale.getDefault().language` is German, else `en` |
 | `onboarding_completed` | boolean | `false` |
 | `dev_unlocked` | boolean | `false` (7 taps on the Settings version line; "Hide Developer drawer" resets it) |
@@ -43,6 +56,7 @@
 - `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines (incl. `WORKING` / `OFFLINE`), mode/battery chip, E-Ink theme detection and `extractBotFatherToken`. Untrusted values (e.g. order titles in the `WORKING` headline) are flattened to one line, stripped of control/bidi-override characters and length-capped before display.
 - `bridge-core/.../ui/SimpleQrEncoder.kt` (pure JVM, unit-tested): byte-mode QR, ECC level M, versions 1–6 (≤ 106 UTF-8 bytes); `encode` returns `null` when the payload is empty or too long, and `QrView` then hides itself (the *Copy link* button stays available).
 - `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; repeats of the same tool and outcome are coalesced).
+- `app/.../ui/PailaFaceView.kt`: builds the Standard and Simple Face from a `FaceSnapshot` plus `FaceCallbacks` supplied by `MainActivity`.
 - `app/.../ui/PailaTheme.kt`, `PailaHaloView.kt`, `PailaWidgets.kt`, `QrView.kt`: palettes and prefs, the halo emblem (ring = live, arc + orbit = working, dot = waiting for OK, bars = paused, dashed rings + dash = offline), shared cards/pills/chips, and the Canvas QR view (4-module quiet zone).
 - The clipboard is only read on wizard step 4, on resume and on window focus (Android 10+ hides the clipboard from unfocused apps); a token that was applied or ignored is not offered again.
 

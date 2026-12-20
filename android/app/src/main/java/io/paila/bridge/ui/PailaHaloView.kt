@@ -71,7 +71,7 @@ class PailaHaloView(context: Context) : View(context) {
 
     private val burnInShiftTicker = object : Runnable {
         override fun run() {
-            if (!palette.animate || state != CompanionState.LIVE || !isAttachedToWindow || !visibleToUser) {
+            if (!palette.animate || palette.isEInk || state != CompanionState.LIVE || !isAttachedToWindow || !visibleToUser) {
                 burnInShiftRunning = false
                 return
             }
@@ -82,7 +82,7 @@ class PailaHaloView(context: Context) : View(context) {
 
     private val eInkTicker = object : Runnable {
         override fun run() {
-            if (palette.animate || !isAttachedToWindow || !visibleToUser) {
+            if (!palette.isEInk || !isAttachedToWindow || !visibleToUser) {
                 eInkRunning = false
                 return
             }
@@ -150,7 +150,7 @@ class PailaHaloView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val shiftPx = if (palette.animate) burnInShiftPx() else Pair(0f, 0f)
+        val shiftPx = if (palette.animate && !palette.isEInk) burnInShiftPx() else Pair(0f, 0f)
         val cx = width / 2f + shiftPx.first
         val cy = height / 2f + shiftPx.second
         val radius = min(width, height) / 2f - 5f * density
@@ -159,8 +159,8 @@ class PailaHaloView(context: Context) : View(context) {
 
         when {
             state == CompanionState.OFFLINE -> drawOfflineRings(canvas, cx, cy, radius, color)
-            palette.animate -> drawBreathingHalo(canvas, cx, cy, radius, color)
-            else -> drawPaperRings(canvas, cx, cy, radius, color)
+            palette.isEInk || !palette.animate -> drawPaperRings(canvas, cx, cy, radius, color)
+            else -> drawBreathingHalo(canvas, cx, cy, radius, color)
         }
 
         if (state == CompanionState.WORKING) {
@@ -227,7 +227,7 @@ class PailaHaloView(context: Context) : View(context) {
     }
 
     private fun drawWorkingOrbit(canvas: Canvas, cx: Float, cy: Float, orbitR: Float, color: Int) {
-        if (palette.animate) {
+        if (palette.animate && !palette.isEInk) {
             val angle = (phase * 2.0 * PI) - PI / 2.0
             val ox = cx + (cos(angle) * orbitR).toFloat()
             val oy = cy + (sin(angle) * orbitR).toFloat()
@@ -303,7 +303,7 @@ class PailaHaloView(context: Context) : View(context) {
 
     private fun updateAnimation() {
         val activeState = state == CompanionState.WORKING || state == CompanionState.WAITING_APPROVAL
-        val shouldAnimate = palette.animate && activeState && isAttachedToWindow && visibleToUser
+        val shouldAnimate = palette.animate && !palette.isEInk && activeState && isAttachedToWindow && visibleToUser
         if (shouldAnimate && !breathing.isStarted) {
             breathing.start()
         } else if (!shouldAnimate && breathing.isStarted) {
@@ -312,7 +312,7 @@ class PailaHaloView(context: Context) : View(context) {
             invalidate()
         }
 
-        val shouldShiftBurnIn = palette.animate && state == CompanionState.LIVE && isAttachedToWindow && visibleToUser
+        val shouldShiftBurnIn = palette.animate && !palette.isEInk && state == CompanionState.LIVE && isAttachedToWindow && visibleToUser
         if (shouldShiftBurnIn) {
             if (!burnInShiftRunning) {
                 burnInShiftRunning = true
@@ -324,7 +324,7 @@ class PailaHaloView(context: Context) : View(context) {
         }
 
         val eInkActiveState = state == CompanionState.WORKING || state == CompanionState.WAITING_APPROVAL
-        val shouldTickEInk = !palette.animate && eInkActiveState && isAttachedToWindow && visibleToUser
+        val shouldTickEInk = palette.isEInk && eInkActiveState && isAttachedToWindow && visibleToUser
         if (shouldTickEInk) {
             if (!eInkRunning) {
                 eInkRunning = true

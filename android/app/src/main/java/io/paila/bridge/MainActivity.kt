@@ -36,6 +36,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
@@ -60,9 +61,15 @@ import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
 import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
+import io.paila.bridge.ui.FaceCallbacks
+import io.paila.bridge.ui.FaceSnapshot
 import io.paila.bridge.ui.UploadedAttachment
 import io.paila.bridge.ui.OrderApiClient
+import io.paila.bridge.ui.PailaFaceView
 import io.paila.bridge.ui.PailaProposal
+import io.paila.bridge.ui.PinnedAction
+import io.paila.bridge.ui.RemoteUiProfile
+import io.paila.bridge.ui.UiProfile
 import io.paila.bridge.ui.OrderMessage
 import io.paila.bridge.ui.VoiceSuggestionsResult
 import io.paila.bridge.ui.OrderStep
@@ -162,6 +169,12 @@ class MainActivity : Activity() {
     private var orderPollInFlight = false
     private var proposalPollInFlight = false
     private var setupPollInFlight = false
+    private var uiProfilePollInFlight = false
+    private var uiProfileUpdatesInFlight = 0
+    /** Choices made in the app that the Brain has not confirmed yet; re-sent on the next successful poll. */
+    private var unsentUiProfile: String? = null
+    private var unsentUiTheme: String? = null
+    private var renderedFaceProfile: UiProfile? = null
     private var lanSetupStartInFlight = false
     private var googleAuthInFlight = false
     private var cachedLanSetupUrl: String = ""
@@ -186,7 +199,7 @@ class MainActivity : Activity() {
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
-        if (!isFinishing && !isDestroyed && ::palette.isInitialized && palette.animate) {
+        if (!isFinishing && !isDestroyed && ::palette.isInitialized && !palette.isEInk && palette.animate) {
             whisperMessage = ""
             if (screen == Screen.FACE) refreshCurrentScreen()
         }
@@ -325,7 +338,17 @@ class MainActivity : Activity() {
         bindSpeakingListener()
         syncLockTaskIfRequested()
         checkClipboardForBotToken()
-        refreshCurrentScreen()
+        // A rebuild would drop typed (or just dictated) text, so keep the old skin until the draft is gone.
+        val themeChanged = ::palette.isInitialized &&
+            PailaTheme.resolvedThemeMode(this, cachedAmbientLux()) != palette.mode
+        val faceProfileChanged = screen == Screen.FACE &&
+            renderedFaceProfile != null &&
+            renderedFaceProfile != PailaTheme.uiProfile(this)
+        if ((themeChanged || faceProfileChanged) && !hasVisibleDraft(window.decorView)) {
+            render()
+        } else {
+            refreshCurrentScreen()
+        }
         refreshRemoteDataForScreen()
         startPolling()
     }
@@ -431,9 +454,18 @@ class MainActivity : Activity() {
 
     private fun javaLocale(): Locale = if (locale == UiLocale.DE) Locale.GERMAN else Locale.ENGLISH
 
+    private fun hasVisibleDraft(view: View): Boolean = when {
+        view.visibility != View.VISIBLE -> false
+        view is EditText -> !view.text.isNullOrBlank()
+        view is ViewGroup -> (0 until view.childCount).any { hasVisibleDraft(view.getChildAt(it)) }
+        else -> false
+    }
+
+    private fun cachedAmbientLux(): Float? = PailaBridgeService.activeSensorRadioProvider?.ambientLux
+
     /** Rebuilds the whole view tree for the current screen, theme and language. */
     private fun render() {
-        palette = PailaTheme.palette(this)
+        palette = PailaTheme.palette(this, ambientLux = cachedAmbientLux())
         locale = PailaTheme.locale(this)
         ui = PailaWidgets(this, palette)
         renderedSignatures.clear()
@@ -650,7 +682,7 @@ class MainActivity : Activity() {
         if (screen == Screen.FACE) {
             whisperMessage = message
             pollHandler.removeCallbacks(whisperClearRunnable)
-            if (::palette.isInitialized && palette.animate) {
+            if (::palette.isInitialized && !palette.isEInk && palette.animate) {
                 pollHandler.postDelayed(whisperClearRunnable, WHISPER_FADE_MS)
             }
             refreshCurrentScreen()
@@ -664,296 +696,125 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------------------------------
 
     private fun buildFace(column: LinearLayout): () -> Unit {
-        val modeChip = ui.chip("")
-        val settingsButton = ui.pill("⚙", PillStyle.QUIET) { showScreen(Screen.SETTINGS) }.apply {
-            contentDescription = tr("Einstellungen", "Settings")
-            minWidth = ui.dp(56)
-            minimumWidth = ui.dp(56)
-            setPadding(ui.dp(10), 0, ui.dp(10), 0)
-            textSize = 26f
-        }
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 14)
-            addView(
-                ui.text("PAILA", 24f, bold = true).apply { letterSpacing = 0.14f },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        val profile = PailaTheme.uiProfile(this)
+        renderedFaceProfile = profile
+        return PailaFaceView.build(
+            context = this,
+            column = column,
+            ui = ui,
+            palette = palette,
+            locale = locale,
+            profile = profile,
+            readSnapshot = { readFaceSnapshot() },
+            callbacks = FaceCallbacks(
+                onOpenSettings = { showScreen(Screen.SETTINGS) },
+                onOpenSupport = { showScreen(Screen.SUPPORT) },
+                onWakeBrain = {
+                    showWhisper(tr("Ich wecke mein Gehirn auf…", "Waking up my brain…"))
+                    if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
+                        fetchSetupStatus()
+                        fetchOrders(force = true)
+                    }
+                },
+                onTalk = { launchVoiceOrder() },
+                onTypeTap = { orderInput ->
+                    val latest = cachedOrders.firstOrNull()
+                    if (latest != null) {
+                        typeBoxExpanded = false
+                        editingLastPrompt = false
+                        selectedOrderId = latest.id
+                        selectedOrderDetail = latest
+                        showScreen(Screen.ORDER_DETAIL)
+                        activeReplyInputRef?.let { focusInputWithKeyboard(it) }
+                    } else {
+                        typeBoxExpanded = !typeBoxExpanded
+                        refreshCurrentScreen()
+                        if (typeBoxExpanded) {
+                            focusInputWithKeyboard(orderInput)
+                        } else {
+                            hideKeyboard(orderInput)
+                        }
+                    }
+                },
+                onSendText = { rawText, input, sendBtn ->
+                    hideKeyboard(input)
+                    submitOrder(rawText, source = "app", inputToClear = input, sendButton = sendBtn)
+                },
+                onAttachFile = { launchAttachmentPicker() },
+                onTogglePause = { togglePauseSwitch() },
+                onSayHello = { sayHello() },
+                onStopSpeaking = { PailaBridgeService.activeMediaProvider?.stopSpeaking() },
+                onOpenAllToday = {
+                    todayPage = 0
+                    showScreen(Screen.ALL_TODAY)
+                },
+                onPinnedActionTap = { action ->
+                    submitOrder(action.prompt, source = "app", inputToClear = null, sendButton = null)
+                },
+                onShowWhisper = { msg -> showWhisper(msg) },
+                onRenderAttachments = { row, scroll -> renderAttachmentChips(row, scroll) },
+                onRenderToday = { list, allLink -> renderToday(list, allLink) },
+                onBuildApprovalCard = { req -> buildApprovalCard(req) },
+                onBuildProposalCard = { prop -> buildProposalCard(prop) },
+                onStateColor = { st -> stateColor(st) },
+                onStyledChatInput = { hint -> styledChatInput(hint) },
+                onCompactComposerButton = { label, desc, primary, onClick ->
+                    compactComposerIconButton(label, desc, primary = primary, onClick = onClick)
+                },
+                onBindEnterToSend = { input, onSend -> bindEnterToSend(input, onSend) },
+                onHorizontalChipStrip = { row, topDp, bottomDp ->
+                    horizontalChipStrip(row, topMarginDp = topDp, bottomMarginDp = bottomDp)
+                },
+                onRenderIfChanged = { key, sig, block -> renderIfChanged(key, sig, block) }
             )
-            addView(modeChip)
-            addView(settingsButton)
-        }
-        column.addView(topBar)
-
-        // Full-screen Approval Takeover container (replaces hero + controls when approvals are pending)
-        val approvalsContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 14)
-            visibility = View.GONE
-        }
-        column.addView(approvalsContainer)
-
-        // Hero card
-        val halo = PailaHaloView(this).apply { palette = this@MainActivity.palette }
-        val headline = ui.text("", 22f, bold = true).apply { gravity = Gravity.CENTER_HORIZONTAL }
-        val subtext = ui.text("", 15f, palette.textMuted).apply { gravity = Gravity.CENTER_HORIZONTAL }
-        val whisperView = ui.text("", 14f, palette.accent).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            visibility = View.GONE
-        }
-        val wakeButton = ui.pill(tr("Aufwecken", "Wake up"), PillStyle.ACCENT) {
-            showWhisper(tr("Ich wecke mein Gehirn auf…", "Waking up my brain…"))
-            if (!SetupCompanionHelper.launchPackage(this@MainActivity, SetupCompanionHelper.PKG_TERMUX)) {
-                fetchSetupStatus()
-                fetchOrders(force = true)
-            }
-        }.apply { visibility = View.GONE }
-
-        val hero = ui.card().apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(ui.dp(20), ui.dp(24), ui.dp(20), ui.dp(20))
-            addView(halo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = ui.dp(14)
-            })
-            addView(headline, ui.blockParams(bottomMarginDp = 6))
-            addView(subtext, ui.blockParams(bottomMarginDp = 8))
-            addView(whisperView, ui.blockParams(bottomMarginDp = 6))
-            addView(wakeButton, ui.blockParams(topMarginDp = 8, bottomMarginDp = 0))
-        }
-        column.addView(hero)
-
-        // Everyday controls: Voice-first primary button + compact Type toggle + Pause
-        val talkButton = ui.pill(tr("🎤  Sprich mit mir", "🎤  Talk to me"), PillStyle.PRIMARY) {
-            launchVoiceOrder()
-        }
-        val orderInput = styledChatInput(tr("Was soll ich für dich tun?", "What can I do for you?"))
-        val faceAttachmentsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val faceAttachmentsScroll = horizontalChipStrip(faceAttachmentsRow, bottomMarginDp = 8).apply {
-            visibility = View.GONE
-        }
-        lateinit var sendOrderButton: Button
-        val triggerFaceSend = {
-            hideKeyboard(orderInput)
-            submitOrder(orderInput.text.toString(), source = "app", inputToClear = orderInput, sendButton = sendOrderButton)
-        }
-        bindEnterToSend(orderInput) { triggerFaceSend() }
-        val facePlusBtn = compactComposerIconButton("+", tr("Datei anhängen", "Attach file")) {
-            launchAttachmentPicker()
-        }
-        sendOrderButton = compactComposerIconButton("↑", tr("Senden", "Send"), primary = true) {
-            triggerFaceSend()
-        }
-        val faceComposerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.BOTTOM
-            layoutParams = ui.blockParams(bottomMarginDp = 8)
-            addView(facePlusBtn, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)).apply { rightMargin = ui.dp(6) })
-            addView(orderInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = ui.dp(6) })
-            addView(sendOrderButton, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
-        }
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        listOf(
-            tr("📷 Foto", "📷 Photo") to tr("Mach ein Foto und beschreibe was du siehst.", "Take a photo and describe what you see."),
-            tr("🎤 Zuhören", "🎤 Listen") to tr("Hör 5 Sekunden zu und sag mir was du hörst.", "Listen for 5 seconds and tell me what you hear."),
-            tr("📧 Mails", "📧 Mail") to tr("Prüfe meine neuesten E-Mails.", "Check my latest emails."),
-            tr("📅 Termine", "📅 Calendar") to tr("Was steht heute im Kalender?", "What is on my calendar today?")
-        ).forEachIndexed { idx, (label, prompt) ->
-            val chip = ui.chip(label).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setPadding(ui.dp(10), ui.dp(5), ui.dp(10), ui.dp(5))
-                isClickable = true
-                setOnClickListener {
-                    orderInput.setText(prompt)
-                    orderInput.setSelection(prompt.length)
-                }
-            }
-            quickRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                if (idx > 0) leftMargin = ui.dp(6)
-            })
-        }
-        val quickScroll = horizontalChipStrip(quickRow, bottomMarginDp = 0)
-        val typeCard = ui.card().apply {
-            visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
-            addView(faceAttachmentsScroll)
-            addView(faceComposerRow)
-            addView(quickScroll)
-        }
-        val typeToggleButton = ui.pill(tr("⌨  Tippen", "⌨  Type"), PillStyle.SECONDARY) {
-            val latest = cachedOrders.firstOrNull()
-            if (latest != null) {
-                typeBoxExpanded = false
-                editingLastPrompt = false
-                selectedOrderId = latest.id
-                selectedOrderDetail = latest
-                showScreen(Screen.ORDER_DETAIL)
-                activeReplyInputRef?.let { focusInputWithKeyboard(it) }
-            } else {
-                typeBoxExpanded = !typeBoxExpanded
-                refreshCurrentScreen()
-                if (typeBoxExpanded) {
-                    focusInputWithKeyboard(orderInput)
-                } else {
-                    hideKeyboard(orderInput)
-                }
-            }
-        }
-        val pauseButton = ui.pill("", PillStyle.QUIET) { togglePauseSwitch() }
-        val faceStopSpeakingBtn = ui.pill(tr("⏹  Vorlesen stoppen", "⏹  Stop speaking"), PillStyle.ACCENT) {
-            PailaBridgeService.activeMediaProvider?.stopSpeaking()
-        }.apply {
-            visibility = View.GONE
-            layoutParams = ui.blockParams(bottomMarginDp = 10)
-        }
-        val controlsRow = ui.row(talkButton, typeToggleButton).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(10)
-        }
-        val everydayControls = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(faceStopSpeakingBtn)
-            layoutParams = ui.blockParams(bottomMarginDp = 12)
-            addView(controlsRow)
-        }
-        everydayControls.addView(typeCard)
-        val supportFrontButton = ui.pill(tr("Support", "Support"), PillStyle.QUIET) {
-            showScreen(Screen.SUPPORT)
-        }
-        everydayControls.addView(
-            ui.row(ui.pill(tr("Sag Hallo", "Say Hi"), PillStyle.QUIET) { sayHello() }, pauseButton, supportFrontButton).apply {
-                (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-            }
         )
-        column.addView(everydayControls)
+    }
 
-        // Merged Today list (max 4 rows) + "All" paged screen
-        val allLink = ui.text(tr("Alle →", "All →"), 14f, palette.accent, bold = true).apply {
-            setPadding(ui.dp(10), ui.dp(4), ui.dp(4), ui.dp(6))
-            setOnClickListener {
-                todayPage = 0
-                showScreen(Screen.ALL_TODAY)
-            }
+    private fun readFaceSnapshot(): FaceSnapshot {
+        val snap = readSnapshot()
+        val runningOrder = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }
+        val effectiveReachable = brainReachable != false
+        val pendingProposals = cachedProposals.filter { it.status == "pending" && it.id !in decidingProposalIds }
+        val state = PailaHumanFormatter.resolveCompanionState(
+            paused = snap.paused,
+            pendingApprovals = snap.pending.size + pendingProposals.size,
+            runningOrderTitle = runningOrder?.title,
+            brainReachable = effectiveReachable
+        )
+        val runningStep = runningOrder?.steps?.lastOrNull()?.label?.let { localizeStepLabel(it) }
+        val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title, runningStep)
+        val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
+        val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
+
+        val approvalTakeover = !snap.paused && (snap.pending.isNotEmpty() || pendingProposals.isNotEmpty())
+        if ((snap.paused || approvalTakeover) && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
+            PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
+            inAppRecordingForReply = false
         }
-        val todayHeader = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = ui.blockParams(bottomMarginDp = 6)
-            addView(
-                ui.sectionLabel(tr("Heute", "Today")),
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            addView(allLink)
+        val unpairedHint = if (cachedSetupStatus?.reachable == true && cachedSetupStatus?.telegramPaired == false) {
+            tr("Noch nicht mit deinem Handy verbunden.", "Not connected to your phone yet.")
+        } else {
+            ""
         }
-        val todayList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val todayCard = ui.card().apply {
-            addView(todayHeader)
-            addView(todayList)
-        }
-        column.addView(todayCard)
-
-        return {
-            val snap = readSnapshot()
-            val runningOrder = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }
-            val effectiveReachable = brainReachable != false
-            val pendingProposals = cachedProposals.filter { it.status == "pending" && it.id !in decidingProposalIds }
-            val state = PailaHumanFormatter.resolveCompanionState(
-                paused = snap.paused,
-                pendingApprovals = snap.pending.size + pendingProposals.size,
-                runningOrderTitle = runningOrder?.title,
-                brainReachable = effectiveReachable
-            )
-            val runningStep = runningOrder?.steps?.lastOrNull()?.label?.let { localizeStepLabel(it) }
-            val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title, runningStep)
-            val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
-            val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
-
-            modeChip.update("$mode · $battery")
-
-            val approvalTakeover = !snap.paused && (snap.pending.isNotEmpty() || pendingProposals.isNotEmpty())
-            if ((snap.paused || approvalTakeover) && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
-                PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
-                inAppRecordingForReply = false
-            }
-            approvalsContainer.visibility = if (approvalTakeover) View.VISIBLE else View.GONE
-            hero.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
-            everydayControls.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
-            todayCard.visibility = if (approvalTakeover) View.GONE else View.VISIBLE
-            renderAttachmentChips(faceAttachmentsRow, faceAttachmentsScroll)
-            val busy = isAnyOrderRunning()
-            sendOrderButton.isEnabled = !busy
-            sendOrderButton.alpha = if (busy) 0.4f else 1f
-            val recActive = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && !inAppRecordingForReply
-            val voiceAvailable = isVoiceInputAvailable()
-            val talkVisible = voiceAvailable || recActive
-            talkButton.visibility = if (talkVisible) View.VISIBLE else View.GONE
-            (typeToggleButton.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                val expectedMargin = if (talkVisible) ui.dp(10) else 0
-                if (lp.marginStart != expectedMargin) {
-                    lp.marginStart = expectedMargin
-                    typeToggleButton.layoutParams = lp
-                }
-            }
-            talkButton.update(
-                if (recActive) tr("⏹  Aufnahme senden", "⏹  Send recording")
-                else tr("🎤  Sprich mit mir", "🎤  Talk to me")
-            )
-            if (talkButton.tag != recActive) {
-                talkButton.tag = recActive
-                ui.stylePill(talkButton, if (recActive) PillStyle.ACCENT else PillStyle.PRIMARY)
-            }
-
-            if (approvalTakeover) {
-                val takeoverKey = locale.name + "|" +
-                    snap.pending.joinToString(",") { it.id } + "|" +
-                    pendingProposals.joinToString(",") { it.id }
-                renderIfChanged("approvals_takeover", takeoverKey) {
-                    approvalsContainer.removeAllViews()
-                    approvalsContainer.addView(
-                        ui.text(copy.headline, 22f, palette.amber, bold = true).apply {
-                            gravity = Gravity.CENTER_HORIZONTAL
-                        },
-                        ui.blockParams(bottomMarginDp = 12)
-                    )
-                    snap.pending.forEach { approvalsContainer.addView(buildApprovalCard(it)) }
-                    pendingProposals.forEach { approvalsContainer.addView(buildProposalCard(it)) }
-                }
-            } else {
-                halo.state = state
-                halo.contentDescription = copy.headline
-                headline.update(copy.headline)
-                headline.setTextColor(if (state == CompanionState.LIVE) palette.textPrimary else stateColor(state))
-                subtext.update(
-                    if (snap.port <= 0 && !snap.paused) tr("Ich wache gerade auf…", "Just waking up…")
-                    else copy.subtext
-                )
-                wakeButton.visibility = if (state == CompanionState.OFFLINE) View.VISIBLE else View.GONE
-
-                val unpairedHint = if (cachedSetupStatus?.reachable == true && cachedSetupStatus?.telegramPaired == false) {
-                    tr("Noch nicht mit deinem Handy verbunden.", "Not connected to your phone yet.")
-                } else {
-                    ""
-                }
-                val activeWhisper = whisperMessage.ifBlank { unpairedHint }
-                if (activeWhisper.isNotBlank()) {
-                    whisperView.visibility = View.VISIBLE
-                    whisperView.update(activeWhisper)
-                } else {
-                    whisperView.visibility = View.GONE
-                }
-
-                typeCard.visibility = if (typeBoxExpanded) View.VISIBLE else View.GONE
-                typeToggleButton.update(if (typeBoxExpanded) tr("⌨  Schliessen", "⌨  Close") else tr("⌨  Tippen", "⌨  Type"))
-                pauseButton.update(if (snap.paused) tr("▶  Weiter", "▶  Resume") else tr("❚❚  Pause", "❚❚  Pause"))
-                faceStopSpeakingBtn.visibility = if (isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true) View.VISIBLE else View.GONE
-                ui.setPillEnabled(talkButton, (!snap.paused && state != CompanionState.OFFLINE && !voiceUploadInFlight) || recActive)
-
-                renderToday(todayList, allLink)
-            }
-        }
+        return FaceSnapshot(
+            state = state,
+            headline = copy.headline,
+            subtext = copy.subtext,
+            modeLabel = mode,
+            batteryLabel = battery,
+            paused = snap.paused,
+            bridgeReady = snap.port > 0,
+            pendingApprovals = snap.pending,
+            pendingProposals = pendingProposals,
+            isOrderBusy = isAnyOrderRunning(),
+            voiceAvailable = isVoiceInputAvailable(),
+            isRecordingFace = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true && !inAppRecordingForReply,
+            voiceUploadInFlight = voiceUploadInFlight,
+            isSpeakingTts = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true,
+            typeBoxExpanded = typeBoxExpanded,
+            activeWhisper = whisperMessage.ifBlank { unpairedHint },
+            pinnedActions = PailaTheme.pinnedActions(this)
+        )
     }
 
     private fun buildSupport(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
@@ -1042,7 +903,7 @@ class MainActivity : Activity() {
                     )
                     return@renderIfChanged
                 }
-                val strokePx = ui.dp(if (palette.animate) 1 else 2)
+                val strokePx = ui.dp(palette.borderWidthDp)
                 supportThread.forEachIndexed { idx, (role, text) ->
                     val isUser = role == "user"
                     val border = if (isUser) palette.accent else palette.cardBorder
@@ -1281,7 +1142,7 @@ class MainActivity : Activity() {
 
     private fun buildSupportTodayRow(row: TodayRow.SupportRow, bottomMarginDp: Int): LinearLayout {
         val strokePx = ui.dp(2)
-        val fill = if (palette.animate) PailaTheme.withAlpha(palette.accent, 0.12f) else palette.card
+        val fill = if (!palette.isEInk) PailaTheme.withAlpha(palette.accent, 0.12f) else palette.card
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = PailaTheme.roundedBox(fill, palette.accent, strokePx, ui.dp(14).toFloat())
@@ -1965,10 +1826,22 @@ class MainActivity : Activity() {
         stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         column.addView(ui.text(tr("Einstellungen", "Settings"), 24f, bold = true), ui.blockParams(bottomMarginDp = 14))
 
-        // Look & Language
+        // Look, Mode & Language
         column.addView(ui.card().apply {
             addView(ui.sectionLabel(tr("Aussehen", "Look")))
             addView(themeChoiceRow(longLabels = false))
+            addView(ui.sectionLabel(tr("Ansicht", "Mode")))
+            addView(ui.choiceRow(
+                listOf(
+                    PailaTheme.PROFILE_STANDARD to "Standard",
+                    PailaTheme.PROFILE_SIMPLE to tr("Einfach", "Simple")
+                ),
+                PailaTheme.uiProfile(this@MainActivity).wireValue
+            ) { chosen ->
+                PailaTheme.setUiProfile(this@MainActivity, chosen)
+                syncLocalUiProfileToBrain(profile = chosen)
+                render()
+            })
             addView(ui.sectionLabel(tr("Sprache", "Language")))
             addView(ui.choiceRow(
                 listOf(PailaTheme.LANG_AUTO to "Auto", PailaTheme.LANG_DE to "DE", PailaTheme.LANG_EN to "EN"),
@@ -2624,14 +2497,30 @@ class MainActivity : Activity() {
     }
 
     private fun themeChoiceRow(longLabels: Boolean): LinearLayout {
-        val options = listOf(
-            PailaTheme.THEME_AUTO to "Auto",
-            PailaTheme.THEME_PAPER to if (longLabels) tr("Papier-Modus", "Paper mode") else tr("Papier", "Paper"),
-            PailaTheme.THEME_NIGHT to if (longLabels) tr("Nacht-Modus", "Night mode") else tr("Nacht", "Night")
-        )
-        return ui.choiceRow(options, PailaTheme.themePreference(this)) {
-            PailaTheme.setThemePreference(this, it)
+        val selected = PailaTheme.themePreference(this)
+        val onSelect: (String) -> Unit = { chosen ->
+            PailaTheme.setThemePreference(this, chosen)
+            syncLocalUiProfileToBrain(theme = chosen)
             render()
+        }
+        val row1 = listOf(
+            PailaTheme.THEME_AUTO to "Auto",
+            PailaTheme.THEME_PAPER to tr("Papier", "Paper"),
+            PailaTheme.THEME_WARM_DAY to tr("Warm-Tag", "Warm Day")
+        )
+        val row2 = listOf(
+            PailaTheme.THEME_NIGHT to if (longLabels) tr("Nacht-Modus", "Night mode") else tr("Nacht", "Night"),
+            PailaTheme.THEME_AMBER_NIGHT to if (longLabels) tr("Bernstein-Nacht", "Amber Night") else tr("Bernstein", "Amber")
+        )
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = ui.blockParams(bottomMarginDp = 4)
+            addView(ui.choiceRow(row1, selected, onSelect).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(8)
+            })
+            addView(ui.choiceRow(row2, selected, onSelect).apply {
+                (layoutParams as LinearLayout.LayoutParams).bottomMargin = ui.dp(8)
+            })
         }
     }
 
@@ -2871,7 +2760,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            val strokePx = ui.dp(palette.borderWidthDp)
             background = PailaTheme.roundedBox(palette.bg, palette.accent, strokePx, ui.dp(12).toFloat())
             setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
             layoutParams = ui.blockParams(topMarginDp = 8, bottomMarginDp = 8)
@@ -2943,7 +2832,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            val strokePx = ui.dp(palette.borderWidthDp)
             background = PailaTheme.roundedBox(palette.bg, palette.accent, strokePx, ui.dp(12).toFloat())
             setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6))
             layoutParams = ui.blockParams(bottomMarginDp = 6)
@@ -3057,7 +2946,7 @@ class MainActivity : Activity() {
     }
 
     private fun buildOrderSummaryRow(order: PailaOrder, bottomMarginDp: Int): LinearLayout {
-        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        val strokePx = ui.dp(palette.borderWidthDp)
         val rowCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = PailaTheme.roundedBox(palette.bg, palette.cardBorder, strokePx, ui.dp(14).toFloat())
@@ -3180,7 +3069,7 @@ class MainActivity : Activity() {
                 container.addView(ui.text(tr("Schreib eine Nachricht an PAILA.", "Send a message to PAILA."), 14f, palette.textMuted))
                 return@renderIfChanged
             }
-            val strokePx = ui.dp(if (palette.animate) 1 else 2)
+            val strokePx = ui.dp(palette.borderWidthDp)
             val lastUserMsg = messages.lastOrNull { it.role.equals("user", ignoreCase = true) }?.text.orEmpty()
             messages.forEachIndexed { index, msg ->
                 val isUser = msg.role.equals("user", ignoreCase = true)
@@ -3363,7 +3252,7 @@ class MainActivity : Activity() {
     }
 
     private fun styledChatInput(hintText: String): EditText = EditText(this).apply {
-        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        val strokePx = ui.dp(palette.borderWidthDp)
         background = PailaTheme.roundedBox(palette.bg, palette.cardBorder, strokePx, ui.dp(18).toFloat())
         hint = hintText
         setTextColor(palette.textPrimary)
@@ -3379,10 +3268,10 @@ class MainActivity : Activity() {
     }
 
     private fun compactComposerIconButton(label: String, desc: String, primary: Boolean = false, onClick: () -> Unit): Button {
-        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        val strokePx = ui.dp(palette.borderWidthDp)
         val fill = if (primary) palette.accent else palette.bg
         val border = if (primary) palette.accent else palette.cardBorder
-        val textCol = if (primary) Color.WHITE else palette.textPrimary
+        val textCol = if (primary) palette.btnPrimaryText else palette.textPrimary
         return Button(this).apply {
             text = label
             contentDescription = desc
@@ -3605,7 +3494,7 @@ class MainActivity : Activity() {
         maxLinesCount: Int = 4,
         singleLine: Boolean = false
     ): EditText = EditText(this).apply {
-        val strokePx = ui.dp(if (palette.animate) 1 else 2)
+        val strokePx = ui.dp(palette.borderWidthDp)
         background = PailaTheme.roundedBox(palette.bg, palette.cardBorder, strokePx, ui.dp(14).toFloat())
         hint = hintText
         setTextColor(palette.textPrimary)
@@ -3914,13 +3803,87 @@ class MainActivity : Activity() {
             Screen.FACE, Screen.ALL_TODAY -> {
                 fetchOrders(force = false)
                 fetchProposals(force = false)
+                if (screen == Screen.FACE) fetchUiProfile()
                 // Keep polling until paired so the "not connected yet" hint clears on its own.
                 if (cachedSetupStatus?.telegramPaired != true) fetchSetupStatus()
             }
             Screen.ORDER_DETAIL -> fetchSelectedOrderDetail()
             Screen.SUPPORT -> {}
-            Screen.SETTINGS, Screen.DEVELOPER -> fetchSetupStatus()
+            Screen.SETTINGS, Screen.DEVELOPER -> {
+                fetchSetupStatus()
+                if (screen == Screen.SETTINGS) fetchUiProfile()
+            }
             Screen.WIZARD -> if (wizardStep >= 3) fetchSetupStatus()
+        }
+    }
+
+    private fun fetchUiProfile() {
+        if (uiProfilePollInFlight) return
+        uiProfilePollInFlight = true
+        orderApiClient.getUiProfileAsync { remote ->
+            uiProfilePollInFlight = false
+            // A local change is on its way to the Brain; its response carries the merged state.
+            if (isFinishing || isDestroyed || remote == null || uiProfileUpdatesInFlight > 0) return@getUiProfileAsync
+            if (remote.updatedAt <= 0L) {
+                seedBrainUiProfile()
+            } else if (unsentUiProfile != null || unsentUiTheme != null) {
+                syncLocalUiProfileToBrain()
+            } else if (remote.updatedAt > PailaTheme.lastUiProfileSyncedAt(this)) {
+                applyRemoteUiProfile(remote)
+            }
+        }
+    }
+
+    private fun applyRemoteUiProfile(remote: RemoteUiProfile) {
+        val layoutChanged = PailaTheme.uiProfile(this) != remote.profile || PailaTheme.themePreference(this) != remote.theme
+        val actionsChanged = PailaTheme.pinnedActions(this) != remote.pinnedActions
+
+        PailaTheme.setUiProfile(this, remote.profile)
+        PailaTheme.setThemePreference(this, remote.theme)
+        PailaTheme.setPinnedActions(this, remote.pinnedActions)
+        PailaTheme.setLastUiProfileSyncedAt(this, remote.updatedAt)
+
+        if (layoutChanged && (screen == Screen.FACE || screen == Screen.SETTINGS) && !hasVisibleDraft(window.decorView)) {
+            render()
+        } else if (actionsChanged && screen == Screen.FACE) {
+            refreshCurrentScreen()
+        }
+    }
+
+    /** The Brain has no stored profile yet: hand over this phone's choices so a later `/mode` can't reset its theme. */
+    private fun seedBrainUiProfile() {
+        val profile = PailaTheme.uiProfile(this)
+        val theme = PailaTheme.themePreference(this)
+        val actions = PailaTheme.pinnedActions(this)
+        if (profile == UiProfile.STANDARD && theme == PailaTheme.THEME_AUTO && actions.isEmpty()) return
+        syncLocalUiProfileToBrain(profile = profile.wireValue, theme = theme, pinnedActions = actions)
+    }
+
+    private fun syncLocalUiProfileToBrain(
+        profile: String? = null,
+        theme: String? = null,
+        pinnedActions: List<PinnedAction>? = null
+    ) {
+        // Before the first sync the Brain only knows defaults, so always send both choices.
+        val firstSync = PailaTheme.lastUiProfileSyncedAt(this) == 0L
+        // Seeding (the only caller with pinned actions) retries on its own and must not outrank a Telegram change.
+        if (pinnedActions == null) {
+            if (profile != null) unsentUiProfile = profile
+            if (theme != null) unsentUiTheme = theme
+        }
+        uiProfileUpdatesInFlight++
+        orderApiClient.updateUiProfileAsync(
+            profile = profile ?: unsentUiProfile ?: if (firstSync) PailaTheme.uiProfile(this).wireValue else null,
+            theme = theme ?: unsentUiTheme ?: if (firstSync) PailaTheme.themePreference(this) else null,
+            pinnedActions = pinnedActions
+        ) { remote ->
+            uiProfileUpdatesInFlight--
+            // Apply the full response: it may include a Telegram change this phone has not polled yet.
+            if (!isFinishing && !isDestroyed && remote != null && remote.updatedAt > 0L && uiProfileUpdatesInFlight == 0) {
+                unsentUiProfile = null
+                unsentUiTheme = null
+                applyRemoteUiProfile(remote)
+            }
         }
     }
 
