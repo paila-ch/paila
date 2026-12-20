@@ -14,6 +14,8 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.nfc.NfcAdapter
 import android.nfc.Tag
@@ -83,6 +85,7 @@ import io.paila.bridge.ui.PillStyle
 import io.paila.bridge.ui.QrView
 import io.paila.bridge.ui.SetupCompanionHelper
 import io.paila.bridge.ui.UiLocale
+import io.paila.bridge.ui.UpcomingCalendarEvent
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.text.DateFormat
@@ -770,19 +773,36 @@ class MainActivity : Activity() {
         )
     }
 
+    private fun isInternetReachable(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
     private fun readFaceSnapshot(): FaceSnapshot {
         val snap = readSnapshot()
         val runningOrder = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }
         val effectiveReachable = brainReachable != false
+        val internetReachable = isInternetReachable()
         val pendingProposals = cachedProposals.filter { it.status == "pending" && it.id !in decidingProposalIds }
         val state = PailaHumanFormatter.resolveCompanionState(
             paused = snap.paused,
             pendingApprovals = snap.pending.size + pendingProposals.size,
             runningOrderTitle = runningOrder?.title,
-            brainReachable = effectiveReachable
+            brainReachable = effectiveReachable,
+            internetReachable = internetReachable
         )
         val runningStep = runningOrder?.steps?.lastOrNull()?.label?.let { localizeStepLabel(it) }
-        val copy = PailaHumanFormatter.formatHeadline(state, locale, runningOrder?.title, runningStep)
+        val copy = PailaHumanFormatter.formatHeadline(
+            state = state,
+            locale = locale,
+            runningOrderTitle = runningOrder?.title,
+            runningStepLabel = runningStep,
+            brainReachable = effectiveReachable,
+            internetReachable = internetReachable
+        )
         val mode = PailaHumanFormatter.formatModeLabel(snap.modeHint, snap.powerSave, locale)
         val battery = PailaHumanFormatter.formatBattery(snap.batteryPct, snap.charging, locale)
 
@@ -814,7 +834,9 @@ class MainActivity : Activity() {
             typeBoxExpanded = typeBoxExpanded,
             activeWhisper = whisperMessage.ifBlank { unpairedHint },
             pinnedActions = PailaTheme.pinnedActions(this),
-            upcomingEvents = cachedUpcomingEvents
+            upcomingEvents = cachedUpcomingEvents,
+            brainReachable = effectiveReachable,
+            internetReachable = internetReachable
         )
     }
 
@@ -3604,6 +3626,12 @@ class MainActivity : Activity() {
             toggleInAppVoiceRecording(forReply = false)
             return
         }
+        if (!isInternetReachable()) {
+            val offlineMsg = PailaHumanFormatter.offlineSpeechPrompt(locale)
+            showWhisper(offlineMsg)
+            PailaBridgeService.activeMediaProvider?.speak(offlineMsg, javaLocale())
+            return
+        }
         if (PailaTheme.sttMode(this) == PailaTheme.STT_IN_APP) {
             toggleInAppVoiceRecording(forReply = false)
             return
@@ -3639,7 +3667,7 @@ class MainActivity : Activity() {
             val wavBytes = media.stopInteractiveRecording()
             refreshCurrentScreen()
             if (wavBytes == null || wavBytes.isEmpty()) {
-                showWhisper(tr("Aufnahme zu kurz — nichts gesendet.", "Recording too short — nothing sent."))
+                showWhisper(PailaHumanFormatter.silentRecordingWhisper(locale))
                 return
             }
             if (isAnyOrderRunning()) {
@@ -3831,7 +3859,7 @@ class MainActivity : Activity() {
         orderApiClient.getUpcomingEventsAsync(3) { events ->
             if (isFinishing || isDestroyed) return@getUpcomingEventsAsync
             cachedUpcomingEvents = events
-            if (currentScreen == Screen.FACE) refreshCurrentScreen()
+            if (screen == Screen.FACE) refreshCurrentScreen()
         }
     }
 

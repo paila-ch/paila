@@ -1,0 +1,761 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export const LIVE_VOICE_PATH = '/voice/live';
+export const DEFAULT_LIVE_VOICE_MODEL = 'gemini-4-live';
+export const DEFAULT_LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
+export const LIVE_VOICE_MODELS = Object.freeze({
+  voice: DEFAULT_LIVE_VOICE_MODEL,
+  transcribe: DEFAULT_LIVE_TRANSCRIBE_MODEL,
+});
+export const ALLOWED_LIVE_MODELS = new Set([
+  DEFAULT_LIVE_VOICE_MODEL,
+  DEFAULT_LIVE_TRANSCRIBE_MODEL,
+]);
+
+export const SIMPLE_SPEAKING_RATE = 0.7;
+export const STANDARD_SPEAKING_RATE = 1.0;
+
+export const SIMPLE_CALM_GERMAN_INSTRUCTION =
+  'Sprich langsam, ruhig und deutlich — etwa 30 % langsamer als normal, mit kurzen Pausen zwischen den Sätzen.';
+
+export const SIMPLE_CALM_ENGLISH_INSTRUCTION =
+  'Speak slowly, calmly, and clearly — about 30% slower than normal, with brief pauses between sentences.';
+
+export const SHERPA_TO_LIVE_VOICE = Object.freeze({
+  thorsten: 'Charon',
+  kerstin: 'Aoede',
+  dii: 'Kore',
+  system: 'Aoede',
+});
+
+export const DEFAULT_GEMINI_LIVE_WS_URL =
+  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const MAX_WS_FRAME_BYTES = 2 * 1024 * 1024;
+const SOCKET_CLOSE_GRACE_MS = 1000;
+const VALID_MODES = new Set(['voice', 'transcribe']);
+
+function constantTimeBearerMatch(headerValue, expectedToken) {
+  if (typeof headerValue !== 'string' || !headerValue.startsWith('Bearer ')) {
+    return false;
+  }
+  const actual = headerValue.slice('Bearer '.length);
+  const hashA = crypto.createHash('sha256').update(actual, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(expectedToken, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function scrubSecret(message, secret) {
+  const text = String(message ?? '');
+  if (!secret) return text;
+  return text.split(secret).join('[REDACTED]');
+}
+
+function writeHttpRejection(socket, statusCode, reasonPhrase, payload) {
+  if (!socket || socket.destroyed) return;
+  const body = JSON.stringify(payload);
+  const response = [
+    `HTTP/1.1 ${statusCode} ${reasonPhrase}`,
+    'Content-Type: application/json; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(body, 'utf8')}`,
+    'Connection: close',
+    '',
+    body,
+  ].join('\r\n');
+  try {
+    // http sockets are half-open: destroy after flushing so a silent peer cannot pin the server.
+    socket.once('finish', () => socket.destroy());
+    socket.end(response);
+  } catch {
+    socket.destroy();
+  }
+}
+
+export function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+  const len = data.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len <= 0xffff) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, data]);
+}
+
+export function decodeWsFrames(buffer, { maxFrameBytes = MAX_WS_FRAME_BYTES } = {}) {
+  const frames = [];
+  let offset = 0;
+
+  while (offset + 2 <= buffer.length) {
+    const b0 = buffer[offset];
+    const b1 = buffer[offset + 1];
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let payloadLen = b1 & 0x7f;
+    let cursor = offset + 2;
+
+    if (!masked) {
+      return { frames, remainder: Buffer.alloc(0), error: { code: 1002, reason: 'Client frames must be masked' } };
+    }
+
+    if (payloadLen === 126) {
+      if (cursor + 2 > buffer.length) break;
+      payloadLen = buffer.readUInt16BE(cursor);
+      cursor += 2;
+    } else if (payloadLen === 127) {
+      if (cursor + 8 > buffer.length) break;
+      const bigLen = buffer.readBigUInt64BE(cursor);
+      if (bigLen > BigInt(maxFrameBytes)) {
+        return { frames, remainder: Buffer.alloc(0), error: { code: 1009, reason: 'Frame exceeds maximum size' } };
+      }
+      payloadLen = Number(bigLen);
+      cursor += 8;
+    }
+
+    if (payloadLen > maxFrameBytes) {
+      return { frames, remainder: Buffer.alloc(0), error: { code: 1009, reason: 'Frame exceeds maximum size' } };
+    }
+
+    if (cursor + 4 + payloadLen > buffer.length) break;
+
+    const maskKey = buffer.subarray(cursor, cursor + 4);
+    cursor += 4;
+    const payload = Buffer.allocUnsafe(payloadLen);
+    for (let i = 0; i < payloadLen; i++) {
+      payload[i] = buffer[cursor + i] ^ maskKey[i & 3];
+    }
+    cursor += payloadLen;
+
+    frames.push({ fin, opcode, payload });
+    offset = cursor;
+  }
+
+  return { frames, remainder: buffer.subarray(offset), error: null };
+}
+
+export function resolveLiveVoiceName(localVoice = '') {
+  const key = String(localVoice || '').trim().toLowerCase();
+  return SHERPA_TO_LIVE_VOICE[key] || SHERPA_TO_LIVE_VOICE.system;
+}
+
+export function resolveLiveModel({ mode = 'voice', model = '' } = {}) {
+  const cleanMode = String(mode || 'voice').trim().toLowerCase();
+  if (!VALID_MODES.has(cleanMode)) {
+    throw new TypeError(`Invalid live voice mode "${mode}" (expected voice or transcribe)`);
+  }
+  const cleanModel = String(model || '').trim();
+  if (!cleanModel) {
+    return cleanMode === 'transcribe' ? DEFAULT_LIVE_TRANSCRIBE_MODEL : DEFAULT_LIVE_VOICE_MODEL;
+  }
+  if (!ALLOWED_LIVE_MODELS.has(cleanModel)) {
+    throw new TypeError(`Unsupported live voice model "${cleanModel}"`);
+  }
+  return cleanModel;
+}
+
+export function buildLiveSystemInstruction({
+  uiProfile = 'standard',
+  language = 'de',
+  mode = 'voice',
+} = {}) {
+  const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
+  const isGerman = !String(language || 'de').trim().toLowerCase().startsWith('en');
+  const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
+
+  if (cleanMode === 'transcribe') {
+    return isGerman
+      ? 'Transkribiere gesprochene Sprache wortgetreu auf Deutsch. Gib nur den reinen Text ohne Anführungszeichen oder Zusatzkommentare aus.'
+      : 'Transcribe spoken audio verbatim in English. Output only the plain transcript with no quotes or extra commentary.';
+  }
+
+  if (cleanProfile === 'simple') {
+    if (isGerman) {
+      return [
+        SIMPLE_CALM_GERMAN_INSTRUCTION,
+        'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
+        'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
+      ].join(' ');
+    }
+    return [
+      SIMPLE_CALM_ENGLISH_INSTRUCTION,
+      'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
+      'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
+    ].join(' ');
+  }
+
+  return isGerman
+    ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
+    : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
+}
+
+export function buildGeminiBidiSetupMessage({
+  model = '',
+  mode = 'voice',
+  uiProfile = 'standard',
+  language = 'de',
+  localVoice = '',
+} = {}) {
+  const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
+  const resolvedModel = resolveLiveModel({ mode: cleanMode, model });
+  const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
+  const voiceName = resolveLiveVoiceName(localVoice);
+  const instructionText = buildLiveSystemInstruction({ uiProfile: cleanProfile, language, mode: cleanMode });
+
+  const generationConfig = cleanMode === 'transcribe'
+    ? { responseModalities: ['TEXT'] }
+    : {
+        responseModalities: ['AUDIO'],
+        speechConfig: {
+          voiceConfig: {
+            prebuiltVoiceConfig: {
+              voiceName,
+            },
+          },
+        },
+      };
+
+  const setup = {
+    model: `models/${resolvedModel}`,
+    generationConfig,
+    systemInstruction: {
+      parts: [{ text: instructionText }],
+    },
+    inputAudioTranscription: {},
+  };
+  if (cleanMode === 'voice') {
+    setup.outputAudioTranscription = {};
+  }
+  return { setup };
+}
+
+/**
+ * Reads the Gemini API key strictly from `<stateDir>/llm.json` on the Brain.
+ * Never expose the returned `apiKey` outside the Brain process.
+ */
+export function readGeminiConfigFromLlmJson(stateDir) {
+  if (!stateDir) {
+    return { configured: false, apiKey: '', endpoint: '' };
+  }
+  const filePath = path.join(stateDir, 'llm.json');
+  if (!fs.existsSync(filePath)) {
+    return { configured: false, apiKey: '', endpoint: '' };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) return { configured: false, apiKey: '', endpoint: '' };
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { configured: false, apiKey: '', endpoint: '' };
+    }
+    const provider = typeof parsed.provider === 'string'
+      ? parsed.provider.trim().toLowerCase()
+      : 'gemini';
+    if (provider && provider !== 'gemini') {
+      return { configured: false, apiKey: '', endpoint: '' };
+    }
+    const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+    const endpoint = typeof parsed.endpoint === 'string' ? parsed.endpoint.trim() : '';
+    return {
+      configured: Boolean(apiKey),
+      apiKey,
+      endpoint,
+    };
+  } catch {
+    return { configured: false, apiKey: '', endpoint: '' };
+  }
+}
+
+/**
+ * Brain-side loopback WebSocket proxy seam for `/voice/live`.
+ * Keeps the Gemini API key strictly inside `<stateDir>/llm.json` on the Brain,
+ * authenticates Android loopback clients with the constant-time Bearer bridge token,
+ * and relays PCM16 audio and live events to Gemini `BidiGenerateContent`.
+ * `session.ready` is sent once Gemini confirms the setup (`setupComplete`); earlier client input is queued.
+ */
+export class LiveVoiceProxy {
+  #stateDir;
+  #bridgeToken;
+  #uiProfileStore;
+  #upstreamUrl;
+  #maxConcurrentSessions;
+  #upstreamFactory;
+  #sessions = new Set();
+
+  constructor({
+    stateDir = '',
+    bridgeToken = '',
+    uiProfileStore = null,
+    upstreamUrl = DEFAULT_GEMINI_LIVE_WS_URL,
+    maxConcurrentSessions = 2,
+    upstreamFactory = null,
+  } = {}) {
+    this.#stateDir = String(stateDir || '').trim();
+    this.#bridgeToken = String(bridgeToken || '');
+    this.#uiProfileStore = uiProfileStore;
+    this.#upstreamUrl = String(upstreamUrl || DEFAULT_GEMINI_LIVE_WS_URL).trim();
+    this.#maxConcurrentSessions = Math.max(1, Number(maxConcurrentSessions) || 2);
+    this.#upstreamFactory = typeof upstreamFactory === 'function' ? upstreamFactory : null;
+  }
+
+  #resolveActiveUiProfile(requestedProfile = '') {
+    const clean = String(requestedProfile || '').trim().toLowerCase();
+    if (clean === 'simple' || clean === 'standard') return clean;
+    const stored = this.#uiProfileStore?.getProfile?.()?.profile;
+    return stored === 'simple' ? 'simple' : 'standard';
+  }
+
+  /**
+   * Public status snapshot (safe for HTTP/caregiver diagnostics; never includes the Gemini API key).
+   */
+  getStatus() {
+    const gemini = readGeminiConfigFromLlmJson(this.#stateDir);
+    const uiProfile = this.#resolveActiveUiProfile();
+    return {
+      configured: gemini.configured,
+      path: LIVE_VOICE_PATH,
+      models: { ...LIVE_VOICE_MODELS },
+      defaultModel: DEFAULT_LIVE_VOICE_MODEL,
+      transcribeModel: DEFAULT_LIVE_TRANSCRIBE_MODEL,
+      uiProfile,
+      speakingRate: uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE,
+      activeSessions: this.#sessions.size,
+      maxConcurrentSessions: this.#maxConcurrentSessions,
+    };
+  }
+
+  handleUpgrade(req, socket, head = Buffer.alloc(0)) {
+    const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
+    const wsKey = String(req.headers['sec-websocket-key'] || '').trim();
+    if (upgradeHeader !== 'websocket' || !wsKey) {
+      return writeHttpRejection(socket, 400, 'Bad Request', {
+        ok: false,
+        error: 'Invalid WebSocket upgrade headers',
+      });
+    }
+
+    if (this.#bridgeToken) {
+      const authHeader = req.headers.authorization || '';
+      if (!constantTimeBearerMatch(authHeader, this.#bridgeToken)) {
+        return writeHttpRejection(socket, 401, 'Unauthorized', {
+          ok: false,
+          error: 'Unauthorized',
+        });
+      }
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || LIVE_VOICE_PATH, 'http://127.0.0.1');
+    } catch {
+      return writeHttpRejection(socket, 400, 'Bad Request', {
+        ok: false,
+        error: 'Invalid request URL',
+      });
+    }
+
+    const mode = (parsedUrl.searchParams.get('mode') || 'voice').trim().toLowerCase();
+    const requestedModel = (parsedUrl.searchParams.get('model') || '').trim();
+    const language = (parsedUrl.searchParams.get('lang') || 'de').trim();
+    const localVoice = (parsedUrl.searchParams.get('localVoice') || '').trim();
+    const uiProfile = this.#resolveActiveUiProfile(parsedUrl.searchParams.get('profile') || '');
+
+    let resolvedModel;
+    try {
+      resolvedModel = resolveLiveModel({ mode, model: requestedModel });
+    } catch (err) {
+      return writeHttpRejection(socket, 400, 'Bad Request', {
+        ok: false,
+        error: err?.message || 'Invalid live voice parameters',
+      });
+    }
+
+    if (this.#sessions.size >= this.#maxConcurrentSessions) {
+      return writeHttpRejection(socket, 429, 'Too Many Requests', {
+        ok: false,
+        error: 'Too many active live voice sessions',
+        fallback: 'rest',
+      });
+    }
+
+    const gemini = readGeminiConfigFromLlmJson(this.#stateDir);
+    if (!gemini.configured) {
+      return writeHttpRejection(socket, 503, 'Service Unavailable', {
+        ok: false,
+        error: 'Gemini Live voice is not configured in llm.json',
+        fallback: 'rest',
+      });
+    }
+
+    const acceptKey = crypto
+      .createHash('sha1')
+      .update(`${wsKey}${WS_GUID}`, 'utf8')
+      .digest('base64');
+
+    const handshake = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${acceptKey}`,
+      '',
+      '',
+    ].join('\r\n');
+
+    try {
+      socket.write(handshake);
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    const voiceName = resolveLiveVoiceName(localVoice);
+    const speakingRate = uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE;
+    const setupMessage = buildGeminiBidiSetupMessage({
+      model: resolvedModel,
+      mode,
+      uiProfile,
+      language,
+      localVoice,
+    });
+
+    const session = {
+      id: `lv_${crypto.randomBytes(6).toString('hex')}`,
+      socket,
+      upstream: null,
+      ready: false,
+      closed: false,
+      model: resolvedModel,
+      mode,
+      uiProfile,
+      speakingRate,
+      voiceName,
+      pendingUpstreamMessages: [],
+      apiKey: gemini.apiKey,
+    };
+    this.#sessions.add(session);
+
+    const sendClientJson = (obj) => {
+      if (session.closed || socket.destroyed || !socket.writable) return;
+      try {
+        socket.write(encodeWsFrame(0x01, Buffer.from(JSON.stringify(obj), 'utf8')));
+      } catch {
+        closeSession(1011, 'Write failed');
+      }
+    };
+
+    const sendUpstreamJson = (obj) => {
+      const serialized = JSON.stringify(obj);
+      const up = session.upstream;
+      if (session.ready && up && up.readyState === 1) {
+        try {
+          up.send(serialized);
+        } catch (err) {
+          sendClientJson({
+            type: 'error',
+            error: scrubSecret(err?.message || 'Upstream send failed', session.apiKey),
+            fallback: 'rest',
+          });
+        }
+      } else if (!session.closed) {
+        if (session.pendingUpstreamMessages.length < 32) {
+          session.pendingUpstreamMessages.push(serialized);
+        }
+      }
+    };
+
+    const closeSession = (code = 1000, reason = '') => {
+      if (session.closed) return;
+      session.closed = true;
+      this.#sessions.delete(session);
+      if (!socket.destroyed && socket.writable) {
+        try {
+          const reasonBuf = Buffer.from(String(reason || '').slice(0, 100), 'utf8');
+          const closePayload = Buffer.alloc(2 + reasonBuf.length);
+          closePayload.writeUInt16BE(code, 0);
+          reasonBuf.copy(closePayload, 2);
+          socket.write(encodeWsFrame(0x08, closePayload));
+        } catch {
+          // Ignore write errors during shutdown
+        }
+        try {
+          socket.end();
+        } catch {
+          socket.destroy();
+        }
+        // The peer may never answer the close; do not leak the half-open socket.
+        setTimeout(() => socket.destroy(), SOCKET_CLOSE_GRACE_MS).unref();
+      }
+      if (session.upstream) {
+        try {
+          session.upstream.close?.(1000, 'Session closed');
+        } catch {
+          // Ignore upstream close errors
+        }
+        session.upstream = null;
+      }
+    };
+    session.close = closeSession;
+
+    sendClientJson({
+      type: 'session.open',
+      sessionId: session.id,
+      model: resolvedModel,
+      mode,
+      uiProfile,
+      speakingRate,
+      voiceName,
+    });
+
+    // Open upstream Gemini BidiGenerateContent WebSocket strictly on the Brain.
+    try {
+      const upstream = this.#openUpstream({
+        apiKey: gemini.apiKey,
+        setupMessage,
+        session: {
+          id: session.id,
+          model: resolvedModel,
+          mode,
+          uiProfile,
+          language,
+          voiceName,
+          speakingRate,
+        },
+      });
+      session.upstream = upstream;
+
+      const onUpstreamOpen = () => {
+        if (session.closed) return;
+        try {
+          upstream.send(JSON.stringify(setupMessage));
+        } catch (err) {
+          sendClientJson({
+            type: 'error',
+            error: scrubSecret(err?.message || 'Upstream setup failed', session.apiKey),
+            fallback: 'rest',
+          });
+          closeSession(1011, 'Upstream setup failed');
+        }
+      };
+
+      // Gemini accepts no further messages until it has confirmed the setup.
+      const onSetupComplete = () => {
+        session.ready = true;
+        try {
+          while (session.pendingUpstreamMessages.length > 0) {
+            upstream.send(session.pendingUpstreamMessages.shift());
+          }
+        } catch (err) {
+          sendClientJson({
+            type: 'error',
+            error: scrubSecret(err?.message || 'Upstream send failed', session.apiKey),
+            fallback: 'rest',
+          });
+          closeSession(1011, 'Upstream send failed');
+          return;
+        }
+        sendClientJson({ type: 'session.ready', model: resolvedModel, mode });
+      };
+
+      const onUpstreamMessage = (eventOrData) => {
+        if (session.closed) return;
+        const raw = typeof eventOrData === 'object' && eventOrData !== null && 'data' in eventOrData
+          ? eventOrData.data
+          : eventOrData;
+        let text = '';
+        if (typeof raw === 'string') {
+          text = raw;
+        } else if (Buffer.isBuffer(raw)) {
+          text = raw.toString('utf8');
+        } else if (raw instanceof ArrayBuffer) {
+          text = Buffer.from(raw).toString('utf8');
+        } else {
+          text = String(raw ?? '');
+        }
+        if (!session.ready) {
+          let isSetupComplete = false;
+          try {
+            isSetupComplete = Boolean(JSON.parse(text)?.setupComplete);
+          } catch {
+            // Not JSON: relay unchanged below
+          }
+          if (isSetupComplete) {
+            onSetupComplete();
+            return;
+          }
+        }
+        const safeText = scrubSecret(text, session.apiKey);
+        if (!socket.destroyed && socket.writable) {
+          try {
+            socket.write(encodeWsFrame(0x01, Buffer.from(safeText, 'utf8')));
+          } catch {
+            closeSession(1011, 'Client write failed');
+          }
+        }
+      };
+
+      const onUpstreamError = (err) => {
+        if (session.closed) return;
+        const msg = scrubSecret(err?.message || err?.error?.message || 'Upstream live voice error', session.apiKey);
+        sendClientJson({ type: 'error', error: msg, fallback: 'rest' });
+        closeSession(1011, 'Upstream error');
+      };
+
+      const onUpstreamClose = () => {
+        if (session.closed) return;
+        if (!session.ready) {
+          // Gemini rejects a bad key, model or quota by closing before setupComplete.
+          sendClientJson({ type: 'error', error: 'Upstream closed before the session was ready', fallback: 'rest' });
+          closeSession(1011, 'Upstream setup failed');
+          return;
+        }
+        closeSession(1000, 'Upstream closed');
+      };
+
+      if (typeof upstream.addEventListener === 'function') {
+        upstream.addEventListener('open', onUpstreamOpen);
+        upstream.addEventListener('message', onUpstreamMessage);
+        upstream.addEventListener('error', onUpstreamError);
+        upstream.addEventListener('close', onUpstreamClose);
+      } else if (typeof upstream.on === 'function') {
+        upstream.on('open', onUpstreamOpen);
+        upstream.on('message', onUpstreamMessage);
+        upstream.on('error', onUpstreamError);
+        upstream.on('close', onUpstreamClose);
+      }
+
+      if (upstream.readyState === 1) {
+        onUpstreamOpen();
+      }
+    } catch (err) {
+      sendClientJson({
+        type: 'error',
+        error: scrubSecret(err?.message || 'Could not open upstream live voice connection', session.apiKey),
+        fallback: 'rest',
+      });
+      closeSession(1011, 'Upstream connect failed');
+      return;
+    }
+
+    let rxBuf = Buffer.alloc(0);
+    const processChunk = (chunk) => {
+      if (session.closed || !chunk || chunk.length === 0) return;
+      rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
+      const { frames, remainder, error } = decodeWsFrames(rxBuf);
+      rxBuf = remainder;
+      if (error) {
+        closeSession(error.code, error.reason);
+        return;
+      }
+      for (const frame of frames) {
+        if (!frame.fin || frame.opcode === 0x00) {
+          closeSession(1003, 'Fragmented frames are not supported');
+          return;
+        }
+        if (frame.opcode === 0x08) {
+          closeSession(1000, 'Client closed');
+          return;
+        }
+        if (frame.opcode === 0x09) {
+          if (!socket.destroyed && socket.writable) {
+            socket.write(encodeWsFrame(0x0a, frame.payload));
+          }
+          continue;
+        }
+        if (frame.opcode === 0x0a) {
+          continue;
+        }
+        if (frame.opcode === 0x02) {
+          // Binary PCM16 16 kHz mono chunk -> Gemini realtimeInput.audio
+          sendUpstreamJson({
+            realtimeInput: {
+              audio: {
+                mimeType: 'audio/pcm;rate=16000',
+                data: frame.payload.toString('base64'),
+              },
+            },
+          });
+          continue;
+        }
+        if (frame.opcode === 0x01) {
+          let msg;
+          try {
+            msg = JSON.parse(frame.payload.toString('utf8'));
+          } catch {
+            sendClientJson({ type: 'error', error: 'Invalid JSON frame' });
+            continue;
+          }
+          if (!msg || typeof msg !== 'object') continue;
+          if (msg.type === 'audio' && typeof msg.dataBase64 === 'string' && msg.dataBase64.trim()) {
+            sendUpstreamJson({
+              realtimeInput: {
+                audio: {
+                  mimeType: typeof msg.mimeType === 'string' && msg.mimeType.trim()
+                    ? msg.mimeType.trim()
+                    : 'audio/pcm;rate=16000',
+                  data: msg.dataBase64.trim(),
+                },
+              },
+            });
+          } else if (msg.type === 'end_turn') {
+            sendUpstreamJson({ realtimeInput: { audioStreamEnd: true } });
+          } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+            sendUpstreamJson({
+              clientContent: {
+                turns: [{ role: 'user', parts: [{ text: msg.text.trim() }] }],
+                turnComplete: true,
+              },
+            });
+          }
+        }
+      }
+    };
+
+    socket.on('data', processChunk);
+    // http sockets are half-open: a client FIN emits 'end' but no 'close' until we end our side.
+    socket.on('end', () => closeSession(1000, 'Socket ended'));
+    socket.on('close', () => closeSession(1000, 'Socket closed'));
+    socket.on('error', () => closeSession(1011, 'Socket error'));
+
+    if (head && head.length > 0) {
+      processChunk(head);
+    }
+  }
+
+  #openUpstream({ apiKey, setupMessage, session }) {
+    const baseUrl = this.#upstreamUrl;
+    if (this.#upstreamFactory) {
+      return this.#upstreamFactory(baseUrl, {
+        headers: { 'x-goog-api-key': apiKey },
+        setupMessage,
+        session,
+      });
+    }
+    const separator = baseUrl.includes('?') ? '&' : '?';
+    const upstreamWithKey = `${baseUrl}${separator}key=${encodeURIComponent(apiKey)}`;
+    const ws = new WebSocket(upstreamWithKey);
+    // Gemini sends its JSON in binary frames; the default 'blob' cannot be read synchronously.
+    ws.binaryType = 'arraybuffer';
+    return ws;
+  }
+
+  closeAll() {
+    for (const session of [...this.#sessions]) {
+      session.close?.(1001, 'Server shutting down');
+    }
+    this.#sessions.clear();
+  }
+}

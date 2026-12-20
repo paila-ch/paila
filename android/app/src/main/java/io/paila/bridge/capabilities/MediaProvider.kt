@@ -59,6 +59,107 @@ import kotlin.math.sqrt
  */
 class MediaProvider(private val context: Context) {
 
+    enum class InteractiveRecordingRejectReason {
+        TOO_SHORT,
+        SILENT
+    }
+
+    data class InteractiveRecordingCheck(
+        val ok: Boolean,
+        val rejectReason: InteractiveRecordingRejectReason?,
+        val durationMs: Long,
+        val rmsAmplitude: Double,
+        val rmsDb: Double,
+        val peakFrameRms: Double
+    )
+
+    companion object {
+        const val MIN_INTERACTIVE_DURATION_MS = 400L
+        const val MIN_INTERACTIVE_RMS_DB = -42.0
+        const val MIN_INTERACTIVE_RMS_AMPLITUDE = 350.0
+        const val ACTIVE_FRAME_MS = 200L
+
+        /** Minimum PCM16 mono bytes required for an interactive recording (12,800 bytes at 16 kHz = 0.4 s). */
+        fun minInteractivePcmBytes(sampleRate: Int = 16_000): Int {
+            val safeRate = sampleRate.coerceAtLeast(8_000)
+            return ((safeRate.toLong() * 2L * MIN_INTERACTIVE_DURATION_MS) / 1000L).toInt()
+        }
+
+        /** Computes overall RMS amplitude and dBFS for little-endian 16-bit mono PCM bytes. */
+        fun computePcm16Rms(pcm: ByteArray): Pair<Double, Double> {
+            val sampleCount = pcm.size / 2
+            if (sampleCount <= 0) return 0.0 to -96.0
+            val bb = ByteBuffer.wrap(pcm, 0, sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+            var sumSq = 0.0
+            for (i in 0 until sampleCount) {
+                val s = bb.short.toDouble()
+                sumSq += s * s
+            }
+            val rms = sqrt(sumSq / sampleCount.toDouble())
+            val rmsDb = if (rms > 0.0) 20.0 * log10(rms / 32768.0) else -96.0
+            return rms to rmsDb
+        }
+
+        /** Computes the maximum RMS amplitude across 200 ms frames so brief speech isn't diluted by trailing silence. */
+        fun computePeakFrameRms(pcm: ByteArray, sampleRate: Int = 16_000): Double {
+            val totalSamples = pcm.size / 2
+            if (totalSamples <= 0) return 0.0
+            val safeRate = sampleRate.coerceAtLeast(8_000)
+            val frameSamples = max(1, ((safeRate.toLong() * ACTIVE_FRAME_MS) / 1000L).toInt())
+            val bb = ByteBuffer.wrap(pcm, 0, totalSamples * 2).order(ByteOrder.LITTLE_ENDIAN)
+            var peakRms = 0.0
+            var offset = 0
+            while (offset < totalSamples) {
+                val len = minOf(frameSamples, totalSamples - offset)
+                // A short tail is mostly the stop tap itself and would look loud on its own.
+                if (offset > 0 && len * 2 < frameSamples) break
+                var sumSq = 0.0
+                for (i in 0 until len) {
+                    val s = bb.short.toDouble()
+                    sumSq += s * s
+                }
+                val frameRms = sqrt(sumSq / len.toDouble())
+                if (frameRms > peakRms) peakRms = frameRms
+                offset += len
+            }
+            return peakRms
+        }
+
+        /**
+         * Validates duration (>= 0.4 s / >= 12,800 bytes at 16 kHz) and speech energy
+         * (overall RMS >= -42 dBFS or active-frame RMS >= 350) before uploading a voice clip.
+         */
+        fun evaluateInteractivePcm(pcm: ByteArray, sampleRate: Int = 16_000): InteractiveRecordingCheck {
+            val safeRate = sampleRate.coerceAtLeast(8_000)
+            val durationMs = (pcm.size.toLong() * 1000L) / (safeRate.toLong() * 2L)
+            val minBytes = minInteractivePcmBytes(safeRate)
+            if (pcm.size < minBytes) {
+                return InteractiveRecordingCheck(
+                    ok = false,
+                    rejectReason = InteractiveRecordingRejectReason.TOO_SHORT,
+                    durationMs = durationMs,
+                    rmsAmplitude = 0.0,
+                    rmsDb = -96.0,
+                    peakFrameRms = 0.0
+                )
+            }
+            val (rms, rmsDb) = computePcm16Rms(pcm)
+            val peakFrameRms = computePeakFrameRms(pcm, safeRate)
+            val audible = rmsDb >= MIN_INTERACTIVE_RMS_DB || peakFrameRms >= MIN_INTERACTIVE_RMS_AMPLITUDE
+            return InteractiveRecordingCheck(
+                ok = audible,
+                rejectReason = if (audible) null else InteractiveRecordingRejectReason.SILENT,
+                durationMs = durationMs,
+                rmsAmplitude = rms,
+                rmsDb = rmsDb,
+                peakFrameRms = peakFrameRms
+            )
+        }
+
+        fun hasAudibleSpeech(pcm: ByteArray, sampleRate: Int = 16_000): Boolean =
+            evaluateInteractivePcm(pcm, sampleRate).ok
+    }
+
     private val ttsLock = Any()
     private val cameraLock = Any()
     private val micLock = Any()
@@ -69,6 +170,8 @@ class MediaProvider(private val context: Context) {
     @Volatile private var interactiveThread: Thread? = null
     @Volatile private var interactivePcmOut: ByteArrayOutputStream? = null
     @Volatile private var interactiveSampleRate: Int = 16_000
+    @Volatile var lastInteractiveRejectReason: InteractiveRecordingRejectReason? = null
+        private set
     @Volatile private var ttsReady = false
     @Volatile private var tts: TextToSpeech? = null
     @Volatile private var speakingNow = false
@@ -329,7 +432,10 @@ class MediaProvider(private val context: Context) {
             true
         }
 
-    /** Stops the active in-app recording session and returns the encoded WAV bytes (or null if empty). */
+    /**
+     * Stops the active in-app recording session and returns the encoded WAV bytes,
+     * or null if the clip is too short (< 0.4 s) or silent (below speech energy threshold).
+     */
     fun stopInteractiveRecording(): ByteArray? {
         val thread: Thread?
         val out: ByteArrayOutputStream?
@@ -348,7 +454,12 @@ class MediaProvider(private val context: Context) {
             Thread.currentThread().interrupt()
         }
         val pcm = if (out != null) synchronized(out) { out.toByteArray() } else ByteArray(0)
-        if (pcm.size < 1600) return null
+        val check = evaluateInteractivePcm(pcm, rate)
+        if (!check.ok) {
+            lastInteractiveRejectReason = check.rejectReason
+            return null
+        }
+        lastInteractiveRejectReason = null
         return wrapWavPcm16Mono(pcm, rate)
     }
 
@@ -455,8 +566,9 @@ class MediaProvider(private val context: Context) {
             }
         }
         val batchId = UUID.randomUUID().toString()
+        val fallbackRate = PailaTheme.defaultTtsRateForProfile(PailaTheme.uiProfile(context))
         val rawRate = rate ?: PailaTheme.ttsRate(context)
-        val safeRate = (if (rawRate.isFinite()) rawRate else PailaTheme.DEFAULT_TTS_RATE).coerceIn(0.4f, 2.5f)
+        val safeRate = (if (rawRate.isFinite()) rawRate else fallbackRate).coerceIn(0.4f, 2.5f)
         val safePitch = (if (pitch.isFinite()) pitch else 1.0f).coerceIn(0.5f, 2.0f)
         var queued = 0
         var lastResult = TextToSpeech.ERROR

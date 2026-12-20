@@ -507,17 +507,24 @@ object PailaHumanFormatter {
 
     /** A paused bridge always wins: pending approvals cannot execute until the owner resumes. */
     fun resolveCompanionState(paused: Boolean, pendingApprovals: Int): CompanionState =
-        resolveCompanionState(paused, pendingApprovals, runningOrderTitle = null, brainReachable = true)
+        resolveCompanionState(
+            paused = paused,
+            pendingApprovals = pendingApprovals,
+            runningOrderTitle = null,
+            brainReachable = true,
+            internetReachable = true
+        )
 
     fun resolveCompanionState(
         paused: Boolean,
         pendingApprovals: Int,
         runningOrderTitle: String? = null,
-        brainReachable: Boolean = true
+        brainReachable: Boolean = true,
+        internetReachable: Boolean = true
     ): CompanionState = when {
         paused -> CompanionState.PAUSED
         pendingApprovals > 0 -> CompanionState.WAITING_APPROVAL
-        !brainReachable -> CompanionState.OFFLINE
+        !brainReachable || !internetReachable -> CompanionState.OFFLINE
         !runningOrderTitle.isNullOrBlank() -> CompanionState.WORKING
         else -> CompanionState.LIVE
     }
@@ -526,7 +533,9 @@ object PailaHumanFormatter {
         state: CompanionState,
         locale: UiLocale,
         runningOrderTitle: String? = null,
-        runningStepLabel: String? = null
+        runningStepLabel: String? = null,
+        brainReachable: Boolean = true,
+        internetReachable: Boolean = true
     ): CompanionHeadline = when (state) {
         CompanionState.LIVE -> CompanionHeadline(
             pick(locale, de = "Ich bin wach und für dich da.", en = "I'm awake and here for you."),
@@ -574,15 +583,47 @@ object PailaHumanFormatter {
                 en = "I won't act on anything until you tap “Resume”."
             )
         )
-        CompanionState.OFFLINE -> CompanionHeadline(
-            pick(locale, de = "Mein Gehirn schläft gerade.", en = "My brain is asleep."),
-            pick(
-                locale,
-                de = "Tippe auf „Aufwecken“, damit ich wieder antworten kann.",
-                en = "Tap “Wake up” so I can answer again."
+        CompanionState.OFFLINE -> if (brainReachable && !internetReachable) {
+            CompanionHeadline(
+                pick(locale, de = "Gerade kein Internet", en = "No internet right now"),
+                pick(
+                    locale,
+                    de = "Uhrzeit, Termine und Wecker laufen weiter. Sobald die Verbindung wieder da ist, bin ich wieder für dich da.",
+                    en = "Clock, schedule, and alarms keep working. As soon as the connection returns, I'll be right back."
+                )
             )
-        )
+        } else {
+            CompanionHeadline(
+                pick(locale, de = "Mein Gehirn schläft gerade.", en = "My brain is asleep."),
+                pick(
+                    locale,
+                    de = "Tippe auf „Aufwecken“, damit ich wieder antworten kann.",
+                    en = "Tap “Wake up” so I can answer again."
+                )
+            )
+        }
     }
+
+    /** Calm, jargon-free spoken response when the user taps Talk while internet is unavailable. */
+    fun offlineSpeechPrompt(locale: UiLocale): String = pick(
+        locale,
+        de = "Ich habe gerade kein Internet und kann dir im Moment leider nicht helfen. Sobald die Verbindung wieder da ist, bin ich wieder für dich da.",
+        en = "I don't have internet right now and can't help at the moment. As soon as the connection returns, I'll be here for you again."
+    )
+
+    /** Calm local whisper shown when an accidental tap or silent recording is rejected on-device. */
+    fun silentRecordingWhisper(locale: UiLocale): String = pick(
+        locale,
+        de = "Ich habe nichts gehört — versuch es gerne nochmal.",
+        en = "I didn't hear anything — feel free to try again."
+    )
+
+    /** Once-per-outage calm preface when temporarily falling back to the local on-device voice. */
+    fun localVoiceFallbackPreface(locale: UiLocale): String = pick(
+        locale,
+        de = "Meine Stimme klingt heute kurz etwas anders — ich bin aber wie immer für dich da.",
+        en = "My voice sounds a little different for a moment today — I'm still right here for you as always."
+    )
 
     /** Top-bar chip label: power saver wins over the docked / pocket hint. */
     fun formatModeLabel(modeHint: String, powerSave: Boolean, locale: UiLocale): String = when {

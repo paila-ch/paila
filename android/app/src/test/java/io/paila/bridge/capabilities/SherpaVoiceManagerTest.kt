@@ -1,6 +1,9 @@
 package io.paila.bridge.capabilities
 
 import io.paila.bridge.ui.PailaTheme
+import io.paila.bridge.ui.UiProfile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -310,5 +313,62 @@ class SherpaVoiceManagerTest {
         assertFalse(SherpaVoiceManager.resolveVoiceInputAvailable(PailaTheme.STT_SYSTEM, hasSpeechRecognizer = false))
         assertTrue(SherpaVoiceManager.resolveVoiceInputAvailable(PailaTheme.STT_SYSTEM, hasSpeechRecognizer = true))
         assertTrue(SherpaVoiceManager.resolveVoiceInputAvailable(PailaTheme.STT_IN_APP, hasSpeechRecognizer = false))
+    }
+
+    @Test
+    fun `resolveTtsRate defaults to 0_7f in SIMPLE mode unless caregiver overrides`() {
+        assertEquals(0.7f, PailaTheme.resolveTtsRate(storedRate = null, profile = UiProfile.SIMPLE))
+        assertEquals(1.0f, PailaTheme.resolveTtsRate(storedRate = null, profile = UiProfile.STANDARD))
+        assertEquals(1.15f, PailaTheme.resolveTtsRate(storedRate = 1.15f, profile = UiProfile.SIMPLE))
+        assertEquals(0.85f, PailaTheme.resolveTtsRate(storedRate = 0.85f, profile = UiProfile.STANDARD))
+        assertEquals(0.7f, PailaTheme.resolveTtsRate(storedRate = Float.NaN, profile = UiProfile.SIMPLE))
+        assertEquals(1.0f, PailaTheme.resolveTtsRate(storedRate = Float.NaN, profile = UiProfile.STANDARD))
+    }
+
+    @Test
+    fun `MediaProvider interactive silence and duration pre-check rejects taps and silence`() {
+        assertEquals(12_800, MediaProvider.minInteractivePcmBytes(16_000))
+
+        // Too short (< 0.4 s / < 12,800 bytes at 16 kHz) even if loud
+        val shortLoud = pcm16Constant(sampleCount = 4_000, amplitude = 2000)
+        val shortCheck = MediaProvider.evaluateInteractivePcm(shortLoud, 16_000)
+        assertFalse(shortCheck.ok)
+        assertEquals(MediaProvider.InteractiveRecordingRejectReason.TOO_SHORT, shortCheck.rejectReason)
+        assertFalse(MediaProvider.hasAudibleSpeech(shortLoud, 16_000))
+
+        // Long enough (>= 0.4 s) but pure silence
+        val silent = ByteArray(16_000)
+        val silentCheck = MediaProvider.evaluateInteractivePcm(silent, 16_000)
+        assertFalse(silentCheck.ok)
+        assertEquals(MediaProvider.InteractiveRecordingRejectReason.SILENT, silentCheck.rejectReason)
+
+        // Long enough but low background hum (amplitude 40 -> ~ -58 dB)
+        val lowHum = pcm16Constant(sampleCount = 8_000, amplitude = 40)
+        assertFalse(MediaProvider.hasAudibleSpeech(lowHum, 16_000))
+
+        // Long enough with audible speech (>= 12,800 bytes, amplitude 1200)
+        val speech = pcm16Constant(sampleCount = 8_000, amplitude = 1200)
+        val speechCheck = MediaProvider.evaluateInteractivePcm(speech, 16_000)
+        assertTrue(speechCheck.ok)
+        assertNull(speechCheck.rejectReason)
+
+        // Brief speech followed by 2 seconds of silence still passes via active-frame RMS
+        val briefSpeech = pcm16Constant(sampleCount = 3_200, amplitude = 900)
+        val trailingSilence = ByteArray(64_000)
+        val mixed = ByteArray(briefSpeech.size + trailingSilence.size)
+        System.arraycopy(briefSpeech, 0, mixed, 0, briefSpeech.size)
+        assertTrue(MediaProvider.hasAudibleSpeech(mixed, 16_000))
+
+        // A few ms of tap noise in the trailing partial frame is not speech
+        val tapTail = ByteArray(64_000) + pcm16Constant(sampleCount = 80, amplitude = 1000)
+        assertFalse(MediaProvider.hasAudibleSpeech(tapTail, 16_000))
+    }
+
+    private fun pcm16Constant(sampleCount: Int, amplitude: Short): ByteArray {
+        val bb = ByteBuffer.allocate(sampleCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until sampleCount) {
+            bb.putShort(amplitude)
+        }
+        return bb.array()
     }
 }

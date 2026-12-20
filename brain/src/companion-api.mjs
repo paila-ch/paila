@@ -103,6 +103,7 @@ export class CompanionApiServer {
   #devopsService;
   #skillManager;
   #voiceAdvisor;
+  #liveVoiceProxy;
   #uiProfileStore;
   #isOrderBusy;
   #onExecuteOrder;
@@ -127,6 +128,7 @@ export class CompanionApiServer {
     devopsService = null,
     skillManager = null,
     voiceAdvisor = null,
+    liveVoiceProxy = null,
     uiProfileStore = null,
     isOrderBusy = null,
     onExecuteOrder = null,
@@ -153,6 +155,7 @@ export class CompanionApiServer {
     this.#devopsService = devopsService;
     this.#skillManager = skillManager;
     this.#voiceAdvisor = voiceAdvisor;
+    this.#liveVoiceProxy = liveVoiceProxy;
     this.#uiProfileStore = uiProfileStore;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
@@ -187,6 +190,10 @@ export class CompanionApiServer {
       });
     });
 
+    server.on('upgrade', (req, socket, head) => {
+      this.#handleUpgrade(req, socket, head);
+    });
+
     await new Promise((resolve, reject) => {
       const onError = (err) => {
         server.off('listening', onListening);
@@ -206,6 +213,7 @@ export class CompanionApiServer {
   }
 
   async stop() {
+    this.#liveVoiceProxy?.closeAll?.();
     const server = this.#server;
     if (!server) return;
     this.#server = null;
@@ -213,6 +221,66 @@ export class CompanionApiServer {
       server.close(() => resolve());
       server.closeAllConnections?.();
     });
+  }
+
+  #writeUpgradeError(socket, statusCode, reasonPhrase, payload) {
+    if (!socket || socket.destroyed) return;
+    const body = JSON.stringify(payload);
+    const response = [
+      `HTTP/1.1 ${statusCode} ${reasonPhrase}`,
+      'Content-Type: application/json; charset=utf-8',
+      `Content-Length: ${Buffer.byteLength(body, 'utf8')}`,
+      'Connection: close',
+      '',
+      body,
+    ].join('\r\n');
+    try {
+      socket.once('finish', () => socket.destroy());
+      socket.end(response);
+    } catch {
+      socket.destroy();
+    }
+  }
+
+  #handleUpgrade(req, socket, head) {
+    // Node detaches its own handler on upgrade; an unhandled reset would crash the Brain.
+    socket.on('error', () => socket.destroy());
+
+    let pathname = '';
+    try {
+      pathname = new URL(req.url || '/', `http://${this.#host}`).pathname;
+    } catch {
+      return this.#writeUpgradeError(socket, 400, 'Bad Request', { ok: false, error: 'Invalid request URL' });
+    }
+
+    if (pathname !== '/voice/live') {
+      return this.#writeUpgradeError(socket, 404, 'Not Found', { ok: false, error: 'Not found' });
+    }
+
+    if (this.#bridgeToken) {
+      const authHeader = req.headers.authorization || '';
+      if (!constantTimeTokenMatch(authHeader, this.#bridgeToken)) {
+        return this.#writeUpgradeError(socket, 401, 'Unauthorized', { ok: false, error: 'Unauthorized' });
+      }
+    }
+
+    if (!this.#liveVoiceProxy || typeof this.#liveVoiceProxy.handleUpgrade !== 'function') {
+      return this.#writeUpgradeError(socket, 503, 'Service Unavailable', {
+        ok: false,
+        error: 'Live voice proxy is not available',
+        fallback: 'rest',
+      });
+    }
+
+    try {
+      this.#liveVoiceProxy.handleUpgrade(req, socket, head);
+    } catch (err) {
+      this.#writeUpgradeError(socket, 500, 'Internal Server Error', {
+        ok: false,
+        error: err?.message || 'Live voice upgrade failed',
+        fallback: 'rest',
+      });
+    }
   }
 
   async #handleRequest(req, res) {
@@ -729,6 +797,57 @@ export class CompanionApiServer {
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: err?.message || 'Could not load calendar events', events: [] });
       }
+    }
+
+    if (method === 'POST' && pathname === '/voice/transcribe') {
+      if (!this.#httpRunner || typeof this.#httpRunner.transcribeAudio !== 'function') {
+        return sendJson(res, 503, { ok: false, error: 'Voice transcription runner is not available' });
+      }
+      const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
+      if (typeof body.dataBase64 !== 'string' || !body.dataBase64.trim()) {
+        return sendJson(res, 400, { ok: false, error: 'dataBase64 is required' });
+      }
+      if (body.mimeType !== undefined && typeof body.mimeType !== 'string') {
+        return sendJson(res, 400, { ok: false, error: 'mimeType must be a string' });
+      }
+      if (body.language !== undefined && typeof body.language !== 'string') {
+        return sendJson(res, 400, { ok: false, error: 'language must be a string' });
+      }
+      if (body.model !== undefined && typeof body.model !== 'string') {
+        return sendJson(res, 400, { ok: false, error: 'model must be a string' });
+      }
+      const result = await this.#httpRunner.transcribeAudio({
+        dataBase64: body.dataBase64,
+        mimeType: body.mimeType || 'audio/wav',
+        language: body.language || 'de',
+        model: body.model || '',
+      });
+      if (!result?.ok) {
+        const status = Number.isInteger(result?.status)
+          ? result.status
+          : (result?.code === 'NOT_CONFIGURED' ? 503 : result?.code === 'INVALID_INPUT' ? 400 : 502);
+        return sendJson(res, status, {
+          ok: false,
+          error: result?.error || 'Voice transcription failed',
+          ...(result?.code ? { code: result.code } : {}),
+          ...(result?.model ? { model: result.model } : {}),
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        transcript: result.transcript,
+        model: result.model,
+      });
+    }
+
+    if (method === 'GET' && pathname === '/voice/live/status') {
+      if (!this.#liveVoiceProxy || typeof this.#liveVoiceProxy.getStatus !== 'function') {
+        return sendJson(res, 200, {
+          ok: true,
+          liveVoice: { configured: false, path: '/voice/live', activeSessions: 0 },
+        });
+      }
+      return sendJson(res, 200, { ok: true, liveVoice: this.#liveVoiceProxy.getStatus() });
     }
 
     if (method === 'GET' && pathname === '/ui-profile') {

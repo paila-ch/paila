@@ -535,4 +535,75 @@ class PailaHumanFormatterTest {
             java.util.Locale.setDefault(prevLocale)
         }
     }
+
+    @Test
+    fun offlineCopySeparatesInternetDownFromBrainDownWithZeroJargon() {
+        assertEquals(
+            CompanionState.OFFLINE,
+            PailaHumanFormatter.resolveCompanionState(
+                paused = false,
+                pendingApprovals = 0,
+                runningOrderTitle = null,
+                brainReachable = true,
+                internetReachable = false
+            )
+        )
+        assertEquals(
+            CompanionState.OFFLINE,
+            PailaHumanFormatter.resolveCompanionState(
+                paused = false,
+                pendingApprovals = 0,
+                runningOrderTitle = null,
+                brainReachable = false,
+                internetReachable = true
+            )
+        )
+
+        val noInternetDe = PailaHumanFormatter.formatHeadline(
+            state = CompanionState.OFFLINE,
+            locale = UiLocale.DE,
+            brainReachable = true,
+            internetReachable = false
+        )
+        assertEquals("Gerade kein Internet", noInternetDe.headline)
+        assertTrue(noInternetDe.subtext.contains("Verbindung"))
+
+        val noInternetEn = PailaHumanFormatter.formatHeadline(
+            state = CompanionState.OFFLINE,
+            locale = UiLocale.EN,
+            brainReachable = true,
+            internetReachable = false
+        )
+        assertEquals("No internet right now", noInternetEn.headline)
+
+        val brainDownDe = PailaHumanFormatter.formatHeadline(
+            state = CompanionState.OFFLINE,
+            locale = UiLocale.DE,
+            brainReachable = false,
+            internetReachable = false
+        )
+        assertEquals("Mein Gehirn schläft gerade.", brainDownDe.headline)
+
+        val forbidden = listOf("wlan", "api", "sherpa", "fehler")
+        val allUserFacingStrings = listOf(
+            noInternetDe.headline,
+            noInternetDe.subtext,
+            noInternetEn.headline,
+            noInternetEn.subtext,
+            brainDownDe.headline,
+            brainDownDe.subtext,
+            PailaHumanFormatter.offlineSpeechPrompt(UiLocale.DE),
+            PailaHumanFormatter.offlineSpeechPrompt(UiLocale.EN),
+            PailaHumanFormatter.silentRecordingWhisper(UiLocale.DE),
+            PailaHumanFormatter.silentRecordingWhisper(UiLocale.EN),
+            PailaHumanFormatter.localVoiceFallbackPreface(UiLocale.DE),
+            PailaHumanFormatter.localVoiceFallbackPreface(UiLocale.EN)
+        )
+        for (copy in allUserFacingStrings) {
+            val lower = copy.lowercase(java.util.Locale.ROOT)
+            for (word in forbidden) {
+                assertFalse("User-facing copy must never contain '$word': $copy", lower.contains(word))
+            }
+        }
+    }
 }

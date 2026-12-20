@@ -162,6 +162,7 @@ object PailaTheme {
     const val VOICE_KERSTIN = "kerstin"
     const val VOICE_THORSTEN = "thorsten"
     const val DEFAULT_TTS_RATE = 1.0f
+    const val SIMPLE_DEFAULT_TTS_RATE = 0.7f
     const val MIN_TTS_RATE = 0.5f
     const val MAX_TTS_RATE = 1.5f
 
@@ -220,15 +221,36 @@ object PailaTheme {
         prefs(context).edit().putString(KEY_LANG, value).apply()
     }
 
-    fun ttsRate(context: Context): Float =
-        sanitizeTtsRate(prefs(context).getFloat(KEY_TTS_RATE, DEFAULT_TTS_RATE))
+    fun defaultTtsRateForProfile(profile: UiProfile): Float =
+        if (profile == UiProfile.SIMPLE) SIMPLE_DEFAULT_TTS_RATE else DEFAULT_TTS_RATE
+
+    fun resolveTtsRate(storedRate: Float?, profile: UiProfile): Float {
+        val fallback = defaultTtsRateForProfile(profile)
+        return sanitizeTtsRate(storedRate ?: fallback, fallback)
+    }
+
+    fun hasExplicitTtsRate(context: Context): Boolean =
+        prefs(context).contains(KEY_TTS_RATE)
+
+    fun ttsRate(context: Context): Float {
+        val sp = prefs(context)
+        val profile = uiProfile(context)
+        val stored = if (sp.contains(KEY_TTS_RATE)) sp.getFloat(KEY_TTS_RATE, Float.NaN) else null
+        return resolveTtsRate(stored, profile)
+    }
 
     fun setTtsRate(context: Context, rate: Float) {
         prefs(context).edit().putFloat(KEY_TTS_RATE, sanitizeTtsRate(rate)).apply()
     }
 
-    fun sanitizeTtsRate(rate: Float): Float =
-        (if (rate.isFinite()) rate else DEFAULT_TTS_RATE).coerceIn(MIN_TTS_RATE, MAX_TTS_RATE)
+    fun clearTtsRateOverride(context: Context) {
+        prefs(context).edit().remove(KEY_TTS_RATE).apply()
+    }
+
+    fun sanitizeTtsRate(rate: Float, fallback: Float = DEFAULT_TTS_RATE): Float {
+        val safeFallback = (if (fallback.isFinite()) fallback else DEFAULT_TTS_RATE).coerceIn(MIN_TTS_RATE, MAX_TTS_RATE)
+        return (if (rate.isFinite()) rate else safeFallback).coerceIn(MIN_TTS_RATE, MAX_TTS_RATE)
+    }
 
     fun isValidTtsVoiceId(raw: String?): Boolean =
         raw != null && (raw in VOICE_VALUES || DYNAMIC_VOICE_ID_RE.matches(raw))

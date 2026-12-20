@@ -13,6 +13,7 @@ Quick browser-local QR onboarding: **[`https://paila.io/setup/`](https://paila.i
   - `memory-store.mjs` — Zero-native-dependency local-first JSONL episodic + hybrid semantic memory
   - `router.mjs` — 3-tier Edge/Fast/Frontier router with strict untrusted-input taint propagation
   - `edge-voice.mjs` — Edge Tier-0 PCM16 VAD, wake-word detection, local STT/TTS adapters
+  - `live-voice-proxy.mjs` — Bearer-authenticated loopback WebSocket `/voice/live` (status: `GET /voice/live/status`) to the Gemini Live API; the key stays in `llm.json`. REST fallback: `POST /voice/transcribe` (`{dataBase64, mimeType?, language?, model?}`)
   - `sip-voice.mjs` — SIP/VoIP call coordinator gated by `PolicyGate` Tier-2 approval
   - `approval-relay.mjs` — Deduplicated Tier-2 owner approval relay to the user's personal phone
   - `heartbeat.mjs` & `index.mjs` — Adaptive heartbeat daemon & CLI

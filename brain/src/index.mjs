@@ -25,6 +25,7 @@ import { GoogleAccountManager } from './google-account.mjs';
 import { PailaDevOpsService } from './devops-service.mjs';
 import { PailaSkillManager } from './skill-manager.mjs';
 import { VoiceAdvisor } from './voice-advisor.mjs';
+import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
@@ -693,6 +694,12 @@ export function createBrainRuntime(
     fetchFn,
   });
 
+  const liveVoiceProxy = new LiveVoiceProxy({
+    stateDir: cfg.stateDir,
+    bridgeToken: cfg.bridgeToken,
+    uiProfileStore,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -709,6 +716,7 @@ export function createBrainRuntime(
     devopsService,
     skillManager,
     voiceAdvisor,
+    liveVoiceProxy,
     isOrderBusy,
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
@@ -738,6 +746,7 @@ export function createBrainRuntime(
     skillManager,
     lanSetupServer,
     googleAccount,
+    liveVoiceProxy,
     companionApi,
     executeOrder,
     replyOrder,

@@ -5,9 +5,15 @@ import { buildConciseSummary } from './agy-runner.mjs';
 
 const VALID_PROVIDERS = new Set(['gemini', 'openai']);
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const DEFAULT_STT_MODEL = DEFAULT_GEMINI_MODEL;
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
 const MAX_CONVERSATIONS = 50;
 const MAX_TURNS_PER_CONVERSATION = 20;
+const MAX_STT_AUDIO_BYTES = 10 * 1024 * 1024;
+const AUDIO_MIME_RE = /^audio\/[a-zA-Z0-9.+-]{1,40}(?:;\s*[a-zA-Z0-9._=-]{1,40})*$/;
+// Checked together with length % 4; a repeated group overflows the regex stack on multi-MB clips.
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const LANG_TAG_RE = /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})?$/;
 
 function validateOptionalUrl(raw) {
   const trimmed = String(raw ?? '').trim();
@@ -202,6 +208,213 @@ export class HttpAgentRunner {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Transcribes a base64-encoded audio clip via Gemini REST (`gemini-3.5-flash-lite` by default).
+   * Reads the Gemini API key strictly from `<stateDir>/llm.json` (when backed by disk) or the
+   * runner's private in-memory key, and never leaks the key in URLs, responses, or error messages.
+   */
+  async transcribeAudio({ dataBase64, mimeType = 'audio/wav', language = 'de', model = '' } = {}) {
+    let sttModel = DEFAULT_STT_MODEL;
+    try {
+      sttModel = validateModelName(model, DEFAULT_STT_MODEL);
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        status: 400,
+        transcript: '',
+        model: DEFAULT_STT_MODEL,
+        error: err?.message || 'Invalid model name',
+      };
+    }
+
+    if (typeof dataBase64 !== 'string') {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        status: 400,
+        transcript: '',
+        model: sttModel,
+        error: 'dataBase64 must be a non-empty base64 string',
+      };
+    }
+    const cleanBase64 = dataBase64.replace(/\s+/g, '');
+    if (!cleanBase64 || cleanBase64.length % 4 !== 0 || !BASE64_RE.test(cleanBase64)) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        status: 400,
+        transcript: '',
+        model: sttModel,
+        error: 'dataBase64 must be a valid base64 audio payload',
+      };
+    }
+    const decoded = Buffer.from(cleanBase64, 'base64');
+    if (decoded.length === 0) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        status: 400,
+        transcript: '',
+        model: sttModel,
+        error: 'Audio payload is empty',
+      };
+    }
+    if (decoded.length > MAX_STT_AUDIO_BYTES) {
+      return {
+        ok: false,
+        code: 'PAYLOAD_TOO_LARGE',
+        status: 413,
+        transcript: '',
+        model: sttModel,
+        error: 'Decoded audio exceeds 10 MB limit',
+      };
+    }
+
+    const cleanMime = String(mimeType || 'audio/wav').trim();
+    if (!AUDIO_MIME_RE.test(cleanMime)) {
+      return {
+        ok: false,
+        code: 'INVALID_INPUT',
+        status: 400,
+        transcript: '',
+        model: sttModel,
+        error: 'Unsupported audio mimeType',
+      };
+    }
+
+    const rawLang = String(language || 'de').trim();
+    const cleanLang = LANG_TAG_RE.test(rawLang) ? rawLang : 'de';
+
+    const creds = this.#resolveGeminiSttCredentials();
+    if (!creds.apiKey) {
+      return {
+        ok: false,
+        code: 'NOT_CONFIGURED',
+        status: 503,
+        transcript: '',
+        model: sttModel,
+        error: 'Gemini API key is not configured in llm.json',
+      };
+    }
+
+    const base = creds.endpoint || 'https://generativelanguage.googleapis.com/v1beta';
+    const url = `${base}/models/${encodeURIComponent(sttModel)}:generateContent`;
+    const body = {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Transcribe the spoken audio verbatim (primary language: ${cleanLang}). Return ONLY the plain transcript text with no quotes, timestamps, markdown, or commentary. If no speech is audible, return an empty string.`,
+            },
+            {
+              inlineData: {
+                mimeType: cleanMime,
+                data: cleanBase64,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0,
+      },
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    timer.unref?.();
+
+    try {
+      const res = await this.#fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'x-goog-api-key': creds.apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        const detail = this.#scrubSecret(data?.error?.message || `HTTP ${res.status}`, creds.apiKey);
+        return {
+          ok: false,
+          code: res.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_ERROR',
+          status: res.status === 429 ? 429 : 502,
+          transcript: '',
+          model: sttModel,
+          error: `Gemini STT error (${res.status}): ${detail}`,
+        };
+      }
+      const parts = data?.candidates?.[0]?.content?.parts;
+      const transcript = Array.isArray(parts)
+        ? parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('').trim()
+        : '';
+      return {
+        ok: true,
+        transcript,
+        model: sttModel,
+      };
+    } catch (err) {
+      const isAbort = err?.name === 'AbortError';
+      const rawMsg = isAbort
+        ? `Gemini STT request timed out after ${this.#timeoutMs}ms`
+        : (err?.message || 'Gemini STT request failed');
+      return {
+        ok: false,
+        code: isAbort ? 'TIMEOUT' : 'UPSTREAM_ERROR',
+        status: isAbort ? 504 : 502,
+        transcript: '',
+        model: sttModel,
+        error: this.#scrubSecret(rawMsg, creds.apiKey),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #resolveGeminiSttCredentials() {
+    if (this.#filePath) {
+      if (!fs.existsSync(this.#filePath)) {
+        return { apiKey: '', endpoint: '' };
+      }
+      try {
+        const raw = fs.readFileSync(this.#filePath, 'utf8').trim();
+        if (!raw) return { apiKey: '', endpoint: '' };
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { apiKey: '', endpoint: '' };
+        }
+        const provider = typeof parsed.provider === 'string'
+          ? parsed.provider.trim().toLowerCase()
+          : 'gemini';
+        if (provider && provider !== 'gemini') {
+          return { apiKey: '', endpoint: '' };
+        }
+        const apiKey = typeof parsed.apiKey === 'string' ? parsed.apiKey.trim() : '';
+        const endpoint = typeof parsed.endpoint === 'string' && parsed.endpoint.trim()
+          ? validateOptionalUrl(parsed.endpoint)
+          : '';
+        return { apiKey, endpoint };
+      } catch {
+        return { apiKey: '', endpoint: '' };
+      }
+    }
+    if (this.#provider !== 'gemini') {
+      return { apiKey: '', endpoint: '' };
+    }
+    return { apiKey: this.#apiKey, endpoint: this.#endpoint };
+  }
+
+  #scrubSecret(message, secret) {
+    const text = String(message ?? '');
+    if (!secret) return text;
+    return text.split(secret).join('[REDACTED]');
   }
 
   async #callGemini(history, prompt, signal, systemPrompt = this.#systemPrompt) {

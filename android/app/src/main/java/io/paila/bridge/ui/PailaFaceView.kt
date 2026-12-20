@@ -46,7 +46,9 @@ data class FaceSnapshot(
     val typeBoxExpanded: Boolean,
     val activeWhisper: String,
     val pinnedActions: List<PinnedAction>,
-    val upcomingEvents: List<UpcomingCalendarEvent> = emptyList()
+    val upcomingEvents: List<UpcomingCalendarEvent> = emptyList(),
+    val brainReachable: Boolean = true,
+    val internetReachable: Boolean = true
 )
 
 /** Callbacks connecting [PailaFaceView] back to Activity navigation, API calls, and shared builders. */
@@ -332,7 +334,7 @@ object PailaFaceView {
                     if (!snap.bridgeReady && !snap.paused) tr(locale, "Ich wache gerade auf…", "Just waking up…")
                     else snap.subtext
                 )
-                wakeButton.visibility = if (snap.state == CompanionState.OFFLINE) View.VISIBLE else View.GONE
+                wakeButton.visibility = if (snap.state == CompanionState.OFFLINE && !snap.brainReachable) View.VISIBLE else View.GONE
 
                 if (snap.activeWhisper.isNotBlank()) {
                     whisperView.visibility = View.VISIBLE
@@ -345,7 +347,11 @@ object PailaFaceView {
                 typeToggleButton.update(if (snap.typeBoxExpanded) tr(locale, "⌨  Schliessen", "⌨  Close") else tr(locale, "⌨  Tippen", "⌨  Type"))
                 pauseButton.update(if (snap.paused) tr(locale, "▶  Weiter", "▶  Resume") else tr(locale, "❚❚  Pause", "❚❚  Pause"))
                 faceStopSpeakingBtn.visibility = if (snap.isSpeakingTts) View.VISIBLE else View.GONE
-                ui.setPillEnabled(talkButton, (!snap.paused && snap.state != CompanionState.OFFLINE && !snap.voiceUploadInFlight) || snap.isRecordingFace)
+                ui.setPillEnabled(
+                    talkButton,
+                    (!snap.paused && !snap.voiceUploadInFlight && (snap.state != CompanionState.OFFLINE || (snap.brainReachable && !snap.internetReachable))) ||
+                        snap.isRecordingFace
+                )
 
                 callbacks.onRenderToday(todayList, allLink)
             }
@@ -571,7 +577,7 @@ object PailaFaceView {
                     else snap.headline
                 )
                 headline.setTextColor(if (snap.state == CompanionState.LIVE) palette.textPrimary else callbacks.onStateColor(snap.state))
-                wakeButton.visibility = if (snap.state == CompanionState.OFFLINE) View.VISIBLE else View.GONE
+                wakeButton.visibility = if (snap.state == CompanionState.OFFLINE && !snap.brainReachable) View.VISIBLE else View.GONE
 
                 if (snap.activeWhisper.isNotBlank()) {
                     whisperView.visibility = View.VISIBLE
@@ -593,7 +599,11 @@ object PailaFaceView {
                     talkButton.tag = snap.isRecordingFace
                     ui.stylePill(talkButton, if (snap.isRecordingFace) PillStyle.ACCENT else PillStyle.PRIMARY)
                 }
-                ui.setPillEnabled(talkButton, (!snap.paused && snap.state != CompanionState.OFFLINE && !snap.voiceUploadInFlight) || snap.isRecordingFace)
+                ui.setPillEnabled(
+                    talkButton,
+                    (!snap.paused && !snap.voiceUploadInFlight && (snap.state != CompanionState.OFFLINE || (snap.brainReachable && !snap.internetReachable))) ||
+                        snap.isRecordingFace
+                )
 
                 typeCard.visibility = if (snap.typeBoxExpanded) View.VISIBLE else View.GONE
                 typeButton.update(if (snap.typeBoxExpanded) tr(locale, "⌨  Schliessen", "⌨  Close") else tr(locale, "⌨  Tippen", "⌨  Type"))
