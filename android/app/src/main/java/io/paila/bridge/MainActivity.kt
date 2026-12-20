@@ -3887,7 +3887,9 @@ class MainActivity : Activity() {
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
+                    android.util.Log.i("GeminiLive", "onReady")
                     if (!startDirectLiveAudio()) {
+                        android.util.Log.w("GeminiLive", "startDirectLiveAudio failed")
                         stopDirectLiveSession()
                         showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
                         refreshCurrentScreen()
@@ -3896,9 +3898,14 @@ class MainActivity : Activity() {
                     showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
                     refreshCurrentScreen()
                 }
-                override fun onInputTranscript(delta: String) {}
+                override fun onInputTranscript(delta: String) {
+                    if (delta.isNotBlank()) android.util.Log.i("GeminiLive", "inputTranscript len=${delta.length}")
+                }
                 override fun onOutputTranscript(delta: String) {
-                    if (delta.isNotBlank()) showWhisper(delta.take(140))
+                    if (delta.isNotBlank()) {
+                        android.util.Log.i("GeminiLive", "outputTranscript len=${delta.length}")
+                        showWhisper(delta.take(140))
+                    }
                 }
                 override fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
                     playDirectLiveAudioChunk(pcmBytes, sampleRateHz)
@@ -3911,6 +3918,7 @@ class MainActivity : Activity() {
                 }
                 override fun onTurnComplete() {}
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
+                    android.util.Log.i("GeminiLive", "onClosed fallback=$fallbackNeeded reason=$reason")
                     stopDirectLiveAudio()
                     refreshCurrentScreen()
                 }
@@ -4049,7 +4057,7 @@ class MainActivity : Activity() {
         ).coerceAtLeast(rate / 5)
         val recorder = try {
             android.media.AudioRecord(
-                android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                android.media.MediaRecorder.AudioSource.MIC,
                 rate,
                 android.media.AudioFormat.CHANNEL_IN_MONO,
                 android.media.AudioFormat.ENCODING_PCM_16BIT,
@@ -4104,7 +4112,7 @@ class MainActivity : Activity() {
                     rate,
                     android.media.AudioFormat.CHANNEL_OUT_MONO,
                     android.media.AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(rate / 5)
+                ).coerceAtLeast(rate)
                 track = try {
                     android.media.AudioTrack.Builder()
                         .setAudioAttributes(
