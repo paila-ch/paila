@@ -112,6 +112,33 @@ class MainActivity : Activity() {
     private data class LiveChatEntry(val role: String, var text: String)
     private val liveChatEntries = ArrayList<LiveChatEntry>()
     private var liveChatArchived = false
+    private var liveChatSessionSeq = 0
+    private var liveAssistantTurnOpen = false
+    private val liveIdleTimeoutMs = 5 * 60_000L
+    private val liveIdleRunnable = Runnable {
+        if (isFinishing || isDestroyed) return@Runnable
+        if (liveVoiceClient != null || liveVoiceConnecting) {
+            val msg = tr(
+                "Gespräch nach 5 Minuten ohne Eingabe beendet.",
+                "Voice session ended after 5 minutes of inactivity."
+            )
+            appendLiveTranscript("system", msg)
+            stopDirectLiveSession()
+            if (screen != Screen.LIVE_CHAT) showWhisper(msg)
+            refreshCurrentScreen()
+        }
+    }
+
+    private fun resetLiveIdleTimer() {
+        pollHandler.removeCallbacks(liveIdleRunnable)
+        if (liveVoiceClient != null || liveVoiceConnecting) {
+            pollHandler.postDelayed(liveIdleRunnable, liveIdleTimeoutMs)
+        }
+    }
+
+    private fun cancelLiveIdleTimer() {
+        pollHandler.removeCallbacks(liveIdleRunnable)
+    }
 
     private data class LiveSnapshot(
         val paused: Boolean,
@@ -616,9 +643,6 @@ class MainActivity : Activity() {
         if (next != screen && PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true) {
             PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
             inAppRecordingForReply = false
-        }
-        if (next != screen && (liveVoiceClient != null || liveVoiceConnecting)) {
-            stopDirectLiveSession()
         }
         if (screen == Screen.SETTINGS && next != Screen.SETTINGS && !SherpaVoiceManager.isBusy()) {
             voiceSwitchStatus = ""
@@ -2822,16 +2846,23 @@ class MainActivity : Activity() {
 
     private fun appendLiveTranscript(role: String, delta: String) {
         if (delta.isEmpty()) return
-        val last = liveChatEntries.lastOrNull()
-        if (last != null && last.role == role && role != "system") {
-            val sep = if (last.text.isNotEmpty() && !last.text.last().isWhitespace() && !delta.first().isWhitespace() &&
+        val target = when {
+            role == "assistant" && liveAssistantTurnOpen ->
+                liveChatEntries.lastOrNull { it.role == "assistant" }
+            role != "system" ->
+                liveChatEntries.lastOrNull()?.takeIf { it.role == role }
+            else -> null
+        }
+        if (target != null) {
+            val sep = if (target.text.isNotEmpty() && !target.text.last().isWhitespace() && !delta.first().isWhitespace() &&
                 delta.first() !in ".,!?;:'\")"
             ) " " else ""
-            last.text = last.text + sep + delta
+            target.text = target.text + sep + delta
         } else {
             liveChatEntries.add(LiveChatEntry(role, delta.trimStart()))
             if (liveChatEntries.size > 60) liveChatEntries.removeAt(0)
         }
+        if (role == "assistant") liveAssistantTurnOpen = true
         if (screen == Screen.LIVE_CHAT) {
             refreshCurrentScreen()
             val sv = activeScrollView
@@ -4039,12 +4070,15 @@ class MainActivity : Activity() {
         }
         liveChatEntries.clear()
         liveChatArchived = false
+        liveChatSessionSeq++
+        liveAssistantTurnOpen = false
         // No whisper here: LIVE_CHAT shows its own status, and an E-Ink Face whisper never fades.
         showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
                     android.util.Log.i("GeminiLive", "onReady")
+                    resetLiveIdleTimer()
                     if (!liveAudioActive && !startDirectLiveAudio()) {
                         android.util.Log.w("GeminiLive", "startDirectLiveAudio failed")
                         stopDirectLiveSession()
@@ -4053,19 +4087,22 @@ class MainActivity : Activity() {
                         return
                     }
                     if (screen != Screen.LIVE_CHAT) {
-                        showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
+                        showWhisper(tr("🟢 Ich höre zu — tippen zum Zurückkehren.", "🟢 Listening — tap to return."))
                     }
                     refreshCurrentScreen()
                 }
                 override fun onInputTranscript(delta: String) {
                     if (delta.isNotBlank()) {
                         android.util.Log.i("GeminiLive", "inputTranscript len=${delta.length}")
+                        liveAssistantTurnOpen = false
+                        resetLiveIdleTimer()
                         appendLiveTranscript("user", delta)
                     }
                 }
                 override fun onOutputTranscript(delta: String) {
                     if (delta.isNotBlank()) {
                         android.util.Log.i("GeminiLive", "outputTranscript len=${delta.length}")
+                        resetLiveIdleTimer()
                         appendLiveTranscript("assistant", delta)
                         if (screen != Screen.LIVE_CHAT) {
                             showWhisper(delta.take(140))
@@ -4076,6 +4113,7 @@ class MainActivity : Activity() {
                     playDirectLiveAudioChunk(pcmBytes, sampleRateHz)
                 }
                 override fun onHandOffToBrain(request: HandOffRequest) {
+                    resetLiveIdleTimer()
                     appendLiveTranscript(
                         "system",
                         tr("Ich kümmere mich im Hintergrund darum: ", "Handling in background: ") + request.request
@@ -4085,13 +4123,17 @@ class MainActivity : Activity() {
                     }
                 }
                 override fun onInterrupted() {
+                    liveAssistantTurnOpen = false
                     stopDirectLivePlayback()
                 }
                 override fun onTurnComplete() {
+                    liveAssistantTurnOpen = false
                     flushDirectLivePlaybackStart()
                 }
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
                     android.util.Log.i("GeminiLive", "onClosed fallback=$fallbackNeeded reason=$reason")
+                    cancelLiveIdleTimer()
+                    liveAssistantTurnOpen = false
                     archiveLiveChatToHistory()
                     stopDirectLiveAudio()
                     refreshCurrentScreen()
@@ -4574,17 +4616,22 @@ class MainActivity : Activity() {
             .filter { it.role != "system" && it.text.isNotBlank() }
             .map { it.role to it.text }
         if (snapshot.isEmpty()) return
+        val sessionSeq = liveChatSessionSeq
         liveChatArchived = true
         orderApiClient.saveLiveTranscriptAsync(snapshot) { saved ->
             if (isFinishing || isDestroyed) return@saveLiveTranscriptAsync
             if (saved != null) {
                 upsertCachedOrder(saved)
                 refreshCurrentScreen()
+            } else if (sessionSeq == liveChatSessionSeq) {
+                liveChatArchived = false
             }
         }
     }
 
     internal fun stopDirectLiveSession() {
+        cancelLiveIdleTimer()
+        liveAssistantTurnOpen = false
         archiveLiveChatToHistory()
         liveVoiceGeneration++
         liveVoiceConnecting = false

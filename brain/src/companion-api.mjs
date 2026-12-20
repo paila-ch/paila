@@ -344,7 +344,10 @@ export class CompanionApiServer {
         });
         return sendJson(res, 201, { ok: true, order });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid live transcript' });
+        if (!(err instanceof TypeError)) {
+          return sendJson(res, 500, { ok: false, error: 'Could not save live transcript' });
+        }
+        return sendJson(res, 400, { ok: false, error: err.message || 'Invalid live transcript' });
       }
     }
 

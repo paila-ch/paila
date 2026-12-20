@@ -248,8 +248,8 @@ class OrderApiClient(
         if (messages.isEmpty()) return null
         val arr = JSONArray()
         messages.forEach { (role, text) ->
-            if (text.isNotBlank()) {
-                arr.put(JSONObject().put("role", if (role == "user") "user" else "assistant").put("text", text.trim()))
+            if ((role == "user" || role == "assistant") && text.isNotBlank()) {
+                arr.put(JSONObject().put("role", role).put("text", text.trim()))
             }
         }
         if (arr.length() == 0) return null

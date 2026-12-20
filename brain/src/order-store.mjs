@@ -288,10 +288,11 @@ export class OrderStore {
     this.load();
     const now = Date.now();
     const cleanMessages = (Array.isArray(messages) ? messages : [])
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
       .map((m) => ({
-        role: m?.role === 'user' ? 'user' : 'assistant',
-        text: String(m?.text ?? '').trim(),
-        ts: Number.isFinite(m?.ts) ? m.ts : now,
+        role: m.role,
+        text: m.text.trim(),
+        ts: Number.isFinite(m.ts) && m.ts > 0 ? m.ts : now,
       }))
       .filter((m) => m.text.length > 0);
     if (cleanMessages.length === 0) {
@@ -299,20 +300,25 @@ export class OrderStore {
     }
     const firstUser = cleanMessages.find((m) => m.role === 'user')?.text || cleanMessages[0].text;
     const lastAssistant = [...cleanMessages].reverse().find((m) => m.role === 'assistant')?.text || '';
+    const cleanTitle = typeof title === 'string' ? title.trim() : '';
+    const cleanSummary = typeof summary === 'string' ? summary.trim() : '';
     const order = this.#normalizeOrder({
       id: `ord_${crypto.randomBytes(6).toString('hex')}`,
-      title: makeTitle(title || firstUser, 'voice'),
+      title: makeTitle(cleanTitle || firstUser, 'voice'),
       prompt: firstUser,
       source: 'voice',
       status: 'done',
       createdAt: cleanMessages[0].ts,
       updatedAt: now,
       steps: [{ ts: now, label: 'Live Chat', ok: true }],
-      summary: String(summary || lastAssistant || firstUser).slice(0, 4000),
+      summary: (cleanSummary || lastAssistant || firstUser).slice(0, 4000),
       conversationId: null,
       messages: cleanMessages,
     });
     this.#orders.push(order);
+    if (this.#orders.length > this.#maxOrders) {
+      this.#orders = this.#orders.slice(-this.#maxOrders);
+    }
     this.#save();
     return structuredClone(order);
   }

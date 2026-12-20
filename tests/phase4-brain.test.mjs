@@ -92,6 +92,49 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(reloaded.getOrder(o1.id), null);
   });
 
+  it('OrderStore.saveLiveTranscript validates roles/text, trims whitespace defaults, persists, and enforces maxOrders', () => {
+    const stateDir = path.join(tmpDir, 'orders-live-transcript');
+    const store = new OrderStore({ stateDir, maxOrders: 2 }).load();
+
+    assert.throws(() => store.saveLiveTranscript({ messages: [] }), TypeError);
+    assert.throws(
+      () => store.saveLiveTranscript({ messages: [{ role: 'system', text: 'internal' }, { role: 'user', text: '   ' }] }),
+      TypeError
+    );
+
+    const t1 = store.saveLiveTranscript({
+      messages: [
+        { role: 'system', text: 'should be ignored' },
+        { role: 'user', text: '  Wie wird das Wetter?  ', ts: 1000 },
+        { role: 'assistant', text: '  Sonnig in Bern.  ', ts: 2000 },
+        { role: 'assistant', text: { bad: true } },
+      ],
+      title: '   ',
+      summary: '   ',
+    });
+    assert.equal(t1.source, 'voice');
+    assert.equal(t1.status, 'done');
+    assert.equal(t1.title, 'Wie wird das Wetter?');
+    assert.equal(t1.summary, 'Sonnig in Bern.');
+    assert.equal(t1.createdAt, 1000);
+    assert.deepEqual(
+      t1.messages.map((m) => ({ role: m.role, text: m.text, ts: m.ts })),
+      [
+        { role: 'user', text: 'Wie wird das Wetter?', ts: 1000 },
+        { role: 'assistant', text: 'Sonnig in Bern.', ts: 2000 },
+      ]
+    );
+    assert.equal(t1.steps[0].label, 'Live Chat');
+
+    const t2 = store.saveLiveTranscript({ messages: [{ role: 'user', text: 'Second chat' }] });
+    const t3 = store.saveLiveTranscript({ messages: [{ role: 'assistant', text: 'Third chat' }] });
+    const reloaded = new OrderStore({ stateDir, maxOrders: 2 }).load();
+    assert.equal(reloaded.listOrders({ limit: 10 }).length, 2);
+    assert.equal(reloaded.getOrder(t1.id), null);
+    assert.ok(reloaded.getOrder(t2.id));
+    assert.ok(reloaded.getOrder(t3.id));
+  });
+
   it('OrderStore strips attached-files paths, replaces synthetic voice prompts, and truncates on word boundaries', () => {
     const stateDir = path.join(tmpDir, 'orders-title-cleanup');
     const store = new OrderStore({ stateDir }).load();
@@ -556,6 +599,45 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       assert.ok(repliedOrder);
       assert.equal(repliedOrder.messages.length, 4);
       assert.match(repliedOrder.summary, /Reply to Make it shorter/);
+
+      // POST /orders/live-transcript enforces auth, validates messages, and persists archived voice order
+      const unauthTranscript = await fetch(`${url}/orders/live-transcript`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', text: 'hi' }] }),
+      });
+      assert.equal(unauthTranscript.status, 401);
+
+      const emptyTranscript = await fetch(`${url}/orders/live-transcript`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ messages: [] }),
+      });
+      assert.equal(emptyTranscript.status, 400);
+
+      const invalidRoleTranscript = await fetch(`${url}/orders/live-transcript`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ messages: [{ role: 'system', text: 'ignored' }] }),
+      });
+      assert.equal(invalidRoleTranscript.status, 400);
+
+      const transcriptRes = await fetch(`${url}/orders/live-transcript`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          messages: [
+            { role: 'user', text: 'Erinnere mich an Milch' },
+            { role: 'assistant', text: 'Okay, notiert.' },
+          ],
+        }),
+      });
+      assert.equal(transcriptRes.status, 201);
+      const transcriptBody = await transcriptRes.json();
+      assert.equal(transcriptBody.ok, true);
+      assert.equal(transcriptBody.order.source, 'voice');
+      assert.equal(transcriptBody.order.status, 'done');
+      assert.equal(transcriptBody.order.messages.length, 2);
 
       // GET /setup/status
       const setupStatusRes = await fetch(`${url}/setup/status`, { headers: authHeaders });
