@@ -593,20 +593,29 @@ object PailaFaceView {
             context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
                 context.resources.configuration.screenWidthDp >= 720
         if (isWideLandscape) {
-            // Re-parent hero alongside controls in a calm 2-column bedside layout on landscape tablets
+            // Balanced 2-column bedside layout: info on the left (clock + halo + note + upcoming),
+            // actions on the right (talk, replay, pinned actions, type, recent conversations).
             column.removeView(hero)
+            simpleControls.removeView(pinnedNoteCard)
+            simpleControls.removeView(upcomingContainer)
+            val infoColumn = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(hero)
+                addView(pinnedNoteCard)
+                addView(upcomingContainer)
+            }
             val contentRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.TOP
                 addView(
-                    hero,
+                    infoColumn,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         rightMargin = ui.dp(16)
                     }
                 )
                 addView(
                     simpleControls,
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f)
                 )
             }
             column.addView(contentRow)
