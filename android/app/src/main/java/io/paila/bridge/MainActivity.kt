@@ -3882,13 +3882,13 @@ class MainActivity : Activity() {
             refreshCurrentScreen()
             return
         }
-        showWhisper(tr("Einen Moment…", "One moment…"))
+        showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
         refreshCurrentScreen()
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
                     android.util.Log.i("GeminiLive", "onReady")
-                    if (!startDirectLiveAudio()) {
+                    if (!liveAudioActive && !startDirectLiveAudio()) {
                         android.util.Log.w("GeminiLive", "startDirectLiveAudio failed")
                         stopDirectLiveSession()
                         showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
@@ -3936,6 +3936,13 @@ class MainActivity : Activity() {
                 refreshCurrentScreen()
             }
         )
+        // Start recording immediately (0 ms pre-roll) while Live 4 connects in parallel.
+        if (!startDirectLiveAudio()) {
+            android.util.Log.w("GeminiLive", "immediate startDirectLiveAudio failed")
+            stopDirectLiveSession()
+            showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
+            refreshCurrentScreen()
+        }
     }
 
     /**
@@ -4004,17 +4011,17 @@ class MainActivity : Activity() {
                     }
                 }
                 override fun onInterrupted() {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
-                            listener.onInterrupted()
-                        }
+                    // Runs on the socket thread so barge-in clears the queue strictly before the next turn's chunks.
+                    val active = liveVoiceClient
+                    if (active != null && active === clientRef && active.isReady()) {
+                        listener.onInterrupted()
                     }
                 }
                 override fun onTurnComplete() {
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
-                            listener.onTurnComplete()
-                        }
+                    // Runs on the socket thread so the turn-end marker stays strictly ordered behind this turn's chunks.
+                    val active = liveVoiceClient
+                    if (active != null && active === clientRef && active.isReady()) {
+                        listener.onTurnComplete()
                     }
                 }
                 override fun onClosed(fallbackNeeded: Boolean, reason: String) {
@@ -4042,21 +4049,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private class LiveAudioItem(
+        val pcmBytes: ByteArray,
+        val sampleRateHz: Int,
+        val epoch: Int,
+        val isTurnEnd: Boolean = false
+    )
+
     @Volatile
     private var liveAudioActive = false
     @Volatile private var liveAudioRecord: android.media.AudioRecord? = null
     private val liveAudioLock = Any()
-    private var liveAudioTrack: android.media.AudioTrack? = null
+    @Volatile private var liveAudioTrack: android.media.AudioTrack? = null
     private var liveAudioTrackRate = 0
     private var liveAudioTrackStarted = false
     private var liveAudioTrackBufferedBytes = 0
-    private val liveAudioQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(512)
-    @Volatile
-    private var liveSpkActive = false
-    private var liveSpkThread: Thread? = null
+    @Volatile private var livePlaybackEpoch = 0
+    @Volatile private var liveSpeakerMuteUntilMs = 0L
+    private val liveAudioQueue = java.util.concurrent.LinkedBlockingQueue<LiveAudioItem>(4096)
+    private val liveSpkLock = Any()
+    @Volatile private var liveSpkThread: Thread? = null
+
+    private fun stopDirectLiveMic() {
+        liveAudioActive = false
+        liveSpeakerMuteUntilMs = 0L
+        val rec = liveAudioRecord
+        liveAudioRecord = null
+        // stop() unblocks a pending read(); the mic thread releases the recorder.
+        try { rec?.stop() } catch (_: Exception) {}
+    }
 
     private fun startDirectLiveAudio(): Boolean {
-        stopDirectLiveAudio()
+        stopDirectLiveMic()
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
             rate,
@@ -4078,9 +4102,22 @@ class MainActivity : Activity() {
             recorder.release()
             return false
         }
+        val aec = try {
+            if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
+                android.media.audiofx.AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+            } else null
+        } catch (_: Exception) { null }
+        val ns = try {
+            if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
+                android.media.audiofx.NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+            } else null
+        } catch (_: Exception) { null }
+        android.util.Log.i("GeminiLive", "mic started aec=${aec != null} ns=${ns != null}")
         try {
             recorder.startRecording()
         } catch (_: Exception) {
+            try { aec?.release() } catch (_: Exception) {}
+            try { ns?.release() } catch (_: Exception) {}
             recorder.release()
             return false
         }
@@ -4088,64 +4125,104 @@ class MainActivity : Activity() {
         liveAudioActive = true
         Thread({
             val buf = ByteArray(3200)
+            val preRoll = ArrayDeque<ByteArray>(40)
             try {
                 while (liveAudioActive && liveAudioRecord === recorder) {
                     val read = recorder.read(buf, 0, buf.size)
                     if (read < 0) break // ERROR_* (e.g. dead object): don't spin
                     if (read > 0) {
                         val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
-                        liveVoiceClient?.sendAudioPcm(chunk, rate)
+                        val client = liveVoiceClient
+                        if (client == null || !client.isReady()) {
+                            if (preRoll.size >= 35) preRoll.removeFirst() // keep ~3.5s pre-roll while connecting
+                            preRoll.addLast(chunk)
+                        } else {
+                            while (preRoll.isNotEmpty()) {
+                                client.sendAudioPcm(preRoll.removeFirst(), rate)
+                            }
+                            // Gate mic uplink while PAILA loudspeaker is playing (+350ms tail) to prevent self-interruption.
+                            if (android.os.SystemClock.elapsedRealtime() >= liveSpeakerMuteUntilMs) {
+                                client.sendAudioPcm(chunk, rate)
+                            }
+                        }
                     }
                 }
             } finally {
                 // Only this thread releases, so read() never races a release() from the UI thread.
                 try { recorder.stop() } catch (_: Exception) {}
+                try { aec?.release() } catch (_: Exception) {}
+                try { ns?.release() } catch (_: Exception) {}
                 recorder.release()
             }
         }, "paila-live-mic").start()
         return true
     }
 
-    private fun ensureLiveSpeakerThread() {
-        if (liveSpkActive && liveSpkThread?.isAlive == true) return
-        liveSpkActive = true
+    private fun ensureLiveSpeakerThreadLocked() {
+        if (liveSpkThread?.isAlive == true) return
+        // A late chunk racing stopDirectLiveAudio() must not leave an orphaned speaker thread.
+        if (liveVoiceClient?.isReady() != true) return
         val t = Thread({
-            while (liveSpkActive) {
-                val chunk = try {
+            while (liveSpkThread === Thread.currentThread()) {
+                val item = try {
                     liveAudioQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
                     break
                 } ?: continue
-                writeDirectLiveAudioChunk(chunk)
+                if (item.isTurnEnd) startDirectLivePlaybackIfBuffered(item.epoch)
+                else writeDirectLiveAudioChunk(item)
             }
         }, "paila-live-spk")
         liveSpkThread = t
         t.start()
     }
 
-    private fun playDirectLiveAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
-        if (pcmBytes.isEmpty()) return
-        if (liveVoiceClient?.isReady() != true) return
-        if (sampleRateHz > 0 && liveAudioTrackRate != sampleRateHz) {
-            synchronized(liveAudioLock) {
-                if (liveAudioTrackRate != sampleRateHz) {
-                    try { liveAudioTrack?.stop(); liveAudioTrack?.release() } catch (_: Exception) {}
-                    liveAudioTrack = null
-                    liveAudioTrackRate = sampleRateHz
-                    liveAudioTrackStarted = false
-                    liveAudioTrackBufferedBytes = 0
-                }
-            }
+    private fun stopLiveSpeakerThread() {
+        synchronized(liveSpkLock) {
+            livePlaybackEpoch++
+            val t = liveSpkThread
+            liveSpkThread = null
+            t?.interrupt()
+            liveAudioQueue.clear()
         }
-        ensureLiveSpeakerThread()
-        liveAudioQueue.offer(pcmBytes)
     }
 
-    private fun writeDirectLiveAudioChunk(pcmBytes: ByteArray) {
-        synchronized(liveAudioLock) {
+    private fun playDirectLiveAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
+        if (pcmBytes.isEmpty()) return
+        val safeRate = if (sampleRateHz > 0) sampleRateHz else 24000
+        val chunkMs = (pcmBytes.size * 1000L) / (safeRate * 2L)
+        val muteUntil = android.os.SystemClock.elapsedRealtime() + chunkMs + 450L
+        if (muteUntil > liveSpeakerMuteUntilMs) liveSpeakerMuteUntilMs = muteUntil
+        synchronized(liveSpkLock) {
             if (liveVoiceClient?.isReady() != true) return
-            val rate = if (liveAudioTrackRate > 0) liveAudioTrackRate else 24000
+            ensureLiveSpeakerThreadLocked()
+            if (liveSpkThread == null) return
+            if (!liveAudioQueue.offer(LiveAudioItem(pcmBytes, sampleRateHz, livePlaybackEpoch))) {
+                android.util.Log.w("GeminiLive", "liveAudioQueue full, dropping ${pcmBytes.size}B")
+            }
+        }
+    }
+
+    private fun writeDirectLiveAudioChunk(item: LiveAudioItem) {
+        synchronized(liveAudioLock) {
+            if (item.epoch != livePlaybackEpoch || liveVoiceClient?.isReady() != true) return
+            val rate = when {
+                item.sampleRateHz > 0 -> item.sampleRateHz
+                liveAudioTrackRate > 0 -> liveAudioTrackRate
+                else -> 24000
+            }
+            val chunkMs = (item.pcmBytes.size * 1000L) / (rate * 2L)
+            val muteUntil = android.os.SystemClock.elapsedRealtime() + chunkMs + 450L
+            if (muteUntil > liveSpeakerMuteUntilMs) liveSpeakerMuteUntilMs = muteUntil
             var track = liveAudioTrack
+            if (track != null && liveAudioTrackRate != rate) {
+                try { track.stop(); track.release() } catch (_: Exception) {}
+                liveAudioTrack = null
+                track = null
+                liveAudioTrackRate = 0
+                liveAudioTrackStarted = false
+                liveAudioTrackBufferedBytes = 0
+            }
             if (track == null) {
                 val minBuf = android.media.AudioTrack.getMinBufferSize(
                     rate,
@@ -4183,13 +4260,37 @@ class MainActivity : Activity() {
                 liveAudioTrackBufferedBytes = 0
             }
             try {
-                val written = track.write(pcmBytes, 0, pcmBytes.size, android.media.AudioTrack.WRITE_BLOCKING)
-                if (written > 0 && !liveAudioTrackStarted) {
-                    liveAudioTrackBufferedBytes += written
-                    // ~400ms jitter pre-buffer (24kHz * 2 bytes/sample * 0.4s = 19,200 B)
-                    if (liveAudioTrackBufferedBytes >= (rate * 4) / 5) {
-                        track.play()
-                        liveAudioTrackStarted = true
+                // ~400ms jitter pre-buffer (24kHz * 2 bytes/sample * 0.4s = 19,200 B), capped at half the
+                // real buffer: a blocking write into a full, never-started track would hang with the lock held.
+                val capacityBytes = track.bufferSizeInFrames * 2
+                val rawPreBuf = if (capacityBytes > 0) minOf((rate * 4) / 5, capacityBytes / 2) else (rate * 4) / 5
+                val preBufferBytes = (rawPreBuf and 1.inv()).coerceAtLeast(2)
+                val pcmBytes = item.pcmBytes
+                var offset = 0
+                while (offset < pcmBytes.size) {
+                    if (item.epoch != livePlaybackEpoch || liveVoiceClient?.isReady() != true) break
+                    val remaining = pcmBytes.size - offset
+                    val toWrite = if (!liveAudioTrackStarted) {
+                        val needed = (preBufferBytes - liveAudioTrackBufferedBytes).coerceAtLeast(2)
+                        val aligned = if (needed < remaining) (needed and 1.inv()).coerceAtLeast(2) else remaining
+                        minOf(remaining, aligned)
+                    } else {
+                        remaining
+                    }
+                    val written = track.write(pcmBytes, offset, toWrite, android.media.AudioTrack.WRITE_BLOCKING)
+                    if (written <= 0) break
+                    offset += written
+                    if (!liveAudioTrackStarted) {
+                        liveAudioTrackBufferedBytes += written
+                        if (liveAudioTrackBufferedBytes >= preBufferBytes &&
+                            item.epoch == livePlaybackEpoch &&
+                            liveVoiceClient?.isReady() == true
+                        ) {
+                            track.play()
+                            liveAudioTrackStarted = true
+                        }
+                    } else if (written < toWrite && track.playState != android.media.AudioTrack.PLAYSTATE_PLAYING) {
+                        break
                     }
                 }
             } catch (_: Exception) {}
@@ -4197,7 +4298,12 @@ class MainActivity : Activity() {
     }
 
     private fun stopDirectLivePlayback() {
-        liveAudioQueue.clear()
+        synchronized(liveSpkLock) {
+            livePlaybackEpoch++
+            liveAudioQueue.clear()
+        }
+        // Pause before taking the lock: it wakes a speaker thread blocked in write() on a full buffer.
+        try { liveAudioTrack?.pause() } catch (_: Exception) {}
         synchronized(liveAudioLock) {
             try {
                 liveAudioTrack?.pause()
@@ -4209,7 +4315,17 @@ class MainActivity : Activity() {
     }
 
     private fun flushDirectLivePlaybackStart() {
+        // Ordered behind this turn's queued chunks; the speaker thread starts playback once they are written.
+        synchronized(liveSpkLock) {
+            if (liveSpkThread != null && liveVoiceClient?.isReady() == true) {
+                liveAudioQueue.offer(LiveAudioItem(ByteArray(0), 0, livePlaybackEpoch, isTurnEnd = true))
+            }
+        }
+    }
+
+    private fun startDirectLivePlaybackIfBuffered(epoch: Int) {
         synchronized(liveAudioLock) {
+            if (epoch != livePlaybackEpoch || liveVoiceClient?.isReady() != true) return
             val trk = liveAudioTrack ?: return
             if (!liveAudioTrackStarted && liveAudioTrackBufferedBytes > 0) {
                 try { trk.play(); liveAudioTrackStarted = true } catch (_: Exception) {}
@@ -4218,15 +4334,9 @@ class MainActivity : Activity() {
     }
 
     private fun stopDirectLiveAudio() {
-        liveAudioActive = false
-        liveSpkActive = false
-        liveAudioQueue.clear()
-        liveSpkThread?.interrupt()
-        liveSpkThread = null
-        val rec = liveAudioRecord
-        liveAudioRecord = null
-        // stop() unblocks a pending read(); the mic thread releases the recorder.
-        try { rec?.stop() } catch (_: Exception) {}
+        stopDirectLiveMic()
+        stopLiveSpeakerThread()
+        try { liveAudioTrack?.pause() } catch (_: Exception) {} // unblocks a pending write() before we lock
         synchronized(liveAudioLock) {
             val trk = liveAudioTrack
             liveAudioTrack = null
