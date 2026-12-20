@@ -698,6 +698,7 @@ export function createBrainRuntime(
     stateDir: cfg.stateDir,
     bridgeToken: cfg.bridgeToken,
     uiProfileStore,
+    fetchFn,
   });
 
   const companionApi = new CompanionApiServer({

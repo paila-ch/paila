@@ -100,6 +100,17 @@ data class RemoteUiProfile(
     val updatedAt: Long
 )
 
+data class LiveVoiceToken(
+    val token: String,
+    val model: String,
+    val wsUrl: String,
+    val expiresAt: String,
+    val systemInstruction: String,
+    val voiceName: String = "Aoede",
+    val speakingRate: Float = 1.0f,
+    val toolJson: JSONObject? = null
+)
+
 /**
  * Lightweight dependency-free HTTP client for the local PAILA Brain Companion API (127.0.0.1:8780).
  */
@@ -622,9 +633,61 @@ class OrderApiClient(
         runAsync({ requestHubSupport(hubUrl, supportToken, deviceModel, appVersion, note, history, localSnapshot) }, callback, supportExecutor)
     }
 
+    /**
+     * Requests a short-lived Gemini Live 4 ephemeral session token from the local Brain (`POST /voice/live/token`).
+     * Returns null cleanly on 404/503/network/parse error so older brains or offline setups never break.
+     */
+    fun requestLiveToken(
+        profile: String? = null,
+        language: String = "de",
+        sherpaVoice: String = "",
+        model: String = ""
+    ): LiveVoiceToken? {
+        val body = JSONObject()
+        if (!profile.isNullOrBlank()) body.put("profile", profile.trim())
+        if (language.isNotBlank()) body.put("language", language.trim())
+        if (sherpaVoice.isNotBlank()) body.put("sherpaVoice", sherpaVoice.trim())
+        if (model.isNotBlank()) body.put("model", model.trim())
+        val res = request("POST", "/voice/live/token", body, timeoutMs = 8_000) ?: return null
+        if (res.code !in 200..299) return null
+        val trimmed = res.body.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val root = JSONObject(trimmed)
+            if (!root.optBoolean("ok", false)) return null
+            val token = optCleanString(root, "token").trim()
+            val wsUrl = optCleanString(root, "wsUrl").trim()
+            if (token.isEmpty() || wsUrl.isEmpty()) return null
+            val rate = root.optDouble("speakingRate", 1.0)
+            LiveVoiceToken(
+                token = token,
+                model = optCleanString(root, "model").trim().ifBlank { "gemini-4-live" },
+                wsUrl = wsUrl,
+                expiresAt = optCleanString(root, "expiresAt").trim(),
+                systemInstruction = optCleanString(root, "systemInstruction").trim(),
+                voiceName = optCleanString(root, "voiceName").trim().ifBlank { "Aoede" },
+                speakingRate = if (rate.isFinite() && rate > 0.0) rate.toFloat() else 1.0f,
+                toolJson = root.optJSONObject("tool")
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun requestLiveTokenAsync(
+        profile: String? = null,
+        language: String = "de",
+        sherpaVoice: String = "",
+        model: String = "",
+        callback: (LiveVoiceToken?) -> Unit
+    ) {
+        runAsync({ requestLiveToken(profile, language, sherpaVoice, model) }, callback, voiceExecutor)
+    }
+
     fun shutdown() {
         executor.shutdownNow()
         supportExecutor.shutdownNow()
+        voiceExecutor.shutdownNow()
     }
 
     private fun <T> runAsync(work: () -> T, callback: (T) -> Unit, on: ExecutorService = executor) {

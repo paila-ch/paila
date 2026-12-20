@@ -40,3 +40,8 @@ The APK/repo **never** contains a hardcoded Gemini API key.
 ## Rollout Plan
 1. **Phase A (Brain):** Add `POST /voice/live/token` (or ephemeral token seam) in `brain/src/live-voice-proxy.mjs` + `brain/src/companion-api.mjs`; keep existing `ws://127.0.0.1:8780/voice/live` proxy as fallback.
 2. **Phase B (Android):** Add direct OkHttp WebSocket `GeminiLiveClient` with `hand_off_to_brain` declaration, wired to `POST /orders` and `MediaProvider` streaming `AudioTrack` (`0.7×` default in `SIMPLE`).
+
+## Implementation Status (2026-12-20)
+- **Brain:** `POST /voice/live/token` mints a single-use token; every failure returns `fallback: "proxy"`. On the proxy, `/voice/live?handoff=1` declares the tool and clients answer it with `{ "type": "tool_response", "callId", "result", "ok" }`.
+- **Android:** `GeminiLiveClient` (raw WebSocket instead of OkHttp, no new dependency) plus `MainActivity.startDirectLiveSession`. When the order finishes, its summary is returned to the session as the tool response.
+- **Open:** no screen starts a direct session yet; microphone streaming, `AudioTrack` playback and the caregiver-entered key are not implemented.

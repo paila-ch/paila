@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const LIVE_VOICE_PATH = '/voice/live';
+export const LIVE_VOICE_TOKEN_PATH = '/voice/live/token';
 export const DEFAULT_LIVE_VOICE_MODEL = 'gemini-4-live';
 export const DEFAULT_LIVE_TRANSCRIBE_MODEL = 'gemini-transcribe-live-1';
 export const LIVE_VOICE_MODELS = Object.freeze({
@@ -13,6 +14,37 @@ export const ALLOWED_LIVE_MODELS = new Set([
   DEFAULT_LIVE_VOICE_MODEL,
   DEFAULT_LIVE_TRANSCRIBE_MODEL,
 ]);
+
+export const HAND_OFF_TO_BRAIN_KINDS = Object.freeze(['mail', 'calendar', 'hardware', 'files', 'other']);
+
+export const HAND_OFF_TO_BRAIN_TOOL = Object.freeze({
+  name: 'hand_off_to_brain',
+  description:
+    'Delegate tasks requiring mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions to the PAILA Brain.',
+  parameters: Object.freeze({
+    type: 'object',
+    properties: Object.freeze({
+      request: Object.freeze({
+        type: 'string',
+        description: "Clear standalone request in the user's language.",
+      }),
+      kind: Object.freeze({
+        type: 'string',
+        enum: HAND_OFF_TO_BRAIN_KINDS,
+      }),
+    }),
+    required: Object.freeze(['request', 'kind']),
+  }),
+});
+
+export const DEFAULT_GEMINI_AUTH_TOKEN_URL =
+  'https://generativelanguage.googleapis.com/v1alpha/auth_tokens';
+
+export const DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL =
+  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained';
+
+export const DEFAULT_EPHEMERAL_TOKEN_TTL_MS = 30 * 60 * 1000;
+export const DEFAULT_NEW_SESSION_TTL_MS = 60 * 1000;
 
 export const SIMPLE_SPEAKING_RATE = 0.7;
 export const STANDARD_SPEAKING_RATE = 1.0;
@@ -172,6 +204,7 @@ export function buildLiveSystemInstruction({
   uiProfile = 'standard',
   language = 'de',
   mode = 'voice',
+  enableBrainHandoff = false,
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const isGerman = !String(language || 'de').trim().toLowerCase().startsWith('en');
@@ -183,24 +216,33 @@ export function buildLiveSystemInstruction({
       : 'Transcribe spoken audio verbatim in English. Output only the plain transcript with no quotes or extra commentary.';
   }
 
+  const handoffNote = enableBrainHandoff
+    ? (isGerman
+        ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; alltägliche Gespräche und Fragen beantworte direkt.'
+        : 'For mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions, call the hand_off_to_brain tool; handle everyday conversation and general questions directly.')
+    : '';
+
   if (cleanProfile === 'simple') {
     if (isGerman) {
       return [
         SIMPLE_CALM_GERMAN_INSTRUCTION,
         'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
-      ].join(' ');
+        handoffNote,
+      ].filter(Boolean).join(' ');
     }
     return [
       SIMPLE_CALM_ENGLISH_INSTRUCTION,
       'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
-    ].join(' ');
+      handoffNote,
+    ].filter(Boolean).join(' ');
   }
 
-  return isGerman
+  const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
+  return handoffNote ? `${base} ${handoffNote}` : base;
 }
 
 export function buildGeminiBidiSetupMessage({
@@ -209,12 +251,19 @@ export function buildGeminiBidiSetupMessage({
   uiProfile = 'standard',
   language = 'de',
   localVoice = '',
+  enableBrainHandoff = false,
 } = {}) {
   const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
   const resolvedModel = resolveLiveModel({ mode: cleanMode, model });
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const voiceName = resolveLiveVoiceName(localVoice);
-  const instructionText = buildLiveSystemInstruction({ uiProfile: cleanProfile, language, mode: cleanMode });
+  const handoffEnabled = cleanMode === 'voice' && Boolean(enableBrainHandoff);
+  const instructionText = buildLiveSystemInstruction({
+    uiProfile: cleanProfile,
+    language,
+    mode: cleanMode,
+    enableBrainHandoff: handoffEnabled,
+  });
 
   const generationConfig = cleanMode === 'transcribe'
     ? { responseModalities: ['TEXT'] }
@@ -239,6 +288,9 @@ export function buildGeminiBidiSetupMessage({
   };
   if (cleanMode === 'voice') {
     setup.outputAudioTranscription = {};
+  }
+  if (handoffEnabled) {
+    setup.tools = [{ functionDeclarations: [HAND_OFF_TO_BRAIN_TOOL] }];
   }
   return { setup };
 }
@@ -292,6 +344,9 @@ export class LiveVoiceProxy {
   #bridgeToken;
   #uiProfileStore;
   #upstreamUrl;
+  #constrainedWsUrl;
+  #authTokenUrl;
+  #fetchFn;
   #maxConcurrentSessions;
   #upstreamFactory;
   #sessions = new Set();
@@ -301,6 +356,9 @@ export class LiveVoiceProxy {
     bridgeToken = '',
     uiProfileStore = null,
     upstreamUrl = DEFAULT_GEMINI_LIVE_WS_URL,
+    constrainedWsUrl = DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL,
+    authTokenUrl = DEFAULT_GEMINI_AUTH_TOKEN_URL,
+    fetchFn = null,
     maxConcurrentSessions = 2,
     upstreamFactory = null,
   } = {}) {
@@ -308,6 +366,9 @@ export class LiveVoiceProxy {
     this.#bridgeToken = String(bridgeToken || '');
     this.#uiProfileStore = uiProfileStore;
     this.#upstreamUrl = String(upstreamUrl || DEFAULT_GEMINI_LIVE_WS_URL).trim();
+    this.#constrainedWsUrl = String(constrainedWsUrl || DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL).trim();
+    this.#authTokenUrl = String(authTokenUrl || DEFAULT_GEMINI_AUTH_TOKEN_URL).trim();
+    this.#fetchFn = typeof fetchFn === 'function' ? fetchFn : null;
     this.#maxConcurrentSessions = Math.max(1, Number(maxConcurrentSessions) || 2);
     this.#upstreamFactory = typeof upstreamFactory === 'function' ? upstreamFactory : null;
   }
@@ -328,6 +389,7 @@ export class LiveVoiceProxy {
     return {
       configured: gemini.configured,
       path: LIVE_VOICE_PATH,
+      tokenPath: LIVE_VOICE_TOKEN_PATH,
       models: { ...LIVE_VOICE_MODELS },
       defaultModel: DEFAULT_LIVE_VOICE_MODEL,
       transcribeModel: DEFAULT_LIVE_TRANSCRIBE_MODEL,
@@ -335,6 +397,144 @@ export class LiveVoiceProxy {
       speakingRate: uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE,
       activeSessions: this.#sessions.size,
       maxConcurrentSessions: this.#maxConcurrentSessions,
+    };
+  }
+
+  /**
+   * Mints a short-lived ephemeral Gemini Live auth token on the Brain so Android
+   * can connect directly to Gemini Live without ever seeing the master key in `llm.json`.
+   * On missing key or upstream failure, returns `{ ok: false, error, fallback: 'proxy' }`
+   * with all secrets scrubbed so Android seamlessly falls back to `ws://127.0.0.1:8780/voice/live`.
+   */
+  async mintLiveToken({
+    profile = '',
+    language = 'de',
+    sherpaVoice = '',
+    model = '',
+    ttlMs = DEFAULT_EPHEMERAL_TOKEN_TTL_MS,
+    newSessionTtlMs = DEFAULT_NEW_SESSION_TTL_MS,
+  } = {}) {
+    let resolvedModel;
+    try {
+      resolvedModel = resolveLiveModel({ mode: 'voice', model });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'INVALID_INPUT',
+        error: err?.message || 'Invalid live voice model',
+        fallback: 'proxy',
+      };
+    }
+
+    const gemini = readGeminiConfigFromLlmJson(this.#stateDir);
+    if (!gemini.configured) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'NOT_CONFIGURED',
+        error: 'Gemini Live voice is not configured in llm.json',
+        fallback: 'proxy',
+      };
+    }
+
+    const fetchImpl = this.#fetchFn || globalThis.fetch;
+    if (typeof fetchImpl !== 'function') {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Fetch client unavailable for ephemeral token minting',
+        fallback: 'proxy',
+      };
+    }
+
+    const uiProfile = this.#resolveActiveUiProfile(profile);
+    const voiceName = resolveLiveVoiceName(sherpaVoice);
+    const speakingRate = uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE;
+    const systemInstruction = buildLiveSystemInstruction({
+      uiProfile,
+      language,
+      mode: 'voice',
+      enableBrainHandoff: true,
+    });
+
+    const nowMs = Date.now();
+    const safeTtlMs = Math.max(60_000, Math.min(60 * 60 * 1000, Number(ttlMs) || DEFAULT_EPHEMERAL_TOKEN_TTL_MS));
+    const safeNewSessionTtlMs = Math.max(
+      15_000,
+      Math.min(safeTtlMs, Number(newSessionTtlMs) || DEFAULT_NEW_SESSION_TTL_MS)
+    );
+    const expireTime = new Date(nowMs + safeTtlMs).toISOString();
+    const newSessionExpireTime = new Date(nowMs + safeNewSessionTtlMs).toISOString();
+
+    let res;
+    try {
+      res = await fetchImpl(this.#authTokenUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': gemini.apiKey,
+        },
+        body: JSON.stringify({
+          uses: 1,
+          expireTime,
+          newSessionExpireTime,
+        }),
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(10_000) : undefined,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        status: 502,
+        error: scrubSecret(err?.message || 'Failed to reach Gemini ephemeral token endpoint', gemini.apiKey),
+        fallback: 'proxy',
+      };
+    }
+
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+
+    if (!res.ok) {
+      const upstreamMsg = data?.error?.message || data?.message || `HTTP ${res.status}`;
+      return {
+        ok: false,
+        status: Number.isInteger(res.status) ? res.status : 502,
+        error: scrubSecret(upstreamMsg, gemini.apiKey),
+        fallback: 'proxy',
+      };
+    }
+
+    const rawToken = typeof data?.name === 'string'
+      ? data.name.trim()
+      : (typeof data?.token === 'string' ? data.token.trim() : '');
+    if (!rawToken || rawToken === gemini.apiKey || rawToken.includes(gemini.apiKey)) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Upstream did not return a valid ephemeral token',
+        fallback: 'proxy',
+      };
+    }
+
+    const expiresAt = typeof data?.expireTime === 'string' && data.expireTime.trim()
+      ? data.expireTime.trim()
+      : expireTime;
+
+    return {
+      ok: true,
+      token: rawToken,
+      model: resolvedModel,
+      wsUrl: this.#constrainedWsUrl,
+      expiresAt,
+      voiceName,
+      uiProfile,
+      speakingRate,
+      tool: HAND_OFF_TO_BRAIN_TOOL,
+      systemInstruction,
     };
   }
 
@@ -373,6 +573,8 @@ export class LiveVoiceProxy {
     const language = (parsedUrl.searchParams.get('lang') || 'de').trim();
     const localVoice = (parsedUrl.searchParams.get('localVoice') || '').trim();
     const uiProfile = this.#resolveActiveUiProfile(parsedUrl.searchParams.get('profile') || '');
+    const handoffParam = (parsedUrl.searchParams.get('handoff') || '').trim().toLowerCase();
+    const enableBrainHandoff = handoffParam === '1' || handoffParam === 'true';
 
     let resolvedModel;
     try {
@@ -430,6 +632,7 @@ export class LiveVoiceProxy {
       uiProfile,
       language,
       localVoice,
+      enableBrainHandoff,
     });
 
     const session = {
@@ -717,6 +920,17 @@ export class LiveVoiceProxy {
               clientContent: {
                 turns: [{ role: 'user', parts: [{ text: msg.text.trim() }] }],
                 turnComplete: true,
+              },
+            });
+          } else if (msg.type === 'tool_response' && typeof msg.result === 'string') {
+            // Gemini waits for this reply after a hand_off_to_brain call (`?handoff=1`).
+            sendUpstreamJson({
+              toolResponse: {
+                functionResponses: [{
+                  ...(typeof msg.callId === 'string' && msg.callId.trim() ? { id: msg.callId.trim() } : {}),
+                  name: HAND_OFF_TO_BRAIN_TOOL.name,
+                  response: { ok: msg.ok !== false, result: msg.result.trim() },
+                }],
               },
             });
           }

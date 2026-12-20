@@ -14,6 +14,10 @@ import {
   LiveVoiceProxy,
   DEFAULT_LIVE_VOICE_MODEL,
   DEFAULT_LIVE_TRANSCRIBE_MODEL,
+  DEFAULT_GEMINI_AUTH_TOKEN_URL,
+  DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL,
+  HAND_OFF_TO_BRAIN_TOOL,
+  HAND_OFF_TO_BRAIN_KINDS,
   SIMPLE_SPEAKING_RATE,
   STANDARD_SPEAKING_RATE,
   SIMPLE_CALM_GERMAN_INSTRUCTION,
@@ -355,9 +359,27 @@ test('live-voice-proxy config, instructions, and BidiGenerateContent setup paylo
     mode: 'transcribe',
     uiProfile: 'simple',
     language: 'de',
+    enableBrainHandoff: true,
   });
   assert.equal(setupStt.setup.model, 'models/gemini-transcribe-live-1');
   assert.deepEqual(setupStt.setup.generationConfig.responseModalities, ['TEXT']);
+  assert.equal(setupStt.setup.tools, undefined);
+
+  // HAND_OFF_TO_BRAIN_TOOL schema and opt-in in voice setup
+  assert.equal(HAND_OFF_TO_BRAIN_TOOL.name, 'hand_off_to_brain');
+  assert.deepEqual(HAND_OFF_TO_BRAIN_TOOL.parameters.required, ['request', 'kind']);
+  assert.deepEqual(HAND_OFF_TO_BRAIN_TOOL.parameters.properties.kind.enum, HAND_OFF_TO_BRAIN_KINDS);
+  assert.equal(setupVoiceSimple.setup.tools, undefined);
+
+  const setupWithHandoff = buildGeminiBidiSetupMessage({
+    mode: 'voice',
+    uiProfile: 'simple',
+    language: 'de',
+    localVoice: 'kerstin',
+    enableBrainHandoff: true,
+  });
+  assert.deepEqual(setupWithHandoff.setup.tools, [{ functionDeclarations: [HAND_OFF_TO_BRAIN_TOOL] }]);
+  assert.match(setupWithHandoff.setup.systemInstruction.parts[0].text, /hand_off_to_brain/);
 });
 
 test('LiveVoiceProxy + CompanionApiServer /voice/live enforces auth, reads llm.json on Brain only, and relays frames', async () => {
@@ -669,6 +691,270 @@ test('LiveVoiceProxy signals REST fallback when Gemini closes before setupComple
     fragmented.socket.write(frame);
     await waitFor(() => liveVoiceProxy.getStatus().activeSessions === 0, 'fragment rejection');
     assert.equal(upstreams[1].closed, true);
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CompanionApiServer POST /voice/live/token enforces Bearer auth, mints ephemeral token, never leaks key, and falls back to proxy', async () => {
+  const dir = makeTmpDir();
+  const bridgeToken = 'paila-live-token-bridge-secret';
+  const masterKey = 'AIzaSyMASTER_BRAIN_KEY_MUST_NEVER_LEAK_42';
+  const uiProfileStore = new UiProfileStore({ stateDir: dir }).load();
+  uiProfileStore.update({ profile: 'simple' });
+
+  const authCalls = [];
+  let nextMockResponse = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        name: 'auth_tokens/ephemeral-short-lived-token-abc123',
+        expireTime: '2026-12-20T13:30:00.000Z',
+      };
+    },
+  });
+
+  const liveVoiceProxy = new LiveVoiceProxy({
+    stateDir: dir,
+    bridgeToken,
+    uiProfileStore,
+    fetchFn: async (url, init = {}) => {
+      authCalls.push({
+        url: String(url),
+        method: init.method,
+        headers: init.headers,
+        body: JSON.parse(init.body),
+      });
+      return nextMockResponse(url, init);
+    },
+  });
+
+  const server = new CompanionApiServer({
+    host: '127.0.0.1',
+    port: 0,
+    bridgeToken,
+    uiProfileStore,
+    liveVoiceProxy,
+  });
+
+  try {
+    const { url } = await server.start();
+
+    // 1. Unauthenticated -> 401
+    const unauth = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ language: 'de' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Wrong Bearer token -> 401
+    const wrongAuth = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer wrong-token',
+      },
+      body: JSON.stringify({ language: 'de' }),
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    // 3. Missing key in llm.json -> 503 with fallback: 'proxy'
+    const noKeyRes = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({ language: 'de' }),
+    });
+    assert.equal(noKeyRes.status, 503);
+    const noKeyJson = await noKeyRes.json();
+    assert.equal(noKeyJson.ok, false);
+    assert.equal(noKeyJson.code, 'NOT_CONFIGURED');
+    assert.equal(noKeyJson.fallback, 'proxy');
+    assert.equal(authCalls.length, 0);
+
+    // Configure master key strictly in Brain's llm.json
+    writeLlmJson(dir, { provider: 'gemini', apiKey: masterKey });
+
+    // 4. Invalid body field type -> 400 with fallback: 'proxy'
+    const badType = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({ profile: 123 }),
+    });
+    assert.equal(badType.status, 400);
+    const badTypeJson = await badType.json();
+    assert.equal(badTypeJson.ok, false);
+    assert.equal(badTypeJson.fallback, 'proxy');
+
+    // 5. Unsupported model -> 400 with fallback: 'proxy'
+    const badModel = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({ model: 'gpt-4o-realtime' }),
+    });
+    assert.equal(badModel.status, 400);
+    const badModelJson = await badModel.json();
+    assert.equal(badModelJson.ok, false);
+    assert.equal(badModelJson.fallback, 'proxy');
+
+    // 6. Successful ephemeral token mint
+    const okRes = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({ profile: 'simple', language: 'de', sherpaVoice: 'thorsten' }),
+    });
+    assert.equal(okRes.status, 200);
+    const okText = await okRes.text();
+    assert.equal(okText.includes(masterKey), false);
+    const okJson = JSON.parse(okText);
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.token, 'auth_tokens/ephemeral-short-lived-token-abc123');
+    assert.equal(okJson.model, DEFAULT_LIVE_VOICE_MODEL);
+    assert.equal(okJson.wsUrl, DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL);
+    assert.equal(okJson.expiresAt, '2026-12-20T13:30:00.000Z');
+    assert.equal(okJson.voiceName, 'Charon');
+    assert.equal(okJson.uiProfile, 'simple');
+    assert.equal(okJson.speakingRate, SIMPLE_SPEAKING_RATE);
+    assert.deepEqual(okJson.tool, HAND_OFF_TO_BRAIN_TOOL);
+    assert.ok(okJson.systemInstruction.includes(SIMPLE_CALM_GERMAN_INSTRUCTION));
+    assert.match(okJson.systemInstruction, /hand_off_to_brain/);
+
+    assert.equal(authCalls.length, 1);
+    assert.equal(authCalls[0].url, DEFAULT_GEMINI_AUTH_TOKEN_URL);
+    assert.equal(authCalls[0].method, 'POST');
+    assert.equal(authCalls[0].headers['x-goog-api-key'], masterKey);
+    assert.equal(authCalls[0].body.uses, 1);
+    assert.ok(Date.parse(authCalls[0].body.expireTime) > Date.now());
+    assert.ok(Date.parse(authCalls[0].body.newSessionExpireTime) > Date.now());
+
+    // 7. Upstream HTTP error leaking master key -> scrubbed + fallback: 'proxy'
+    nextMockResponse = async () => ({
+      ok: false,
+      status: 403,
+      async json() {
+        return { error: { message: `API key ${masterKey} is not allowed for auth_tokens` } };
+      },
+    });
+    const errRes = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({ language: 'de' }),
+    });
+    assert.equal(errRes.status, 403);
+    const errText = await errRes.text();
+    assert.equal(errText.includes(masterKey), false);
+    const errJson = JSON.parse(errText);
+    assert.equal(errJson.ok, false);
+    assert.equal(errJson.fallback, 'proxy');
+    assert.match(errJson.error, /\[REDACTED\]/);
+
+    // 8. Network error leaking key -> 502 scrubbed + fallback: 'proxy'
+    nextMockResponse = async () => {
+      throw new Error(`connect ECONNREFUSED using ${masterKey}`);
+    };
+    const netErrRes = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(netErrRes.status, 502);
+    const netErrText = await netErrRes.text();
+    assert.equal(netErrText.includes(masterKey), false);
+    const netErrJson = JSON.parse(netErrText);
+    assert.equal(netErrJson.ok, false);
+    assert.equal(netErrJson.fallback, 'proxy');
+
+    // 9. Defensive guard: upstream echoes master key as token -> rejected, never returned
+    nextMockResponse = async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { name: masterKey };
+      },
+    });
+    const echoRes = await fetch(`${url}/voice/live/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${bridgeToken}`,
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(echoRes.status, 502);
+    const echoText = await echoRes.text();
+    assert.equal(echoText.includes(masterKey), false);
+    assert.equal(JSON.parse(echoText).fallback, 'proxy');
+  } finally {
+    await server.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('LiveVoiceProxy includes HAND_OFF_TO_BRAIN_TOOL on /voice/live?handoff=1', async () => {
+  const dir = makeTmpDir();
+  const bridgeToken = 'live-handoff-ws-token';
+  writeLlmJson(dir, { provider: 'gemini', apiKey: 'AIzaSyHANDOFF_WS_KEY' });
+  const upstreams = [];
+  const liveVoiceProxy = new LiveVoiceProxy({
+    stateDir: dir,
+    bridgeToken,
+    upstreamFactory: () => {
+      const ws = new FakeUpstreamWs();
+      upstreams.push(ws);
+      setImmediate(() => ws.open());
+      return ws;
+    },
+  });
+  const server = new CompanionApiServer({ host: '127.0.0.1', port: 0, bridgeToken, liveVoiceProxy });
+
+  try {
+    const { port } = await server.start();
+    const conn = await requestUpgrade({
+      port,
+      reqPath: '/voice/live?mode=voice&handoff=1&lang=de',
+      headers: { Authorization: `Bearer ${bridgeToken}` },
+    });
+    assert.equal(conn.upgraded, true);
+    await waitFor(() => upstreams[0]?.sent.length >= 1, 'upstream setup');
+    const setupMsg = JSON.parse(upstreams[0].sent[0]);
+    assert.deepEqual(setupMsg.setup.tools, [{ functionDeclarations: [HAND_OFF_TO_BRAIN_TOOL] }]);
+
+    // The client can answer the tool call; otherwise Gemini would wait forever.
+    conn.socket.write(makeMaskedClientFrame(0x01, JSON.stringify({
+      type: 'tool_response', callId: 'fc_1', result: 'Zwei neue Mails.', ok: true,
+    })));
+    await waitFor(() => upstreams[0].sent.length >= 2, 'tool response relayed');
+    assert.deepEqual(JSON.parse(upstreams[0].sent[1]), {
+      toolResponse: {
+        functionResponses: [{
+          id: 'fc_1',
+          name: 'hand_off_to_brain',
+          response: { ok: true, result: 'Zwei neue Mails.' },
+        }],
+      },
+    });
+    conn.socket.end();
+    await waitFor(() => liveVoiceProxy.getStatus().activeSessions === 0, 'handoff session close');
   } finally {
     await server.stop();
     fs.rmSync(dir, { recursive: true, force: true });

@@ -56,11 +56,14 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import io.paila.bridge.admin.DeviceOwnerController
 import io.paila.bridge.capabilities.DeviceStatusProvider
+import io.paila.bridge.capabilities.GeminiLiveClient
 import io.paila.bridge.capabilities.NotificationBridge
 import io.paila.bridge.capabilities.SensorRadioProvider
 import io.paila.bridge.capabilities.SherpaVoiceManager
 import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
+import io.paila.bridge.voice.GeminiLiveProtocol
+import io.paila.bridge.voice.HandOffRequest
 import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.FaceCallbacks
@@ -199,6 +202,11 @@ class MainActivity : Activity() {
     private var voiceSuggestionsNote = ""
     private var inAppRecordingForReply = false
     private var voiceUploadInFlight = false
+    private var liveVoiceClient: GeminiLiveClient? = null
+    /** Bumped on every start/stop so a token that arrives late never opens a session nobody wants. */
+    private var liveVoiceGeneration = 0
+    /** Brain order id -> Live 4 tool call id still waiting for its result. */
+    private val liveHandoffCalls = mutableMapOf<String, String>()
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -319,12 +327,14 @@ class MainActivity : Activity() {
             PailaBridgeService.activeMediaProvider?.stopInteractiveRecording()
             inAppRecordingForReply = false
         }
+        stopDirectLiveSession()
         stopPolling()
         PailaBridgeService.removeStateListener(bridgeStateListener)
         super.onStop()
     }
 
     override fun onDestroy() {
+        stopDirectLiveSession()
         stopPolling()
         pollHandler.removeCallbacks(whisperClearRunnable)
         orderApiClient.shutdown()
@@ -3751,6 +3761,139 @@ class MainActivity : Activity() {
         refreshCurrentScreen()
     }
 
+    /**
+     * Connects a direct Gemini Live 4 session using an ephemeral token minted by the Brain
+     * (`POST /voice/live/token`). Calls [onFallbackNeeded] cleanly when the token endpoint or
+     * direct WebSocket is unavailable so callers can fall back to the Brain proxy or REST flow.
+     */
+    internal fun startDirectLiveSession(
+        listener: GeminiLiveClient.Listener,
+        onFallbackNeeded: (String) -> Unit = {}
+    ) {
+        stopDirectLiveSession()
+        val generation = liveVoiceGeneration
+        val profileName = if (PailaTheme.uiProfile(this) == UiProfile.SIMPLE) "simple" else "standard"
+        val lang = if (locale == UiLocale.DE) "de" else "en"
+        val voice = SherpaVoiceManager.effectiveVoiceId(this)
+        orderApiClient.requestLiveTokenAsync(
+            profile = profileName,
+            language = lang,
+            sherpaVoice = voice
+        ) { token ->
+            if (isFinishing || isDestroyed || generation != liveVoiceGeneration) return@requestLiveTokenAsync
+            if (token == null) {
+                onFallbackNeeded("token_unavailable")
+                return@requestLiveTokenAsync
+            }
+            var clientRef: GeminiLiveClient? = null
+            val client = GeminiLiveClient(object : GeminiLiveClient.Listener {
+                override fun onReady() {
+                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onReady() }
+                }
+                override fun onInputTranscript(delta: String) {
+                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onInputTranscript(delta) }
+                }
+                override fun onOutputTranscript(delta: String) {
+                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onOutputTranscript(delta) }
+                }
+                override fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
+                    listener.onAudioChunk(pcmBytes, sampleRateHz)
+                }
+                override fun onHandOffToBrain(request: HandOffRequest) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            handleLiveBrainHandoff(request, clientRef)
+                            listener.onHandOffToBrain(request)
+                        }
+                    }
+                }
+                override fun onInterrupted() {
+                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onInterrupted() }
+                }
+                override fun onTurnComplete() {
+                    runOnUiThread { if (!isFinishing && !isDestroyed) listener.onTurnComplete() }
+                }
+                override fun onClosed(fallbackNeeded: Boolean, reason: String) {
+                    runOnUiThread {
+                        if (liveVoiceClient === clientRef) liveVoiceClient = null
+                        if (!isFinishing && !isDestroyed) {
+                            listener.onClosed(fallbackNeeded, reason)
+                            if (fallbackNeeded) onFallbackNeeded(reason)
+                        }
+                    }
+                }
+            })
+            clientRef = client
+            liveVoiceClient = client
+            client.connect(
+                auth = GeminiLiveClient.AuthMode.EphemeralToken(token.token, token.wsUrl),
+                model = token.model,
+                systemInstruction = token.systemInstruction,
+                voiceName = token.voiceName,
+                includeBrainHandoff = true,
+                customToolDeclaration = token.toolJson
+            )
+        }
+    }
+
+    internal fun stopDirectLiveSession() {
+        liveVoiceGeneration++
+        liveHandoffCalls.clear()
+        val current = liveVoiceClient
+        liveVoiceClient = null
+        current?.close()
+    }
+
+    /** Answers pending `hand_off_to_brain` calls once their Brain order finished; Gemini waits for this reply. */
+    private fun deliverLiveHandoffResults(orders: List<PailaOrder>) {
+        if (liveHandoffCalls.isEmpty()) return
+        for (order in orders) {
+            val status = order.status.trim().lowercase()
+            if (status !in setOf("done", "error", "cancelled")) continue
+            val callId = liveHandoffCalls.remove(order.id) ?: continue
+            val ok = status == "done"
+            val result = if (ok) {
+                order.summary.ifBlank { tr("Das ist erledigt.", "That's done.") }
+            } else {
+                tr("Das hat gerade nicht geklappt.", "That didn't work just now.")
+            }
+            liveVoiceClient?.sendToolResponse(callId, result, ok)
+        }
+    }
+
+    private fun handleLiveBrainHandoff(req: HandOffRequest, client: GeminiLiveClient?) {
+        val isGerman = locale == UiLocale.DE
+        val announcement = GeminiLiveProtocol.calmHandoffAnnouncement(isGerman)
+        val rate = if (PailaTheme.uiProfile(this) == UiProfile.SIMPLE) 0.7f else 1.0f
+        PailaBridgeService.activeMediaProvider?.speak(
+            text = announcement,
+            locale = javaLocale(),
+            rate = rate,
+            flush = true
+        )
+        showWhisper(announcement)
+        orderApiClient.createOrderAsync(req.request, "voice") { created ->
+            if (isFinishing || isDestroyed) return@createOrderAsync
+            if (created == null) {
+                brainReachable = false
+                val offlineNotice = GeminiLiveProtocol.calmOfflineNotice(isGerman)
+                client?.sendToolResponse(req.callId, offlineNotice, ok = false)
+                showWhisper(offlineNotice)
+                refreshCurrentScreen()
+                return@createOrderAsync
+            }
+            brainReachable = true
+            if (client != null && client === liveVoiceClient) liveHandoffCalls[created.id] = req.callId
+            pendingSubmittedOrderId = created.id
+            upsertCachedOrder(created)
+            selectedOrderId = created.id
+            selectedOrderDetail = created
+            startPolling()
+            fetchOrders(force = true)
+            refreshCurrentScreen()
+        }
+    }
+
     private fun saveTelegramToken(input: EditText, saveButton: Button) {
         val token = input.text.toString().trim()
         if (token.isEmpty()) {
@@ -3958,6 +4101,7 @@ class MainActivity : Activity() {
             if (orders != null) {
                 brainReachable = true
                 cachedOrders = orders
+                deliverLiveHandoffResults(orders)
                 val pendingId = pendingSubmittedOrderId
                 if (pendingId != null) {
                     val tracked = orders.firstOrNull { it.id == pendingId }
@@ -3985,6 +4129,7 @@ class MainActivity : Activity() {
             if (order != null) {
                 brainReachable = true
                 upsertCachedOrder(order)
+                deliverLiveHandoffResults(listOf(order))
                 if (order.id == selectedOrderId) selectedOrderDetail = order
                 if (screen == Screen.ORDER_DETAIL) refreshCurrentScreen()
             }

@@ -872,6 +872,42 @@ export class CompanionApiServer {
       return sendJson(res, 200, { ok: true, liveVoice: this.#liveVoiceProxy.getStatus() });
     }
 
+    if (method === 'POST' && pathname === '/voice/live/token') {
+      if (!this.#liveVoiceProxy || typeof this.#liveVoiceProxy.mintLiveToken !== 'function') {
+        return sendJson(res, 503, {
+          ok: false,
+          error: 'Live voice token service is not available',
+          fallback: 'proxy',
+        });
+      }
+      const body = await readJsonBody(req);
+      for (const field of ['profile', 'language', 'sherpaVoice', 'localVoice', 'model']) {
+        if (body[field] !== undefined && typeof body[field] !== 'string') {
+          return sendJson(res, 400, {
+            ok: false,
+            error: `${field} must be a string`,
+            fallback: 'proxy',
+          });
+        }
+      }
+      const result = await this.#liveVoiceProxy.mintLiveToken({
+        profile: body.profile || '',
+        language: body.language || 'de',
+        sherpaVoice: body.sherpaVoice || body.localVoice || '',
+        model: body.model || '',
+      });
+      if (!result?.ok) {
+        const status = Number.isInteger(result?.status) ? result.status : 502;
+        return sendJson(res, status, {
+          ok: false,
+          error: result?.error || 'Could not mint live voice token',
+          fallback: result?.fallback || 'proxy',
+          ...(result?.code ? { code: result.code } : {}),
+        });
+      }
+      return sendJson(res, 200, result);
+    }
+
     if (method === 'GET' && pathname === '/ui-profile') {
       if (!this.#uiProfileStore) {
         return sendJson(res, 500, { ok: false, error: 'UI profile store not available' });
