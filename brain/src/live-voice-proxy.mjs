@@ -227,8 +227,8 @@ export function buildLiveSystemInstruction({
 
   const handoffNote = enableBrainHandoff
     ? (isGerman
-        ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; alltägliche Gespräche und Fragen beantworte direkt.'
-        : 'For mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions, call the hand_off_to_brain tool; handle everyday conversation and general questions directly.')
+        ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; sage dem Nutzer davor kurz in einem Satz, dass du dich darum kümmerst. Alltägliche Gespräche und Fragen beantworte direkt.'
+        : 'For mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions, briefly tell the user in one short sentence that you are taking care of it right before calling hand_off_to_brain; handle everyday conversation and general questions directly.')
     : '';
 
   if (cleanProfile === 'simple') {

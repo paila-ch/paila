@@ -640,6 +640,8 @@ class MainActivity : Activity() {
     private fun navigateBack(): Boolean = when {
         screen == Screen.LIVE_CHAT -> {
             if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
+            selectedOrderId = null
+            selectedOrderDetail = null
             showScreen(Screen.FACE)
             true
         }
@@ -2830,7 +2832,7 @@ class MainActivity : Activity() {
         }
         if (screen == Screen.LIVE_CHAT) {
             refreshCurrentScreen()
-            activeScrollView?.post { activeScrollView?.fullScroll(View.FOCUS_DOWN) }
+            activeScrollView?.postDelayed({ activeScrollView?.fullScroll(View.FOCUS_DOWN) }, 60)
         }
     }
 
@@ -2846,6 +2848,8 @@ class MainActivity : Activity() {
         }
         val backBtn = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) {
             if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
+            selectedOrderId = null
+            selectedOrderDetail = null
             showScreen(Screen.FACE)
         }
         val titleView = ui.text(tr("🟢 Live-Gespräch", "🟢 Live Chat"), 18f, palette.textPrimary, bold = true).apply {
@@ -4786,6 +4790,11 @@ class MainActivity : Activity() {
             if (orders != null) {
                 brainReachable = true
                 cachedOrders = orders
+                selectedOrderDetail?.let { sel ->
+                    orders.firstOrNull { it.id == sel.id }?.let { fresh ->
+                        selectedOrderDetail = fresh
+                    }
+                }
                 deliverLiveHandoffResults(orders)
                 val pendingId = pendingSubmittedOrderId
                 if (pendingId != null) {
