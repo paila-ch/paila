@@ -639,7 +639,7 @@ class MainActivity : Activity() {
     /** @return true when the back press was consumed by in-app navigation. */
     private fun navigateBack(): Boolean = when {
         screen == Screen.LIVE_CHAT -> {
-            if (isLiveVoiceActive()) stopDirectLiveSession()
+            if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
             showScreen(Screen.FACE)
             true
         }
@@ -2821,11 +2821,8 @@ class MainActivity : Activity() {
         val last = liveChatEntries.lastOrNull()
         if (last != null && last.role == role) {
             val sep = if (last.text.isNotEmpty() && !last.text.last().isWhitespace() && !delta.first().isWhitespace() &&
-                delta.first() !in charArrayOf('.', ',', '!', '?', ';', ':', '\'', '"', ')') {
-                " "
-            } else {
-                ""
-            }
+                delta.first() !in ".,!?;:'\")"
+            ) " " else ""
             last.text = last.text + sep + delta
         } else {
             liveChatEntries.add(LiveChatEntry(role, delta.trimStart()))
@@ -2848,7 +2845,7 @@ class MainActivity : Activity() {
             )
         }
         val backBtn = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) {
-            if (isLiveVoiceActive()) stopDirectLiveSession()
+            if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
             showScreen(Screen.FACE)
         }
         val titleView = ui.text(tr("🟢 Live-Gespräch", "🟢 Live Chat"), 18f, palette.textPrimary, bold = true).apply {
@@ -2861,7 +2858,7 @@ class MainActivity : Activity() {
         stickyHeader.addView(headerRow)
         stickyHeader.visibility = View.VISIBLE
 
-        val statusView = ui.text("", 14f, palette.textSecondary).apply {
+        val statusView = ui.text("", 14f, palette.textMuted).apply {
             layoutParams = ui.blockParams(bottomMarginDp = 12)
         }
         column.addView(statusView)
@@ -2888,7 +2885,7 @@ class MainActivity : Activity() {
         stickyFooter.visibility = View.VISIBLE
 
         val refresh = {
-            val isLive = isLiveVoiceActive()
+            val isLive = liveVoiceClient != null || liveVoiceConnecting
             val isFallbackRec = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true
             titleView.text = when {
                 isLive -> tr("🟢 Live-Gespräch", "🟢 Live Chat")
@@ -2912,7 +2909,7 @@ class MainActivity : Activity() {
                     addView(ui.text(
                         tr("Sobald du sprichst, erscheinen deine Worte und meine Antworten live hier.", "As you speak, your words and my replies appear live here."),
                         15f,
-                        palette.textSecondary
+                        palette.textMuted
                     ))
                 }
                 transcriptBox.addView(emptyCard, ui.blockParams(bottomMarginDp = 10))
@@ -2925,7 +2922,7 @@ class MainActivity : Activity() {
                     }
                     val accentColor = when (entry.role) {
                         "user" -> palette.accent
-                        "system" -> palette.textSecondary
+                        "system" -> palette.textMuted
                         else -> palette.textPrimary
                     }
                     val card = ui.card().apply {
@@ -4641,6 +4638,7 @@ class MainActivity : Activity() {
                 if (cachedSetupStatus?.telegramPaired != true) fetchSetupStatus()
             }
             Screen.ORDER_DETAIL -> fetchSelectedOrderDetail()
+            Screen.LIVE_CHAT -> fetchOrders(force = false)
             Screen.SUPPORT -> {}
             Screen.SETTINGS, Screen.DEVELOPER -> {
                 fetchSetupStatus()
