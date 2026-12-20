@@ -225,6 +225,20 @@ export function buildLiveSystemInstruction({
       : 'Transcribe spoken audio verbatim in English. Output only the plain transcript with no quotes or extra commentary.';
   }
 
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const nowStr = new Date().toLocaleString(isGerman ? 'de-CH' : 'en-GB', {
+    timeZone: tz,
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const timeContext = isGerman
+    ? `Aktuelle Ortszeit: ${nowStr} (Zeitzone: ${tz}).`
+    : `Current local time: ${nowStr} (timezone: ${tz}).`;
+
   const handoffNote = enableBrainHandoff
     ? (isGerman
         ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; sage dem Nutzer davor kurz in einem Satz, dass du dich darum kümmerst. Alltägliche Gespräche und Fragen beantworte direkt.'
@@ -236,6 +250,7 @@ export function buildLiveSystemInstruction({
       return [
         SIMPLE_CALM_GERMAN_INSTRUCTION,
         langGuard,
+        timeContext,
         'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
         handoffNote,
@@ -244,6 +259,7 @@ export function buildLiveSystemInstruction({
     return [
       SIMPLE_CALM_ENGLISH_INSTRUCTION,
       langGuard,
+      timeContext,
       'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
       handoffNote,
@@ -253,7 +269,7 @@ export function buildLiveSystemInstruction({
   const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
-  return [base, langGuard, handoffNote].filter(Boolean).join(' ');
+  return [base, langGuard, timeContext, handoffNote].filter(Boolean).join(' ');
 }
 
 export function buildGeminiBidiSetupMessage({
