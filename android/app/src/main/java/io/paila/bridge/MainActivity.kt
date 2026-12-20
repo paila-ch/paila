@@ -219,7 +219,7 @@ class MainActivity : Activity() {
         }
     }
     private fun currentPollIntervalMs(): Long {
-        val orderScreen = screen == Screen.FACE || screen == Screen.ORDER_DETAIL || screen == Screen.ALL_TODAY
+        val orderScreen = screen == Screen.FACE || screen == Screen.ORDER_DETAIL || screen == Screen.ALL_TODAY || screen == Screen.LIVE_CHAT
         return if (orderScreen && isAnyOrderRunning()) ORDER_POLL_RUNNING_INTERVAL_MS else ORDER_POLL_INTERVAL_MS
     }
 
@@ -4542,6 +4542,8 @@ class MainActivity : Activity() {
             } else {
                 tr("Das hat gerade nicht geklappt.", "That didn't work just now.")
             }
+            android.util.Log.i("GeminiLive", "deliverHandoff order=${order.id} callId=$callId ok=$ok len=${result.length}")
+            appendLiveTranscript("system", result)
             liveVoiceClient?.sendToolResponse(callId, result, ok)
         }
     }
