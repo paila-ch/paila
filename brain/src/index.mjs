@@ -187,7 +187,7 @@ export function createBrainRuntime(
       let draftTimer = null;
       let turnClosed = false;
       const DRAFT_THROTTLE_MS = 1500;
-      const isVoiceTurn = isSyntheticVoicePromptText(promptText);
+      const isVoiceTurn = source === 'voice' || isSyntheticVoicePromptText(promptText);
       let appliedTranscript = '';
 
       const applyTranscriptIfFound = (rawText, { final = true } = {}) => {
@@ -254,6 +254,10 @@ export function createBrainRuntime(
         let effectivePrompt = promptText;
         if (isVoiceTurn) {
           effectivePrompt = `${effectivePrompt}\n\n[Format: On your very first line, output ONLY "[TRANSCRIPT] " followed by a verbatim transcript of the user's voice message (no quotes or extra labels), then a blank line, then your reply.]`;
+        }
+        const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
+        if (activeUiProfile === 'simple') {
+          effectivePrompt = `${effectivePrompt}\n\n[Style: Simple mode for an elderly user. Reply in 2-4 short, warm, plain sentences in the user's language. No markdown, no bullet lists, no file paths, no links, no email addresses, no technical notes, and never mention any audio filename.]`;
         }
         if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
           const prior = current.messages.slice(0, -1).slice(-8);

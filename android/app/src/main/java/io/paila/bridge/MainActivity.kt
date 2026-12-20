@@ -3142,7 +3142,9 @@ class MainActivity : Activity() {
                         bubble.addView(attachRow)
                     }
                 } else {
-                    bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary))
+                    bubble.addView(ui.text(renderSimpleMarkdown(msg.text), 14f, palette.textPrimary).apply {
+                        movementMethod = android.text.method.LinkMovementMethod.getInstance()
+                    })
                 }
 
                 val lastUserIdx = messages.indexOfLast { it.role.equals("user", ignoreCase = true) }
@@ -4055,8 +4057,33 @@ class MainActivity : Activity() {
                         out.append(text[pos++])
                     }
                 }
-                text[pos] == '*' && pos + 1 < text.length && text[pos + 1] != ' ' -> {
-                    val end = text.indexOf('*', pos + 1)
+                text[pos] == '[' -> {
+                    val closeBracket = text.indexOf(']', pos + 1)
+                    if (closeBracket > pos + 1 && closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {
+                        val closeParen = text.indexOf(')', closeBracket + 2)
+                        if (closeParen > closeBracket + 2) {
+                            val label = text.substring(pos + 1, closeBracket)
+                            val url = text.substring(closeBracket + 2, closeParen).trim()
+                            val spanStart = out.length
+                            appendInlineMarkdown(out, label)
+                            val isExternalLink = url.startsWith("http://", ignoreCase = true) ||
+                                url.startsWith("https://", ignoreCase = true) ||
+                                url.startsWith("mailto:", ignoreCase = true) ||
+                                url.startsWith("tel:", ignoreCase = true)
+                            if (isExternalLink && out.length > spanStart) {
+                                out.setSpan(android.text.style.URLSpan(url), spanStart, out.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
+                            pos = closeParen + 1
+                            continue
+                        }
+                    }
+                    out.append(text[pos++])
+                }
+                text[pos] == '*' && pos + 1 < text.length && text[pos + 1] != ' ' && text[pos + 1] != '*' -> {
+                    var end = text.indexOf('*', pos + 1)
+                    while (end > pos + 1 && end + 1 < text.length && text[end + 1] == '*') {
+                        end = text.indexOf('*', end + 2)
+                    }
                     if (end > pos + 1 && text[end - 1] != ' ') {
                         val spanStart = out.length
                         appendInlineMarkdown(out, text.substring(pos + 1, end))
