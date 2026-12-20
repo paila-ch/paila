@@ -4210,6 +4210,47 @@ class MainActivity : Activity() {
     private val liveSpkLock = Any()
     @Volatile private var liveSpkThread: Thread? = null
 
+    private var prevAudioMode: Int? = null
+    private var prevSpeakerphoneOn: Boolean? = null
+
+    private fun enterLiveCommAudioMode() {
+        val am = getSystemService(android.media.AudioManager::class.java) ?: return
+        if (prevAudioMode == null) {
+            prevAudioMode = am.mode
+            @Suppress("DEPRECATION")
+            prevSpeakerphoneOn = am.isSpeakerphoneOn
+        }
+        try {
+            am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val speaker = am.availableCommunicationDevices.firstOrNull {
+                    it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+                if (speaker != null) am.setCommunicationDevice(speaker)
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = true
+        } catch (e: Exception) {
+            android.util.Log.w("GeminiLive", "enterLiveCommAudioMode failed: ${e.message}")
+        }
+    }
+
+    private fun exitLiveCommAudioMode() {
+        val am = getSystemService(android.media.AudioManager::class.java) ?: return
+        val mode = prevAudioMode ?: return
+        val spk = prevSpeakerphoneOn ?: false
+        prevAudioMode = null
+        prevSpeakerphoneOn = null
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = spk
+            am.mode = mode
+        } catch (_: Exception) {}
+    }
+
     private fun stopDirectLiveMic() {
         liveAudioActive = false
         liveSpeakerMuteUntilMs = 0L
@@ -4221,6 +4262,7 @@ class MainActivity : Activity() {
 
     private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveMic()
+        enterLiveCommAudioMode()
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
             rate,
@@ -4229,7 +4271,7 @@ class MainActivity : Activity() {
         ).coerceAtLeast(rate / 5)
         val recorder = try {
             android.media.AudioRecord(
-                android.media.MediaRecorder.AudioSource.MIC,
+                android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 rate,
                 android.media.AudioFormat.CHANNEL_IN_MONO,
                 android.media.AudioFormat.ENCODING_PCM_16BIT,
@@ -4280,8 +4322,9 @@ class MainActivity : Activity() {
                             while (preRoll.isNotEmpty()) {
                                 client.sendAudioPcm(preRoll.removeFirst(), rate)
                             }
-                            // Gate mic uplink while PAILA loudspeaker is playing (+350ms tail) to prevent self-interruption.
-                            if (android.os.SystemClock.elapsedRealtime() >= liveSpeakerMuteUntilMs) {
+                            // Hardware AEC handles echo on VOICE_COMMUNICATION + speakerphone (enables barge-in);
+                            // fall back to playback-gate only if hardware AEC was unavailable.
+                            if (aec != null || android.os.SystemClock.elapsedRealtime() >= liveSpeakerMuteUntilMs) {
                                 client.sendAudioPcm(chunk, rate)
                             }
                         }
@@ -4371,7 +4414,7 @@ class MainActivity : Activity() {
                     android.media.AudioTrack.Builder()
                         .setAudioAttributes(
                             android.media.AudioAttributes.Builder()
-                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
                                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                                 .build()
                         )
@@ -4484,6 +4527,7 @@ class MainActivity : Activity() {
             liveAudioTrackBufferedBytes = 0
             try { trk?.stop(); trk?.release() } catch (_: Exception) {}
         }
+        exitLiveCommAudioMode()
     }
 
     internal fun stopDirectLiveSession() {
