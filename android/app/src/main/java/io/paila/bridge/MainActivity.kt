@@ -683,6 +683,7 @@ class MainActivity : Activity() {
             screen == Screen.ALL_TODAY ||
             screen == Screen.SUPPORT ||
             screen == Screen.ORDER_DETAIL ||
+            screen == Screen.LIVE_CHAT ||
             (screen == Screen.WIZARD && (wizardStep > wizardMinStep || wizardOpenedFromSettings))
         val registered = backCallback as OnBackInvokedCallback?
         if (consumesBack && registered == null) {
@@ -2821,7 +2822,7 @@ class MainActivity : Activity() {
     private fun appendLiveTranscript(role: String, delta: String) {
         if (delta.isEmpty()) return
         val last = liveChatEntries.lastOrNull()
-        if (last != null && last.role == role) {
+        if (last != null && last.role == role && role != "system") {
             val sep = if (last.text.isNotEmpty() && !last.text.last().isWhitespace() && !delta.first().isWhitespace() &&
                 delta.first() !in ".,!?;:'\")"
             ) " " else ""
@@ -2832,7 +2833,12 @@ class MainActivity : Activity() {
         }
         if (screen == Screen.LIVE_CHAT) {
             refreshCurrentScreen()
-            activeScrollView?.postDelayed({ activeScrollView?.fullScroll(View.FOCUS_DOWN) }, 60)
+            val sv = activeScrollView
+            sv?.postDelayed({
+                if (!isFinishing && !isDestroyed && screen == Screen.LIVE_CHAT && activeScrollView === sv) {
+                    sv.fullScroll(View.FOCUS_DOWN)
+                }
+            }, 60)
         }
     }
 
@@ -2846,12 +2852,7 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
-        val backBtn = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) {
-            if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
-            selectedOrderId = null
-            selectedOrderDetail = null
-            showScreen(Screen.FACE)
-        }
+        val backBtn = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val titleView = ui.text(tr("🟢 Live-Gespräch", "🟢 Live Chat"), 18f, palette.textPrimary, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 leftMargin = ui.dp(12)
@@ -2891,51 +2892,65 @@ class MainActivity : Activity() {
         val refresh = {
             val isLive = liveVoiceClient != null || liveVoiceConnecting
             val isFallbackRec = PailaBridgeService.activeMediaProvider?.isInteractiveRecording() == true
-            titleView.text = when {
-                isLive -> tr("🟢 Live-Gespräch", "🟢 Live Chat")
-                isFallbackRec -> tr("🔴 Sprachaufnahme", "🔴 Voice recording")
-                else -> tr("Live-Gespräch", "Live Chat")
-            }
-            statusView.text = when {
-                isLive -> tr("Ich höre zu — sprich einfach los.", "I'm listening — just start speaking.")
-                isFallbackRec -> tr("Aufnahme läuft — tippe unten zum Senden.", "Recording — tap below to send.")
-                else -> tr("Gespräch beendet.", "Voice session ended.")
-            }
-            stopOrTalkBtn.text = when {
-                isLive -> tr("⏹  Gespräch beenden", "⏹  End voice session")
-                isFallbackRec -> tr("⏹  Aufnahme senden", "⏹  Stop & send recording")
-                else -> tr("🎤  Sprich mit mir", "🎤  Talk to me")
-            }
-
-            transcriptBox.removeAllViews()
-            if (liveChatEntries.isEmpty()) {
-                val emptyCard = ui.card().apply {
-                    addView(ui.text(
-                        tr("Sobald du sprichst, erscheinen deine Worte und meine Antworten live hier.", "As you speak, your words and my replies appear live here."),
-                        15f,
-                        palette.textMuted
-                    ))
+            titleView.update(
+                when {
+                    isLive -> tr("🟢 Live-Gespräch", "🟢 Live Chat")
+                    isFallbackRec -> tr("🔴 Sprachaufnahme", "🔴 Voice recording")
+                    else -> tr("Live-Gespräch", "Live Chat")
                 }
-                transcriptBox.addView(emptyCard, ui.blockParams(bottomMarginDp = 10))
-            } else {
+            )
+            statusView.update(
+                when {
+                    isLive -> tr("Ich höre zu — sprich einfach los.", "I'm listening — just start speaking.")
+                    isFallbackRec -> tr("Aufnahme läuft — tippe unten zum Senden.", "Recording — tap below to send.")
+                    else -> tr("Gespräch beendet.", "Voice session ended.")
+                }
+            )
+            stopOrTalkBtn.update(
+                when {
+                    isLive -> tr("⏹  Gespräch beenden", "⏹  End voice session")
+                    isFallbackRec -> tr("⏹  Aufnahme senden", "⏹  Stop & send recording")
+                    else -> tr("🎤  Sprich mit mir", "🎤  Talk to me")
+                }
+            )
+
+            val signature = buildString {
+                append(locale.name).append('|')
                 for (entry in liveChatEntries) {
-                    val label = when (entry.role) {
-                        "user" -> tr("Du", "You")
-                        "system" -> tr("Hintergrund", "Background")
-                        else -> "PAILA"
+                    append(entry.role).append(':').append(entry.text.length).append(':').append(entry.text).append('\u0000')
+                }
+            }
+            renderIfChanged("live_chat_transcript", signature) {
+                transcriptBox.removeAllViews()
+                if (liveChatEntries.isEmpty()) {
+                    val emptyCard = ui.card().apply {
+                        addView(ui.text(
+                            tr("Sobald du sprichst, erscheinen deine Worte und meine Antworten live hier.", "As you speak, your words and my replies appear live here."),
+                            15f,
+                            palette.textMuted
+                        ))
                     }
-                    val accentColor = when (entry.role) {
-                        "user" -> palette.accent
-                        "system" -> palette.textMuted
-                        else -> palette.textPrimary
+                    transcriptBox.addView(emptyCard, ui.blockParams(bottomMarginDp = 10))
+                } else {
+                    for (entry in liveChatEntries) {
+                        val label = when (entry.role) {
+                            "user" -> tr("Du", "You")
+                            "system" -> tr("Hintergrund", "Background")
+                            else -> "PAILA"
+                        }
+                        val accentColor = when (entry.role) {
+                            "user" -> palette.accent
+                            "system" -> palette.textMuted
+                            else -> palette.textPrimary
+                        }
+                        val card = ui.card().apply {
+                            addView(ui.text(label, 12f, accentColor, bold = true))
+                            addView(ui.text(entry.text, 16f, palette.textPrimary).apply {
+                                setPadding(0, ui.dp(4), 0, 0)
+                            })
+                        }
+                        transcriptBox.addView(card, ui.blockParams(bottomMarginDp = 10))
                     }
-                    val card = ui.card().apply {
-                        addView(ui.text(label, 12f, accentColor, bold = true))
-                        addView(ui.text(entry.text, 16f, palette.textPrimary).apply {
-                            setPadding(0, ui.dp(4), 0, 0)
-                        })
-                    }
-                    transcriptBox.addView(card, ui.blockParams(bottomMarginDp = 10))
                 }
             }
         }
@@ -4018,7 +4033,7 @@ class MainActivity : Activity() {
             return
         }
         liveChatEntries.clear()
-        showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
+        // No whisper here: LIVE_CHAT shows its own status, and an E-Ink Face whisper never fades.
         showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
             listener = object : GeminiLiveClient.Listener {
@@ -4031,7 +4046,9 @@ class MainActivity : Activity() {
                         refreshCurrentScreen()
                         return
                     }
-                    showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
+                    if (screen != Screen.LIVE_CHAT) {
+                        showWhisper(tr("🟢 Ich höre zu — nochmal tippen zum Beenden.", "🟢 Listening — tap again to stop."))
+                    }
                     refreshCurrentScreen()
                 }
                 override fun onInputTranscript(delta: String) {
@@ -4044,7 +4061,9 @@ class MainActivity : Activity() {
                     if (delta.isNotBlank()) {
                         android.util.Log.i("GeminiLive", "outputTranscript len=${delta.length}")
                         appendLiveTranscript("assistant", delta)
-                        showWhisper(delta.take(140))
+                        if (screen != Screen.LIVE_CHAT) {
+                            showWhisper(delta.take(140))
+                        }
                     }
                 }
                 override fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
@@ -4055,7 +4074,9 @@ class MainActivity : Activity() {
                         "system",
                         tr("Ich kümmere mich im Hintergrund darum: ", "Handling in background: ") + request.request
                     )
-                    showWhisper(tr("Ich kümmere mich im Hintergrund darum…", "Handling that in the background…"))
+                    if (screen != Screen.LIVE_CHAT) {
+                        showWhisper(tr("Ich kümmere mich im Hintergrund darum…", "Handling that in the background…"))
+                    }
                 }
                 override fun onInterrupted() {
                     stopDirectLivePlayback()
@@ -4200,6 +4221,12 @@ class MainActivity : Activity() {
         val isTurnEnd: Boolean = false
     )
 
+    private class LiveTrackState(
+        val track: android.media.AudioTrack,
+        @Volatile var writtenFrames: Long = 0L,
+        @Volatile var started: Boolean = false
+    )
+
     @Volatile
     private var liveAudioActive = false
     @Volatile private var liveAudioRecord: android.media.AudioRecord? = null
@@ -4209,12 +4236,11 @@ class MainActivity : Activity() {
     private var liveAudioTrackStarted = false
     private var liveAudioTrackBufferedBytes = 0
     @Volatile private var livePlaybackEpoch = 0
-    @Volatile private var liveSpeakerMuteUntilMs = 0L
     private val liveAudioQueue = java.util.concurrent.LinkedBlockingQueue<LiveAudioItem>(4096)
     private val liveSpkLock = Any()
     @Volatile private var liveSpkThread: Thread? = null
 
-    @Volatile private var liveAudioFramesWritten = 0L
+    @Volatile private var liveTrackState: LiveTrackState? = null
     @Volatile private var liveLastPlaybackActiveMs = 0L
 
     private fun isLiveSpeakerPhysicallyPlaying(): Boolean {
@@ -4223,17 +4249,23 @@ class MainActivity : Activity() {
             liveLastPlaybackActiveMs = now
             return true
         }
-        val trk = liveAudioTrack
-        val written = liveAudioFramesWritten
-        if (trk != null && written > 0L) {
-            val head = try {
-                trk.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            } catch (_: Exception) {
-                written
-            }
-            if (!liveAudioTrackStarted || head < written) {
-                liveLastPlaybackActiveMs = now
-                return true
+        val state = liveTrackState
+        if (state != null) {
+            val written = state.writtenFrames
+            if (written > 0L) {
+                if (!state.started) {
+                    liveLastPlaybackActiveMs = now
+                    return true
+                }
+                val head = try {
+                    state.track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                } catch (_: Exception) {
+                    written
+                }
+                if (head < written) {
+                    liveLastPlaybackActiveMs = now
+                    return true
+                }
             }
         }
         return (now - liveLastPlaybackActiveMs) < 300L
@@ -4241,7 +4273,6 @@ class MainActivity : Activity() {
 
     private fun stopDirectLiveMic() {
         liveAudioActive = false
-        liveSpeakerMuteUntilMs = 0L
         liveLastPlaybackActiveMs = 0L
         val rec = liveAudioRecord
         liveAudioRecord = null
@@ -4361,13 +4392,9 @@ class MainActivity : Activity() {
 
     private fun playDirectLiveAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {
         if (pcmBytes.isEmpty()) return
-        val safeRate = if (sampleRateHz > 0) sampleRateHz else 24000
-        val chunkMs = (pcmBytes.size * 1000L) / (safeRate * 2L)
         synchronized(liveSpkLock) {
             if (liveVoiceClient?.isReady() != true) return
-            val now = android.os.SystemClock.elapsedRealtime()
-            val base = if (liveSpeakerMuteUntilMs > now) liveSpeakerMuteUntilMs else (now + 350L)
-            liveSpeakerMuteUntilMs = base + chunkMs
+            liveLastPlaybackActiveMs = android.os.SystemClock.elapsedRealtime()
             ensureLiveSpeakerThreadLocked()
             if (liveSpkThread == null) return
             if (!liveAudioQueue.offer(LiveAudioItem(pcmBytes, sampleRateHz, livePlaybackEpoch))) {
@@ -4386,6 +4413,7 @@ class MainActivity : Activity() {
             }
             var track = liveAudioTrack
             if (track != null && liveAudioTrackRate != rate) {
+                liveTrackState = null
                 try { track.stop(); track.release() } catch (_: Exception) {}
                 liveAudioTrack = null
                 track = null
@@ -4428,8 +4456,9 @@ class MainActivity : Activity() {
                 liveAudioTrackRate = rate
                 liveAudioTrackStarted = false
                 liveAudioTrackBufferedBytes = 0
-                liveAudioFramesWritten = 0L
+                liveTrackState = LiveTrackState(track)
             }
+            val trackState = liveTrackState
             try {
                 // ~400ms jitter pre-buffer (24kHz * 2 bytes/sample * 0.4s = 19,200 B), capped at half the
                 // real buffer: a blocking write into a full, never-started track would hang with the lock held.
@@ -4450,7 +4479,9 @@ class MainActivity : Activity() {
                     }
                     val written = track.write(pcmBytes, offset, toWrite, android.media.AudioTrack.WRITE_BLOCKING)
                     if (written <= 0) break
-                    liveAudioFramesWritten += (written / 2).toLong()
+                    if (trackState != null) {
+                        trackState.writtenFrames += (written / 2).toLong()
+                    }
                     offset += written
                     if (!liveAudioTrackStarted) {
                         liveAudioTrackBufferedBytes += written
@@ -4460,6 +4491,7 @@ class MainActivity : Activity() {
                         ) {
                             track.play()
                             liveAudioTrackStarted = true
+                            trackState?.started = true
                         }
                     } else if (written < toWrite && track.playState != android.media.AudioTrack.PLAYSTATE_PLAYING) {
                         break
@@ -4472,7 +4504,6 @@ class MainActivity : Activity() {
     private fun stopDirectLivePlayback() {
         synchronized(liveSpkLock) {
             livePlaybackEpoch++
-            liveSpeakerMuteUntilMs = 0L
             liveAudioQueue.clear()
         }
         // Pause before taking the lock: it wakes a speaker thread blocked in write() on a full buffer.
@@ -4484,7 +4515,10 @@ class MainActivity : Activity() {
             } catch (_: Exception) {}
             liveAudioTrackStarted = false
             liveAudioTrackBufferedBytes = 0
-            liveAudioFramesWritten = 0L
+            liveTrackState?.let {
+                it.writtenFrames = 0L
+                it.started = false
+            }
             liveLastPlaybackActiveMs = 0L
         }
     }
@@ -4503,7 +4537,11 @@ class MainActivity : Activity() {
             if (epoch != livePlaybackEpoch || liveVoiceClient?.isReady() != true) return
             val trk = liveAudioTrack ?: return
             if (!liveAudioTrackStarted && liveAudioTrackBufferedBytes > 0) {
-                try { trk.play(); liveAudioTrackStarted = true } catch (_: Exception) {}
+                try {
+                    trk.play()
+                    liveAudioTrackStarted = true
+                    liveTrackState?.started = true
+                } catch (_: Exception) {}
             }
         }
     }
@@ -4515,10 +4553,10 @@ class MainActivity : Activity() {
         synchronized(liveAudioLock) {
             val trk = liveAudioTrack
             liveAudioTrack = null
+            liveTrackState = null
             liveAudioTrackRate = 0
             liveAudioTrackStarted = false
             liveAudioTrackBufferedBytes = 0
-            liveAudioFramesWritten = 0L
             try { trk?.stop(); trk?.release() } catch (_: Exception) {}
         }
     }
@@ -4557,7 +4595,9 @@ class MainActivity : Activity() {
         val isGerman = locale == UiLocale.DE
         val announcement = GeminiLiveProtocol.calmHandoffAnnouncement(isGerman)
         // Silent background handoff: never speak local TTS over Gemini Live 4.
-        showWhisper(announcement)
+        if (screen != Screen.LIVE_CHAT) {
+            showWhisper(announcement)
+        }
         // "app", not "voice": this is plain text, and Gemini speaks the result from the tool response,
         // so the Brain must neither ask for a [TRANSCRIPT] line nor speak the reply a second time.
         orderApiClient.createOrderAsync(req.request, "app") { created ->

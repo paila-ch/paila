@@ -32,7 +32,7 @@ The APK/repo **never** contains a hardcoded Gemini API key.
 - **Direct turn (no Brain):** Sub-second streaming audio + live captions + barge-in at `0.7×` calm German cadence (`UiProfile.SIMPLE`).
 - **Handoff turn (online Brain):**
   1. Model calls `hand_off_to_brain({ request, kind })`.
-  2. App immediately speaks one calm sentence (*"Ich schaue das kurz für dich nach…"*).
+  2. Gemini itself says one short sentence before the tool call (system instruction); the app never speaks local TTS over the session.
   3. App posts `POST /orders` to `127.0.0.1:8780` with the standalone `request`.
   4. When the order finishes, the Brain result is injected back into the Live 4 session (or spoken directly via `MediaProvider.speak`) and rendered cleanly in Chat.
 - **Handoff turn (Brain offline):** Casual chat keeps working normally. Only the tool call returns a calm notice (*"Auf deine Mails und Termine kann ich gerade kurz nicht zugreifen."*), with zero `"API"`, `"WLAN"`, `"Termux"`, or `"Fehler"` jargon.
@@ -45,5 +45,8 @@ The APK/repo **never** contains a hardcoded Gemini API key.
 - **Brain:** `POST /voice/live/token` mints a single-use token; every failure returns `fallback: "proxy"`. On the proxy, `/voice/live?handoff=1` declares the tool and clients answer it with `{ "type": "tool_response", "callId", "result", "ok" }`.
 - **Android:** `GeminiLiveClient` (raw WebSocket instead of OkHttp, no new dependency) plus `MainActivity.startDirectLiveSession`. When the order finishes, its summary is returned to the session as the tool response.
 - **Android Talk button (in-app STT mode):** opens the direct session, streams 16 kHz PCM from `AudioRecord` and plays model audio via `AudioTrack`; a second tap ends it. Without a token or before `setupComplete` it falls back to the old record-and-upload flow. Handoff orders are created with source `app`, so the Brain neither asks for a transcript nor speaks the result itself. Gemini speaks it from the tool response.
+- **Live Chat screen (`Screen.LIVE_CHAT`):** the Talk button opens a dedicated screen with the live user/PAILA transcript, handoff requests and Brain results as "Background" cards (last 60 entries), and one Stop/Talk pill. Back ends the session. Orders poll at the fast running interval there.
+- **Echo gate:** mic uplink is suppressed while the `AudioTrack` playback head is behind the frames written (per-track counters, reset on flush/recreate) plus 300 ms room decay; the Boox stays in `MODE_NORMAL` + `AudioSource.MIC`.
+- **Time context:** the Live system instruction includes the Brain's local date, time and timezone (not in `transcribe` mode).
 - **Stop:** `POST /orders/:id/cancel` marks a running order `cancelled`; the agy turn is not killed, but when it finishes, its reply is dropped and the status stays `cancelled`.
 - **Open:** caregiver-entered restricted key.
