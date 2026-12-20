@@ -4210,50 +4210,35 @@ class MainActivity : Activity() {
     private val liveSpkLock = Any()
     @Volatile private var liveSpkThread: Thread? = null
 
-    private var prevAudioMode: Int? = null
-    private var prevSpeakerphoneOn: Boolean? = null
+    @Volatile private var liveAudioFramesWritten = 0L
+    @Volatile private var liveLastPlaybackActiveMs = 0L
 
-    private fun enterLiveCommAudioMode() {
-        val am = getSystemService(android.media.AudioManager::class.java) ?: return
-        if (prevAudioMode == null) {
-            prevAudioMode = am.mode
-            @Suppress("DEPRECATION")
-            prevSpeakerphoneOn = am.isSpeakerphoneOn
+    private fun isLiveSpeakerPhysicallyPlaying(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (liveAudioQueue.isNotEmpty()) {
+            liveLastPlaybackActiveMs = now
+            return true
         }
-        try {
-            am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                val speaker = am.availableCommunicationDevices.firstOrNull {
-                    it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                }
-                if (speaker != null) am.setCommunicationDevice(speaker)
+        val trk = liveAudioTrack
+        val written = liveAudioFramesWritten
+        if (trk != null && written > 0L) {
+            val head = try {
+                trk.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            } catch (_: Exception) {
+                written
             }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = true
-        } catch (e: Exception) {
-            android.util.Log.w("GeminiLive", "enterLiveCommAudioMode failed: ${e.message}")
+            if (!liveAudioTrackStarted || head < written) {
+                liveLastPlaybackActiveMs = now
+                return true
+            }
         }
-    }
-
-    private fun exitLiveCommAudioMode() {
-        val am = getSystemService(android.media.AudioManager::class.java) ?: return
-        val mode = prevAudioMode ?: return
-        val spk = prevSpeakerphoneOn ?: false
-        prevAudioMode = null
-        prevSpeakerphoneOn = null
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                am.clearCommunicationDevice()
-            }
-            @Suppress("DEPRECATION")
-            am.isSpeakerphoneOn = spk
-            am.mode = mode
-        } catch (_: Exception) {}
+        return (now - liveLastPlaybackActiveMs) < 300L
     }
 
     private fun stopDirectLiveMic() {
         liveAudioActive = false
         liveSpeakerMuteUntilMs = 0L
+        liveLastPlaybackActiveMs = 0L
         val rec = liveAudioRecord
         liveAudioRecord = null
         // stop() unblocks a pending read(); the mic thread releases the recorder.
@@ -4262,7 +4247,7 @@ class MainActivity : Activity() {
 
     private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveMic()
-        enterLiveCommAudioMode()
+        // Stay in MODE_NORMAL + AudioSource.MIC: Onyx Boox mutes mic input in MODE_IN_COMMUNICATION.
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
             rate,
@@ -4322,9 +4307,9 @@ class MainActivity : Activity() {
                             while (preRoll.isNotEmpty()) {
                                 client.sendAudioPcm(preRoll.removeFirst(), rate)
                             }
-                            // Hardware AEC handles echo on VOICE_COMMUNICATION + speakerphone (enables barge-in);
-                            // fall back to playback-gate only if hardware AEC was unavailable.
-                            if (aec != null || android.os.SystemClock.elapsedRealtime() >= liveSpeakerMuteUntilMs) {
+                            // Exact hardware DAC playback-head gate: suppress mic uplink while loudspeaker
+                            // is physically playing (+300ms room decay) so Boox never echoes itself.
+                            if (!isLiveSpeakerPhysicallyPlaying()) {
                                 client.sendAudioPcm(chunk, rate)
                             }
                         }
@@ -4414,7 +4399,7 @@ class MainActivity : Activity() {
                     android.media.AudioTrack.Builder()
                         .setAudioAttributes(
                             android.media.AudioAttributes.Builder()
-                                .setUsage(android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
                                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                                 .build()
                         )
@@ -4439,6 +4424,7 @@ class MainActivity : Activity() {
                 liveAudioTrackRate = rate
                 liveAudioTrackStarted = false
                 liveAudioTrackBufferedBytes = 0
+                liveAudioFramesWritten = 0L
             }
             try {
                 // ~400ms jitter pre-buffer (24kHz * 2 bytes/sample * 0.4s = 19,200 B), capped at half the
@@ -4460,6 +4446,7 @@ class MainActivity : Activity() {
                     }
                     val written = track.write(pcmBytes, offset, toWrite, android.media.AudioTrack.WRITE_BLOCKING)
                     if (written <= 0) break
+                    liveAudioFramesWritten += (written / 2).toLong()
                     offset += written
                     if (!liveAudioTrackStarted) {
                         liveAudioTrackBufferedBytes += written
@@ -4493,6 +4480,8 @@ class MainActivity : Activity() {
             } catch (_: Exception) {}
             liveAudioTrackStarted = false
             liveAudioTrackBufferedBytes = 0
+            liveAudioFramesWritten = 0L
+            liveLastPlaybackActiveMs = 0L
         }
     }
 
@@ -4525,9 +4514,9 @@ class MainActivity : Activity() {
             liveAudioTrackRate = 0
             liveAudioTrackStarted = false
             liveAudioTrackBufferedBytes = 0
+            liveAudioFramesWritten = 0L
             try { trk?.stop(); trk?.release() } catch (_: Exception) {}
         }
-        exitLiveCommAudioMode()
     }
 
     internal fun stopDirectLiveSession() {
