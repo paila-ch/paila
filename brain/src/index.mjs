@@ -259,6 +259,26 @@ export function createBrainRuntime(
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
         if (activeUiProfile === 'simple') {
           effectivePrompt = `${effectivePrompt}\n\n[Style: Simple mode for an elderly user. Reply in 2-4 short, warm, plain sentences in the user's language. No markdown, no bullet lists, no file paths, no links, no email addresses, no technical notes, and never mention any audio filename.]`;
+          try {
+            const recentOrders = orderStore
+              .listOrders({ limit: 8 })
+              .filter((o) => o && o.id !== orderId && o.status === 'done')
+              .slice(0, 5);
+            if (recentOrders.length > 0) {
+              const recallLines = recentOrders.map((o) => {
+                const when = new Date(o.updatedAt || o.createdAt || Date.now()).toISOString().slice(0, 16).replace('T', ' ');
+                const lastAssistant = Array.isArray(o.messages)
+                  ? [...o.messages].reverse().find((m) => m.role === 'assistant' && m.text)
+                  : null;
+                const answer = String(lastAssistant?.text || o.summary || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                const label = String(o.title || o.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+                return `- [${when}] ${label}${answer ? ` -> ${answer}` : ''}`;
+              });
+              effectivePrompt = `${effectivePrompt}\n\n[Recent conversations you can recall if the user asks what was discussed earlier or to repeat the last answer:\n${recallLines.join('\n')}]`;
+            }
+          } catch {
+            // Recall context is best-effort; never block answering.
+          }
         }
         if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
           const prior = current.messages.slice(0, -1).slice(-8);

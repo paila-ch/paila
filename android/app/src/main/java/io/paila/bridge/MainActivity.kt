@@ -758,6 +758,27 @@ class MainActivity : Activity() {
                 onTogglePause = { togglePauseSwitch() },
                 onSayHello = { sayHello() },
                 onStopSpeaking = { PailaBridgeService.activeMediaProvider?.stopSpeaking() },
+                onStopActiveOrder = {
+                    val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id
+                    if (!runningId.isNullOrBlank()) {
+                        orderApiClient.cancelOrderAsync(runningId) { updated ->
+                            if (isFinishing || isDestroyed) return@cancelOrderAsync
+                            if (updated != null) {
+                                upsertCachedOrder(updated)
+                                showWhisper(tr("Abgebrochen.", "Stopped."))
+                                refreshCurrentScreen()
+                            }
+                        }
+                    }
+                },
+                onReplayLastAnswer = {
+                    val reply = latestAssistantReplyText()
+                    if (reply.isNotBlank()) speakSimpleText(reply)
+                },
+                onSpeakPinnedNote = {
+                    val note = PailaTheme.pinnedNote(this)
+                    if (note.isNotBlank()) speakSimpleText(note)
+                },
                 onOpenAllToday = {
                     todayPage = 0
                     showScreen(Screen.ALL_TODAY)
@@ -846,9 +867,36 @@ class MainActivity : Activity() {
             activeWhisper = whisperMessage.ifBlank { unpairedHint },
             pinnedActions = PailaTheme.pinnedActions(this),
             upcomingEvents = cachedUpcomingEvents,
+            lastReplyText = latestAssistantReplyText(),
+            recentCount = cachedOrders.size,
+            pinnedNote = PailaTheme.pinnedNote(this),
             brainReachable = effectiveReachable,
             internetReachable = internetReachable
         )
+    }
+
+    private fun latestAssistantReplyText(): String {
+        val sorted = cachedOrders.sortedByDescending { it.updatedAt }
+        for (order in sorted) {
+            val msg = order.messages.lastOrNull { it.role.equals("assistant", ignoreCase = true) && it.text.isNotBlank() }
+            if (msg != null) return msg.text.trim()
+            if (order.status == "done" && order.summary.isNotBlank()) return order.summary.trim()
+        }
+        return ""
+    }
+
+    private fun speakSimpleText(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val media = PailaBridgeService.activeMediaProvider ?: return
+        val lang = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
+        media.speak(
+            text = clean,
+            locale = lang,
+            rate = PailaTheme.ttsRate(this),
+            flush = true
+        )
+        refreshCurrentScreen()
     }
 
     private fun buildSupport(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
@@ -2752,12 +2800,33 @@ class MainActivity : Activity() {
     private fun buildOrderDetail(column: LinearLayout, stickyHeader: LinearLayout, stickyFooter: LinearLayout): () -> Unit {
         val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { navigateBack() }
         val headerChip = ui.chip("")
+        val pinNoteBtn = ui.pill(tr("📌 Merken", "📌 Pin"), PillStyle.QUIET) {
+            val order = cachedOrders.firstOrNull { it.id == selectedOrderId }
+            val text = order?.messages
+                ?.lastOrNull { it.role.equals("assistant", ignoreCase = true) && it.text.isNotBlank() }
+                ?.text?.trim()
+                ?.ifBlank { order.summary.trim() }
+                ?: order?.summary?.trim().orEmpty()
+            if (text.isNotBlank()) {
+                val current = PailaTheme.pinnedNote(this@MainActivity)
+                if (current == text.take(500)) {
+                    PailaTheme.setPinnedNote(this@MainActivity, "")
+                    showWhisper(tr("Notiz entfernt.", "Note unpinned."))
+                } else {
+                    PailaTheme.setPinnedNote(this@MainActivity, text)
+                    showWhisper(tr("Als Wichtig auf der Startseite gemerkt.", "Pinned to the home screen."))
+                }
+            }
+        }
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             addView(back)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 0, 1f))
+            addView(pinNoteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = ui.dp(6)
+            })
             addView(headerChip)
         }
         stickyHeader.addView(topBar)
@@ -2806,9 +2875,32 @@ class MainActivity : Activity() {
         } else {
             ui.text("⏳", 16f, palette.accent, bold = true)
         }
+        val onStopOrder: () -> Unit = {
+            val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id ?: selectedOrderId
+            if (!runningId.isNullOrBlank()) {
+                orderApiClient.cancelOrderAsync(runningId) { updated ->
+                    if (isFinishing || isDestroyed) return@cancelOrderAsync
+                    if (updated != null) {
+                        upsertCachedOrder(updated)
+                        showWhisper(tr("Abgebrochen.", "Stopped."))
+                        refreshCurrentScreen()
+                    }
+                }
+            }
+        }
+        val activityStopBtn = ui.pill(tr("■ Stopp", "■ Stop"), PillStyle.SECONDARY) {
+            onStopOrder()
+        }.apply {
+            minHeight = ui.dp(40)
+            minimumHeight = ui.dp(40)
+            setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6))
+        }
         val activityText = ui.text("", 14f, palette.accent, bold = true)
         activityRow.addView(activitySpinner, LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)).apply { rightMargin = ui.dp(10) })
         activityRow.addView(activityText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        activityRow.addView(activityStopBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            leftMargin = ui.dp(8)
+        })
 
         val detailAttachmentsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL

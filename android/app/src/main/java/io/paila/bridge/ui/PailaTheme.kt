@@ -132,6 +132,7 @@ object PailaTheme {
     const val KEY_THEME = "ui_theme"
     const val KEY_UI_PROFILE = "ui_profile"
     const val KEY_PINNED_ACTIONS = "ui_pinned_actions"
+    const val KEY_PINNED_NOTE = "ui_pinned_note"
     const val KEY_UI_PROFILE_SYNCED_AT = "ui_profile_synced_at"
     const val KEY_LANG = "ui_lang"
     const val KEY_TTS_RATE = "tts_rate"
@@ -204,6 +205,13 @@ object PailaTheme {
     fun setPinnedActions(context: Context, actions: List<PinnedAction>) {
         val serialized = PailaHumanFormatter.serializePinnedActionsJson(actions)
         prefs(context).edit().putString(KEY_PINNED_ACTIONS, serialized).apply()
+    }
+
+    fun pinnedNote(context: Context): String =
+        prefs(context).getString(KEY_PINNED_NOTE, "")?.trim().orEmpty()
+
+    fun setPinnedNote(context: Context, note: String) {
+        prefs(context).edit().putString(KEY_PINNED_NOTE, note.trim().take(500)).apply()
     }
 
     fun lastUiProfileSyncedAt(context: Context): Long =

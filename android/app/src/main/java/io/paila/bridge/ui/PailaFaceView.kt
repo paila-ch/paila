@@ -48,6 +48,9 @@ data class FaceSnapshot(
     val activeWhisper: String,
     val pinnedActions: List<PinnedAction>,
     val upcomingEvents: List<UpcomingCalendarEvent> = emptyList(),
+    val lastReplyText: String = "",
+    val recentCount: Int = 0,
+    val pinnedNote: String = "",
     val brainReachable: Boolean = true,
     val internetReachable: Boolean = true
 )
@@ -64,6 +67,9 @@ data class FaceCallbacks(
     val onTogglePause: () -> Unit,
     val onSayHello: () -> Unit,
     val onStopSpeaking: () -> Unit,
+    val onStopActiveOrder: () -> Unit = {},
+    val onReplayLastAnswer: () -> Unit = {},
+    val onSpeakPinnedNote: () -> Unit = {},
     val onOpenAllToday: () -> Unit,
     val onPinnedActionTap: (PinnedAction) -> Unit,
     val onShowWhisper: (String) -> Unit,
@@ -454,9 +460,15 @@ object PailaFaceView {
         }
         column.addView(hero)
 
-        // Oversized primary voice button + stop-speaking + resume-if-paused
+        // Oversized primary voice button + stop-speaking + stop-order + resume-if-paused
         val stopSpeakingBtn = ui.pill(tr(locale, "⏹  Vorlesen stoppen", "⏹  Stop speaking"), PillStyle.ACCENT) {
             callbacks.onStopSpeaking()
+        }.apply {
+            visibility = View.GONE
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+        val stopOrderBtn = ui.pill(tr(locale, "■  Anfrage stoppen", "■  Stop request"), PillStyle.ACCENT) {
+            callbacks.onStopActiveOrder()
         }.apply {
             visibility = View.GONE
             layoutParams = ui.blockParams(bottomMarginDp = 12)
@@ -472,6 +484,29 @@ object PailaFaceView {
         }
         val resumeButton = ui.pill(tr(locale, "▶  Weiter", "▶  Resume"), PillStyle.ACCENT) {
             callbacks.onTogglePause()
+        }.apply {
+            visibility = View.GONE
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+
+        // #1 One-tap replay of the most recent reply
+        val replayButton = ui.pill(tr(locale, "🔊  Nochmal vorlesen", "🔊  Read last answer again"), PillStyle.SECONDARY) {
+            callbacks.onReplayLastAnswer()
+        }.apply {
+            visibility = View.GONE
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+
+        // #5 Caregiver-pinned «Wichtig» fridge-magnet note card
+        val pinnedNoteCard = ui.card().apply {
+            visibility = View.GONE
+            setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(12))
+            layoutParams = ui.blockParams(bottomMarginDp = 12)
+        }
+
+        // #2 Quiet button to browse recent conversations
+        val recentButton = ui.pill(tr(locale, "💬  Letzte Gespräche", "💬  Recent conversations"), PillStyle.SECONDARY) {
+            callbacks.onOpenAllToday()
         }.apply {
             visibility = View.GONE
             layoutParams = ui.blockParams(bottomMarginDp = 12)
@@ -542,12 +577,16 @@ object PailaFaceView {
         val simpleControls = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             addView(stopSpeakingBtn)
+            addView(stopOrderBtn)
             addView(resumeButton)
             addView(talkButton)
+            addView(replayButton)
+            addView(pinnedNoteCard)
             addView(upcomingContainer)
             addView(pinnedContainer)
             addView(typeButton)
             addView(typeCard)
+            addView(recentButton)
             addView(caregiverHint)
         }
         val isWideLandscape =
@@ -611,6 +650,7 @@ object PailaFaceView {
                 }
 
                 stopSpeakingBtn.visibility = if (snap.isSpeakingTts) View.VISIBLE else View.GONE
+                stopOrderBtn.visibility = if (snap.isOrderBusy) View.VISIBLE else View.GONE
                 resumeButton.visibility = if (snap.paused) View.VISIBLE else View.GONE
 
                 val talkVisible = snap.voiceAvailable || snap.isRecordingFace
@@ -631,6 +671,42 @@ object PailaFaceView {
 
                 typeCard.visibility = if (snap.typeBoxExpanded) View.VISIBLE else View.GONE
                 typeButton.update(if (snap.typeBoxExpanded) tr(locale, "⌨  Schliessen", "⌨  Close") else tr(locale, "⌨  Tippen", "⌨  Type"))
+
+                replayButton.visibility = if (snap.lastReplyText.isNotBlank() && !snap.isSpeakingTts) View.VISIBLE else View.GONE
+                recentButton.visibility = if (snap.recentCount > 0) View.VISIBLE else View.GONE
+
+                val noteText = snap.pinnedNote.trim()
+                pinnedNoteCard.visibility = if (noteText.isNotBlank()) View.VISIBLE else View.GONE
+                callbacks.onRenderIfChanged("simple_pinned_note", noteText) {
+                    pinnedNoteCard.removeAllViews()
+                    if (noteText.isNotBlank()) {
+                        val headerRow = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            layoutParams = ui.blockParams(bottomMarginDp = 6)
+                            addView(
+                                ui.text(tr(locale, "📌 Wichtig", "📌 Note"), 13f, palette.accent, bold = true),
+                                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                            )
+                            addView(
+                                ui.pill("🔊", PillStyle.QUIET) { callbacks.onSpeakPinnedNote() }.apply {
+                                    contentDescription = tr(locale, "Notiz vorlesen", "Read note aloud")
+                                    minWidth = ui.dp(48)
+                                    minimumWidth = ui.dp(48)
+                                    minHeight = ui.dp(40)
+                                    minimumHeight = ui.dp(40)
+                                }
+                            )
+                        }
+                        pinnedNoteCard.addView(headerRow)
+                        pinnedNoteCard.addView(
+                            ui.text(noteText, 15f, palette.textPrimary).apply {
+                                maxLines = 4
+                                ellipsize = TextUtils.TruncateAt.END
+                            }
+                        )
+                    }
+                }
 
                 val upcoming = snap.upcomingEvents.take(3)
                 upcomingContainer.visibility = if (upcoming.isNotEmpty()) View.VISIBLE else View.GONE
