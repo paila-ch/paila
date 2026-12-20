@@ -485,7 +485,8 @@ class MainActivity : Activity() {
 
         val screenWidthDp = resources.configuration.screenWidthDp
         val maxColPx = when {
-            screenWidthDp >= TABLET_WIDE_MIN_WIDTH_DP && screen == Screen.ORDER_DETAIL ->
+            screenWidthDp >= TABLET_WIDE_MIN_WIDTH_DP &&
+                (screen == Screen.ORDER_DETAIL || (screen == Screen.FACE && PailaTheme.uiProfile(this) == UiProfile.SIMPLE)) ->
                 if (screenWidthDp <= TABLET_WIDE_CONTENT_DP) LinearLayout.LayoutParams.MATCH_PARENT else ui.dp(TABLET_WIDE_CONTENT_DP)
             screenWidthDp >= TABLET_MIN_WIDTH_DP -> ui.dp(TABLET_MAX_CONTENT_DP)
             else -> LinearLayout.LayoutParams.MATCH_PARENT

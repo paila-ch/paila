@@ -1,6 +1,7 @@
 package io.paila.bridge.ui
 
 import android.content.Context
+import android.content.res.Configuration
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -549,7 +550,30 @@ object PailaFaceView {
             addView(typeCard)
             addView(caregiverHint)
         }
-        column.addView(simpleControls)
+        val isWideLandscape =
+            context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+                context.resources.configuration.screenWidthDp >= 720
+        if (isWideLandscape) {
+            // Re-parent hero alongside controls in a calm 2-column bedside layout on landscape tablets
+            column.removeView(hero)
+            val contentRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                addView(
+                    hero,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        rightMargin = ui.dp(16)
+                    }
+                )
+                addView(
+                    simpleControls,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+                )
+            }
+            column.addView(contentRow)
+        } else {
+            column.addView(simpleControls)
+        }
 
         return {
             val snap = readSnapshot()
