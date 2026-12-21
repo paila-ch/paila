@@ -71,6 +71,7 @@ data class FaceCallbacks(
     val onStopActiveOrder: () -> Unit = {},
     val onReplayLastAnswer: () -> Unit = {},
     val onSpeakPinnedNote: () -> Unit = {},
+    val onOpenPinnedNote: () -> Unit = {},
     val onOpenAllToday: () -> Unit,
     val onPinnedActionTap: (PinnedAction) -> Unit,
     val onShowWhisper: (String) -> Unit,
@@ -507,6 +508,9 @@ object PailaFaceView {
             visibility = View.GONE
             setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(12))
             layoutParams = ui.blockParams(bottomMarginDp = 12)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { callbacks.onOpenPinnedNote() }
         }
 
         // #2 Quiet button to browse recent conversations

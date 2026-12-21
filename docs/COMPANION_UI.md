@@ -41,6 +41,8 @@ The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-
 | `ui_theme` | `auto`, `paper`, `night`, `warm_day`, `amber_night` | `auto` → `paper` on Onyx/Boox/Kobo/reMarkable/PocketBook, else `warm_day` / `amber_night` by hour and ambient light |
 | `ui_profile` | `standard`, `simple` | `standard` |
 | `ui_pinned_actions` | JSON array of `{label, prompt}` (max 3) | empty |
+| `ui_pinned_note` | text pinned via **📌 Pin** in Order Detail (≤ 500 chars), shown as the Simple Face «Wichtig» card; tapping the card opens its chat | empty |
+| `ui_pinned_note_order_id` | order ID the pinned note came from (legacy notes without it are matched by text on first tap and back-filled) | unset |
 | `ui_profile_synced_at` | epoch ms of the last applied Brain profile | `0` |
 | `ui_lang` | `auto`, `de`, `en` | `auto` → `de` if `Locale.getDefault().language` is German, else `en` |
 | `onboarding_completed` | boolean | `false` |

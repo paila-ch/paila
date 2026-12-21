@@ -133,6 +133,7 @@ object PailaTheme {
     const val KEY_UI_PROFILE = "ui_profile"
     const val KEY_PINNED_ACTIONS = "ui_pinned_actions"
     const val KEY_PINNED_NOTE = "ui_pinned_note"
+    const val KEY_PINNED_NOTE_ORDER_ID = "ui_pinned_note_order_id"
     const val KEY_UI_PROFILE_SYNCED_AT = "ui_profile_synced_at"
     const val KEY_LANG = "ui_lang"
     const val KEY_TTS_RATE = "tts_rate"
@@ -210,8 +211,19 @@ object PailaTheme {
     fun pinnedNote(context: Context): String =
         prefs(context).getString(KEY_PINNED_NOTE, "")?.trim().orEmpty()
 
-    fun setPinnedNote(context: Context, note: String) {
-        prefs(context).edit().putString(KEY_PINNED_NOTE, note.trim().take(500)).apply()
+    fun pinnedNoteOrderId(context: Context): String =
+        prefs(context).getString(KEY_PINNED_NOTE_ORDER_ID, "")?.trim().orEmpty()
+
+    fun setPinnedNote(context: Context, note: String, orderId: String? = null) {
+        val trimmedNote = note.trim().take(500)
+        val trimmedId = orderId?.trim().orEmpty()
+        val editor = prefs(context).edit().putString(KEY_PINNED_NOTE, trimmedNote)
+        if (trimmedNote.isEmpty() || trimmedId.isEmpty()) {
+            editor.remove(KEY_PINNED_NOTE_ORDER_ID)
+        } else {
+            editor.putString(KEY_PINNED_NOTE_ORDER_ID, trimmedId)
+        }
+        editor.apply()
     }
 
     fun lastUiProfileSyncedAt(context: Context): Long =

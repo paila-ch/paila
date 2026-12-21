@@ -823,6 +823,9 @@ class MainActivity : Activity() {
                     val note = PailaTheme.pinnedNote(this)
                     if (note.isNotBlank()) speakSimpleText(note)
                 },
+                onOpenPinnedNote = {
+                    openPinnedNoteChat()
+                },
                 onOpenAllToday = {
                     todayPage = 0
                     showScreen(Screen.ALL_TODAY)
@@ -3004,11 +3007,12 @@ class MainActivity : Activity() {
                 ?: order?.summary?.trim().orEmpty()
             if (text.isNotBlank()) {
                 val current = PailaTheme.pinnedNote(this@MainActivity)
-                if (current == text.take(500).trim()) {
+                val currentOrderId = PailaTheme.pinnedNoteOrderId(this@MainActivity)
+                if (current == text.take(500).trim() && (currentOrderId.isEmpty() || currentOrderId == order?.id)) {
                     PailaTheme.setPinnedNote(this@MainActivity, "")
                     showWhisper(tr("Notiz entfernt.", "Note unpinned."))
                 } else {
-                    PailaTheme.setPinnedNote(this@MainActivity, text)
+                    PailaTheme.setPinnedNote(this@MainActivity, text, order?.id)
                     showWhisper(tr("Als Wichtig auf der Startseite gemerkt.", "Pinned to the home screen."))
                 }
             }
@@ -3839,6 +3843,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun openPinnedNoteChat() {
+        val note = PailaTheme.pinnedNote(this)
+        if (note.isBlank()) return
+        val savedId = PailaTheme.pinnedNoteOrderId(this)
+        val matchedOrder = if (savedId.isNotBlank()) {
+            cachedOrders.firstOrNull { it.id == savedId }
+                ?: selectedOrderDetail?.takeIf { it.id == savedId }
+        } else {
+            cachedOrders.firstOrNull { o ->
+                val assistantText = o.messages
+                    .lastOrNull { it.role.equals("assistant", ignoreCase = true) && it.text.isNotBlank() }
+                    ?.text?.trim()?.take(500)?.trim()
+                assistantText == note || o.summary.trim().take(500).trim() == note
+            }
+        }
+        val targetId = matchedOrder?.id ?: savedId.takeIf { it.isNotBlank() }
+        if (targetId.isNullOrBlank()) {
+            showWhisper(tr("Zugehöriger Chat nicht gefunden.", "Linked chat not found."))
+            return
+        }
+        if (savedId.isBlank() && matchedOrder != null) {
+            PailaTheme.setPinnedNote(this, note, targetId)
+        }
+        if (selectedOrderId != targetId) {
+            editingLastPrompt = false
+            orderStepsExpanded = false
+        }
+        selectedOrderId = targetId
+        selectedOrderDetail = matchedOrder
+        showScreen(Screen.ORDER_DETAIL)
+    }
+
     private fun isAnyOrderRunning(): Boolean =
         cachedOrders.any { isRunningOrderStatus(it.status) } ||
             (selectedOrderDetail?.let { isRunningOrderStatus(it.status) } == true)
@@ -4221,8 +4257,11 @@ class MainActivity : Activity() {
                 override fun onHandOffToBrain(request: HandOffRequest) {
                     runOnUiThread {
                         if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
-                            handleLiveBrainHandoff(request, clientRef)
+                            val prevLastSystem = liveChatEntries.lastOrNull { it.role == "system" }
                             listener.onHandOffToBrain(request)
+                            val handoffEntry = liveChatEntries.lastOrNull { it.role == "system" }
+                                ?.takeIf { it !== prevLastSystem }
+                            handleLiveBrainHandoff(request, clientRef, handoffEntry)
                         }
                     }
                 }
@@ -4311,14 +4350,14 @@ class MainActivity : Activity() {
             false
         }
 
-    private fun enterLiveCommAudioMode() {
-        val am = getSystemService(android.media.AudioManager::class.java) ?: return
+    private fun enterLiveCommAudioMode(): Boolean {
+        val am = getSystemService(android.media.AudioManager::class.java) ?: return false
         if (prevLiveAudioMode == null) {
             prevLiveAudioMode = am.mode
             @Suppress("DEPRECATION")
             prevLiveSpeakerphoneOn = am.isSpeakerphoneOn
         }
-        try {
+        return try {
             am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                 val speaker = am.availableCommunicationDevices.firstOrNull {
@@ -4328,8 +4367,11 @@ class MainActivity : Activity() {
             }
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = true
+            true
         } catch (e: Exception) {
             android.util.Log.w("GeminiLive", "enterLiveCommAudioMode failed: ${e.message}")
+            exitLiveCommAudioMode()
+            false
         }
     }
 
@@ -4388,8 +4430,7 @@ class MainActivity : Activity() {
 
     private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveMic()
-        val wantHwAec = supportsHardwareSpeakerAec()
-        if (wantHwAec) enterLiveCommAudioMode()
+        val wantHwAec = supportsHardwareSpeakerAec() && enterLiveCommAudioMode()
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
             rate,
@@ -4431,37 +4472,61 @@ class MainActivity : Activity() {
             liveUsingHwAec = false
             return false
         }
-        val aec = try {
+        var aec = try {
             if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
                 android.media.audiofx.AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
             } else null
         } catch (_: Exception) { null }
-        val ns = try {
+        if (usedHwAec && aec?.enabled != true) {
+            try { aec?.release() } catch (_: Exception) {}
+            try { recorder.release() } catch (_: Exception) {}
+            aec = null
+            exitLiveCommAudioMode()
+            usedHwAec = false
+            recorder = try {
+                android.media.AudioRecord(
+                    android.media.MediaRecorder.AudioSource.MIC,
+                    rate,
+                    android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            } catch (_: Exception) {
+                null
+            }
+            if (recorder == null || recorder.state != android.media.AudioRecord.STATE_INITIALIZED) {
+                try { recorder?.release() } catch (_: Exception) {}
+                liveUsingHwAec = false
+                return false
+            }
+        }
+        val activeRecorder = recorder
+        val activeAec = aec
+        val activeNs = try {
             if (android.media.audiofx.NoiseSuppressor.isAvailable()) {
-                android.media.audiofx.NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                android.media.audiofx.NoiseSuppressor.create(activeRecorder.audioSessionId)?.apply { enabled = true }
             } else null
         } catch (_: Exception) { null }
-        liveUsingHwAec = usedHwAec && (aec?.enabled == true)
-        if (!liveUsingHwAec && usedHwAec) exitLiveCommAudioMode()
-        android.util.Log.i("GeminiLive", "mic started hwAec=$liveUsingHwAec aec=${aec != null} ns=${ns != null}")
+        liveUsingHwAec = usedHwAec && (activeAec?.enabled == true)
+        android.util.Log.i("GeminiLive", "mic started hwAec=$liveUsingHwAec aec=${activeAec != null} ns=${activeNs != null}")
         try {
-            recorder.startRecording()
+            activeRecorder.startRecording()
         } catch (_: Exception) {
-            try { aec?.release() } catch (_: Exception) {}
-            try { ns?.release() } catch (_: Exception) {}
-            recorder.release()
+            try { activeAec?.release() } catch (_: Exception) {}
+            try { activeNs?.release() } catch (_: Exception) {}
+            activeRecorder.release()
             exitLiveCommAudioMode()
             liveUsingHwAec = false
             return false
         }
-        liveAudioRecord = recorder
+        liveAudioRecord = activeRecorder
         liveAudioActive = true
         Thread({
             val buf = ByteArray(3200)
             val preRoll = ArrayDeque<ByteArray>(40)
             try {
-                while (liveAudioActive && liveAudioRecord === recorder) {
-                    val read = recorder.read(buf, 0, buf.size)
+                while (liveAudioActive && liveAudioRecord === activeRecorder) {
+                    val read = activeRecorder.read(buf, 0, buf.size)
                     if (read < 0) break // ERROR_* (e.g. dead object): don't spin
                     if (read > 0) {
                         val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
@@ -4482,10 +4547,10 @@ class MainActivity : Activity() {
                 }
             } finally {
                 // Only this thread releases, so read() never races a release() from the UI thread.
-                try { recorder.stop() } catch (_: Exception) {}
-                try { aec?.release() } catch (_: Exception) {}
-                try { ns?.release() } catch (_: Exception) {}
-                recorder.release()
+                try { activeRecorder.stop() } catch (_: Exception) {}
+                try { activeAec?.release() } catch (_: Exception) {}
+                try { activeNs?.release() } catch (_: Exception) {}
+                activeRecorder.release()
             }
         }, "paila-live-mic").start()
         return true
@@ -4737,7 +4802,7 @@ class MainActivity : Activity() {
             if (!liveHandoffCalls.containsKey(order.id)) continue
             val status = order.status.trim().lowercase()
             if (status !in setOf("done", "error", "cancelled")) {
-                val step = order.steps.lastOrNull()?.label?.trim().orEmpty()
+                val step = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }?.trim().orEmpty()
                 val tracked = liveHandoffEntries[order.id]
                 if (step.isNotEmpty() && tracked != null) {
                     val (entry, baseText) = tracked
@@ -4758,7 +4823,8 @@ class MainActivity : Activity() {
                 tr("Das hat gerade nicht geklappt.", "That didn't work just now.")
             }
             android.util.Log.i("GeminiLive", "deliverHandoff order=${order.id} callId=$callId ok=$ok len=${result.length}")
-            if (tracked != null) {
+            // The card may have been evicted by the 60-entry cap; then append so the result stays visible.
+            if (tracked != null && liveChatEntries.any { it === tracked.first }) {
                 tracked.first.text = result
                 progressUpdated = true
             } else {
@@ -4771,7 +4837,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun handleLiveBrainHandoff(req: HandOffRequest, client: GeminiLiveClient?) {
+    private fun handleLiveBrainHandoff(
+        req: HandOffRequest,
+        client: GeminiLiveClient?,
+        handoffEntry: LiveChatEntry? = null
+    ) {
         if (client == null || client !== liveVoiceClient) return
         val isGerman = locale == UiLocale.DE
         val announcement = GeminiLiveProtocol.calmHandoffAnnouncement(isGerman)
@@ -4794,9 +4864,8 @@ class MainActivity : Activity() {
             brainReachable = true
             if (client === liveVoiceClient) {
                 liveHandoffCalls[created.id] = req.callId
-                val entry = liveChatEntries.lastOrNull { it.role == "system" }
-                if (entry != null) {
-                    liveHandoffEntries[created.id] = entry to entry.text
+                if (handoffEntry != null) {
+                    liveHandoffEntries[created.id] = handoffEntry to handoffEntry.text
                 }
             }
             pendingSubmittedOrderId = created.id
