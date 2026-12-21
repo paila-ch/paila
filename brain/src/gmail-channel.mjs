@@ -140,12 +140,124 @@ function formatReplySubject(subject) {
   return /^re:/i.test(clean) ? clean : `Re: ${clean}`;
 }
 
+const BOUNCE_LOCAL_PARTS = new Set(['mailer-daemon', 'postmaster', 'mail-daemon']);
+const BOUNCE_SUBJECT_RE = /(?:delivery status notification|undeliver(?:able|ed)|mail delivery failed|returned mail|failure notice|unzustellbar|nicht zugestellt|zustellungsbenachrichtigung|übermittlungsfehler)/i;
+const SIMPLE_EMAIL_RE = /^[^\s<>@,"';:.][^\s<>@,"';:]*@[^\s<>@,"';:.]+(?:\.[^\s<>@,"';:.]+)*\.[^\s<>@,"';:.]{2,63}$/;
+
+function failsBounceAuth(authResultsHeader) {
+  const raw = String(authResultsHeader || '').toLowerCase();
+  if (!raw) return false;
+  if (/\bdmarc=fail\b/.test(raw)) return true;
+  if (/\b(?:spf|dkim|dmarc)=pass\b/.test(raw)) return false;
+  return /\b(?:spf=(?:fail|softfail|permerror)|dkim=(?:fail|permerror))\b/.test(raw);
+}
+
+function collectDeliveryStatusText(payload) {
+  const parts = [];
+  const visit = (part) => {
+    if (!part || typeof part !== 'object') return;
+    const mime = String(part.mimeType || '').toLowerCase();
+    if (mime === 'message/rfc822') return;
+    if (mime === 'message/delivery-status' && part.body?.data) {
+      parts.push(decodeBase64Url(part.body.data));
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) visit(child);
+    }
+  };
+  visit(payload);
+  return parts.join('\n');
+}
+
+function hasDeliveryStatusPart(payload, rootHeaders = []) {
+  let found = false;
+  const visit = (part, fallbackHeaders = []) => {
+    if (found || !part || typeof part !== 'object') return;
+    const mime = String(part.mimeType || '').toLowerCase();
+    if (mime === 'message/rfc822') return;
+    if (mime === 'message/delivery-status') {
+      found = true;
+      return;
+    }
+    if (mime === 'multipart/report') {
+      const partHeaders = Array.isArray(part.headers) && part.headers.length > 0 ? part.headers : fallbackHeaders;
+      const contentType = getHeader(partHeaders, 'Content-Type');
+      if (/\breport-type\s*=\s*"?delivery-status"?\b/i.test(contentType)) {
+        found = true;
+        return;
+      }
+    }
+    if (Array.isArray(part.parts)) {
+      for (const child of part.parts) visit(child);
+    }
+  };
+  visit(payload, rootHeaders);
+  return found;
+}
+
+/**
+ * Detects genuine Delivery Status Notifications (email bounces) and extracts
+ * validated failed recipient addresses without passing untrusted body text to an LLM.
+ */
+export function detectBounceInfo(headers, payload, snippet = '', selfEmail = '') {
+  const senderEmail = extractEmailAddress(getHeader(headers, 'From'));
+  const localPart = senderEmail.split('@')[0] || '';
+  const xFailed = getHeader(headers, 'X-Failed-Recipients').trim();
+  const autoSubmitted = getHeader(headers, 'Auto-Submitted').trim().toLowerCase();
+  const isAutoSubmitted = Boolean(autoSubmitted && autoSubmitted !== 'no');
+  const subject = getHeader(headers, 'Subject').trim();
+  const isDsnPart = hasDeliveryStatusPart(payload, headers);
+  const isBounceSender = BOUNCE_LOCAL_PARTS.has(localPart);
+  const hasBounceEvidence = isDsnPart || Boolean(xFailed) || isAutoSubmitted || BOUNCE_SUBJECT_RE.test(subject);
+
+  if (!(isBounceSender && hasBounceEvidence) && !((isDsnPart || Boolean(xFailed)) && isAutoSubmitted)) {
+    return null;
+  }
+
+  const selfNorm = String(selfEmail || '').trim().toLowerCase();
+  const recipients = [];
+  const addCandidate = (raw) => {
+    const cleaned = String(raw || '').trim();
+    if (!cleaned || cleaned.length > 320) return;
+    const addr = (extractEmailAddress(cleaned) || cleaned.toLowerCase()).replace(/\.+$/, '');
+    if (addr && addr.length <= 254 && SIMPLE_EMAIL_RE.test(addr) && addr !== selfNorm && addr !== senderEmail && !recipients.includes(addr)) {
+      recipients.push(addr);
+    }
+  };
+
+  if (xFailed) {
+    for (const part of xFailed.split(/[,\s;]+/)) addCandidate(part);
+  }
+
+  const dsnText = collectDeliveryStatusText(payload);
+  if (dsnText) {
+    for (const match of dsnText.matchAll(/(?:Final|Original)-Recipient:\s*(?:rfc822;)?\s*<?([^\s<>,"';]+@[^\s<>,"';]+)>?/gi)) {
+      addCandidate(match[1]);
+    }
+  }
+
+  if (recipients.length === 0 && isBounceSender) {
+    const body = extractPlainTextBody(payload, snippet).replace(/^(?:message-id|references|in-reply-to):[^\n]*$/gim, '');
+    for (const match of body.matchAll(/\b([^\s<>@,"';:]+@[^\s<>@,"';:]+\.[^\s<>@,"';:]{2,})\b/g)) {
+      addCandidate(match[1]);
+      if (recipients.length >= 3) break;
+    }
+  }
+
+  return {
+    failedRecipients: recipients.slice(0, 5),
+    subject,
+  };
+}
+
 /**
  * Polls PAILA's connected Gmail inbox for unread messages.
  *
  * Security model:
  * - Only messages from explicitly allowlisted sender addresses (`allowedSenders`) are
  *   dispatched to `onOrder` as `source: 'email'`.
+ * - Delivery failure bounces (any sender, not failing SPF/DKIM/DMARC) are reported to
+ *   `onBounce` with validated failed recipient addresses only; their body never reaches an LLM.
  * - Self-sent messages, auto-submitted messages, and messages failing both SPF & DKIM
  *   are ignored to prevent loops and spoofing.
  * - Messages from non-allowlisted senders are recorded in `memory` as `source: 'untrusted'`
@@ -158,6 +270,7 @@ export class GmailChannel {
   #stateFile;
   #memory;
   #onOrder;
+  #onBounce;
   #pollIntervalMs;
   #enabled;
   #seedExistingOnFirstRun;
@@ -174,6 +287,7 @@ export class GmailChannel {
     stateDir,
     memory = null,
     onOrder = null,
+    onBounce = null,
     enabled = true,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     allowedSenders = [],
@@ -185,6 +299,7 @@ export class GmailChannel {
     this.#stateFile = path.join(stateDir, 'gmail-channel.json');
     this.#memory = memory;
     this.#onOrder = typeof onOrder === 'function' ? onOrder : null;
+    this.#onBounce = typeof onBounce === 'function' ? onBounce : null;
     this.#enabled = Boolean(enabled);
     const parsedInterval = Number(pollIntervalMs);
     this.#pollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= MIN_POLL_INTERVAL_MS
@@ -306,6 +421,22 @@ export class GmailChannel {
       this.#markSeen(messageId);
       this.#saveState();
       return { id: messageId, action: 'ignored_self' };
+    }
+
+    const bounce = detectBounceInfo(headers, msg.payload, snippet, selfEmail);
+    if (bounce && !failsBounceAuth(authResults)) {
+      this.#markSeen(messageId);
+      this.#saveState();
+      if (this.#onBounce) {
+        await this.#onBounce({
+          messageId,
+          from: senderEmail,
+          subject: bounce.subject,
+          failedRecipients: bounce.failedRecipients,
+        });
+        return { id: messageId, action: 'bounce_reported', failedRecipients: bounce.failedRecipients };
+      }
+      return { id: messageId, action: 'ignored_bounce', failedRecipients: bounce.failedRecipients };
     }
 
     if (autoSubmitted && autoSubmitted !== 'no') {

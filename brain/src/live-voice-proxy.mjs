@@ -19,6 +19,7 @@ export const HAND_OFF_TO_BRAIN_KINDS = Object.freeze(['mail', 'calendar', 'hardw
 
 export const HAND_OFF_TO_BRAIN_TOOL = Object.freeze({
   name: 'hand_off_to_brain',
+  behavior: 'NON_BLOCKING',
   description:
     'Delegate tasks requiring mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions to the PAILA Brain.',
   parameters: Object.freeze({
@@ -956,6 +957,7 @@ export class LiveVoiceProxy {
                 functionResponses: [{
                   ...(typeof msg.callId === 'string' && msg.callId.trim() ? { id: msg.callId.trim() } : {}),
                   name: HAND_OFF_TO_BRAIN_TOOL.name,
+                  scheduling: 'WHEN_IDLE',
                   response: { ok: msg.ok !== false, result: msg.result.trim() },
                 }],
               },

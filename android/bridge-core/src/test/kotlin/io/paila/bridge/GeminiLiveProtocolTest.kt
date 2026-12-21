@@ -179,7 +179,22 @@ class GeminiLiveProtocolTest {
         val fnResp = toolResp.getJSONObject("toolResponse").getJSONArray("functionResponses").getJSONObject(0)
         assertEquals("fc_9", fnResp.getString("id"))
         assertEquals("hand_off_to_brain", fnResp.getString("name"))
+        assertEquals("WHEN_IDLE", fnResp.getString("scheduling"))
         assertFalse(fnResp.getJSONObject("response").getBoolean("ok"))
         assertEquals(de, fnResp.getJSONObject("response").getString("result"))
+
+        val decl = GeminiLiveProtocol.handOffToolDeclarationJson()
+        assertEquals("NON_BLOCKING", decl.getString("behavior"))
+    }
+
+    @Test
+    fun parsesToolCallCancellationIds() {
+        val raw = """{"toolCallCancellation":{"ids":["call_1","call_2","",null,"   "]}}"""
+        val events = GeminiLiveProtocol.parseServerMessage(raw)
+        val cancel = events.filterIsInstance<GeminiLiveServerEvent.ToolCallCancellation>().single()
+        assertEquals(listOf("call_1", "call_2"), cancel.ids)
+
+        assertTrue(GeminiLiveProtocol.parseServerMessage("""{"toolCallCancellation":{"ids":["",null]}}""").isEmpty())
+        assertTrue(GeminiLiveProtocol.parseServerMessage("""{"toolCallCancellation":{}}""").isEmpty())
     }
 }

@@ -955,6 +955,7 @@ test('LiveVoiceProxy includes HAND_OFF_TO_BRAIN_TOOL on /voice/live?handoff=1', 
     await waitFor(() => upstreams[0]?.sent.length >= 1, 'upstream setup');
     const setupMsg = JSON.parse(upstreams[0].sent[0]);
     assert.deepEqual(setupMsg.setup.tools, [{ functionDeclarations: [HAND_OFF_TO_BRAIN_TOOL] }]);
+    assert.equal(HAND_OFF_TO_BRAIN_TOOL.behavior, 'NON_BLOCKING');
 
     // The client can answer the tool call; otherwise Gemini would wait forever.
     conn.socket.write(makeMaskedClientFrame(0x01, JSON.stringify({
@@ -966,6 +967,7 @@ test('LiveVoiceProxy includes HAND_OFF_TO_BRAIN_TOOL on /voice/live?handoff=1', 
         functionResponses: [{
           id: 'fc_1',
           name: 'hand_off_to_brain',
+          scheduling: 'WHEN_IDLE',
           response: { ok: true, result: 'Zwei neue Mails.' },
         }],
       },

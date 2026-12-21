@@ -23,6 +23,7 @@ sealed class GeminiLiveServerEvent {
     data class OutputTranscript(val text: String) : GeminiLiveServerEvent()
     data class AudioChunk(val pcmBytes: ByteArray, val sampleRateHz: Int) : GeminiLiveServerEvent()
     data class HandOff(val request: HandOffRequest) : GeminiLiveServerEvent()
+    data class ToolCallCancellation(val ids: List<String>) : GeminiLiveServerEvent()
     object Interrupted : GeminiLiveServerEvent()
     object TurnComplete : GeminiLiveServerEvent()
 }
@@ -43,6 +44,7 @@ object GeminiLiveProtocol {
     /** Returns the `hand_off_to_brain` function declaration matching Brain's `HAND_OFF_TO_BRAIN_TOOL`. */
     fun handOffToolDeclarationJson(): JSONObject = JSONObject()
         .put("name", TOOL_NAME)
+        .put("behavior", "NON_BLOCKING")
         .put(
             "description",
             "Delegate tasks requiring mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions to the PAILA Brain."
@@ -167,7 +169,12 @@ object GeminiLiveProtocol {
     )
 
     /** Builds a `toolResponse` frame injecting a Brain order result (or calm offline notice) back into Live 4. */
-    fun buildToolResponseMessage(callId: String, responseText: String, ok: Boolean = true): JSONObject {
+    fun buildToolResponseMessage(
+        callId: String,
+        responseText: String,
+        ok: Boolean = true,
+        scheduling: String = "WHEN_IDLE"
+    ): JSONObject {
         val respObj = JSONObject()
             .put("name", TOOL_NAME)
             .put(
@@ -176,6 +183,9 @@ object GeminiLiveProtocol {
                     .put("ok", ok)
                     .put("result", responseText.trim())
             )
+        if (scheduling.isNotBlank()) {
+            respObj.put("scheduling", scheduling.trim())
+        }
         if (callId.isNotBlank()) {
             respObj.put("id", callId.trim())
         }
@@ -247,6 +257,21 @@ object GeminiLiveProtocol {
         if (root.has("toolCall")) {
             parseToolCall(root).forEach { req ->
                 events.add(GeminiLiveServerEvent.HandOff(req))
+            }
+        }
+
+        val cancelObj = root.optJSONObject("toolCallCancellation")
+        if (cancelObj != null) {
+            val idsArr = cancelObj.optJSONArray("ids")
+            if (idsArr != null && idsArr.length() > 0) {
+                val ids = ArrayList<String>(idsArr.length())
+                for (i in 0 until idsArr.length()) {
+                    val id = if (idsArr.isNull(i)) "" else idsArr.optString(i, "").trim()
+                    if (id.isNotEmpty()) ids.add(id)
+                }
+                if (ids.isNotEmpty()) {
+                    events.add(GeminiLiveServerEvent.ToolCallCancellation(ids))
+                }
             }
         }
 

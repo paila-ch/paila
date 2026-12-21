@@ -53,6 +53,7 @@ class GeminiLiveClient(
         fun onOutputTranscript(delta: String) {}
         fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {}
         fun onHandOffToBrain(request: HandOffRequest) {}
+        fun onToolCallCancellation(ids: List<String>) {}
         fun onInterrupted() {}
         fun onTurnComplete() {}
         fun onClosed(fallbackNeeded: Boolean, reason: String = "") {}
@@ -460,6 +461,7 @@ class GeminiLiveClient(
                 is GeminiLiveServerEvent.OutputTranscript -> safeCallback { listener.onOutputTranscript(ev.text) }
                 is GeminiLiveServerEvent.AudioChunk -> safeCallback { listener.onAudioChunk(ev.pcmBytes, ev.sampleRateHz) }
                 is GeminiLiveServerEvent.HandOff -> safeCallback { listener.onHandOffToBrain(ev.request) }
+                is GeminiLiveServerEvent.ToolCallCancellation -> safeCallback { listener.onToolCallCancellation(ev.ids) }
                 is GeminiLiveServerEvent.Interrupted -> safeCallback { listener.onInterrupted() }
                 is GeminiLiveServerEvent.TurnComplete -> safeCallback { listener.onTurnComplete() }
             }

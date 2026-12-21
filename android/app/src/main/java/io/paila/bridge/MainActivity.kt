@@ -239,6 +239,7 @@ class MainActivity : Activity() {
     private var liveVoiceGeneration = 0
     /** Brain order id -> Live 4 tool call id still waiting for its result. */
     private val liveHandoffCalls = mutableMapOf<String, String>()
+    private val liveCancelledCallIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private val pollHandler = Handler(Looper.getMainLooper())
     private val whisperClearRunnable = Runnable {
@@ -4160,11 +4161,17 @@ class MainActivity : Activity() {
                         showWhisper(tr("Ich kümmere mich im Hintergrund darum…", "Handling that in the background…"))
                     }
                 }
+                override fun onToolCallCancellation(ids: List<String>) {
+                    android.util.Log.i("GeminiLive", "toolCallCancellation ids=$ids")
+                    liveCancelledCallIds.addAll(ids)
+                }
                 override fun onInterrupted() {
+                    android.util.Log.d("GeminiLive", "onInterrupted")
                     liveAssistantTurnOpen = false
                     stopDirectLivePlayback()
                 }
                 override fun onTurnComplete() {
+                    android.util.Log.d("GeminiLive", "onTurnComplete")
                     liveAssistantTurnOpen = false
                     flushDirectLivePlaybackStart()
                 }
@@ -4262,6 +4269,13 @@ class MainActivity : Activity() {
                             val handoffEntry = liveChatEntries.lastOrNull { it.role == "system" }
                                 ?.takeIf { it !== prevLastSystem }
                             handleLiveBrainHandoff(request, clientRef, handoffEntry)
+                        }
+                    }
+                }
+                override fun onToolCallCancellation(ids: List<String>) {
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && generation == liveVoiceGeneration && liveVoiceClient === clientRef) {
+                            listener.onToolCallCancellation(ids)
                         }
                     }
                 }
@@ -4807,6 +4821,7 @@ class MainActivity : Activity() {
         liveVoiceConnecting = false
         liveHandoffCalls.clear()
         liveHandoffEntries.clear()
+        liveCancelledCallIds.clear()
         val current = liveVoiceClient
         liveVoiceClient = null
         current?.close()
@@ -4841,7 +4856,6 @@ class MainActivity : Activity() {
             } else {
                 tr("Das hat gerade nicht geklappt.", "That didn't work just now.")
             }
-            android.util.Log.i("GeminiLive", "deliverHandoff order=${order.id} callId=$callId ok=$ok len=${result.length}")
             // The card may have been evicted by the 60-entry cap; then append so the result stays visible.
             if (tracked != null && liveChatEntries.any { it === tracked.first }) {
                 tracked.first.text = result
@@ -4849,7 +4863,23 @@ class MainActivity : Activity() {
             } else {
                 appendLiveTranscript("system", result)
             }
-            liveVoiceClient?.sendToolResponse(callId, result, ok)
+            val wasCancelled = callId.isNotBlank() && liveCancelledCallIds.remove(callId)
+            val sent = if (wasCancelled) {
+                val followUp = if (locale == UiLocale.DE) {
+                    if (ok) "[Hintergrund-Aufgabe erledigt] Bitte teile dem Nutzer das Ergebnis kurz und ruhig mit: $result"
+                    else "[Hintergrund-Aufgabe beendet] Bitte teile dem Nutzer kurz und ruhig mit: $result"
+                } else {
+                    if (ok) "[Background task finished] Please briefly and calmly tell the user the result: $result"
+                    else "[Background task could not be completed] Please briefly and calmly tell the user: $result"
+                }
+                liveVoiceClient?.sendTextTurn(followUp) == true
+            } else {
+                liveVoiceClient?.sendToolResponse(callId, result, ok) == true
+            }
+            android.util.Log.i(
+                "GeminiLive",
+                "deliverHandoff order=${order.id} callId=$callId ok=$ok len=${result.length} cancelled=$wasCancelled sent=$sent"
+            )
         }
         if (progressUpdated && screen == Screen.LIVE_CHAT) {
             refreshCurrentScreen()
@@ -4875,7 +4905,19 @@ class MainActivity : Activity() {
             if (created == null) {
                 brainReachable = false
                 val offlineNotice = GeminiLiveProtocol.calmOfflineNotice(isGerman)
-                client.sendToolResponse(req.callId, offlineNotice, ok = false)
+                if (client === liveVoiceClient) {
+                    val wasCancelled = req.callId.isNotBlank() && liveCancelledCallIds.remove(req.callId)
+                    if (wasCancelled) {
+                        val followUp = if (isGerman) {
+                            "[Hintergrund-Aufgabe beendet] Bitte teile dem Nutzer kurz und ruhig mit: $offlineNotice"
+                        } else {
+                            "[Background task could not be completed] Please briefly and calmly tell the user: $offlineNotice"
+                        }
+                        client.sendTextTurn(followUp)
+                    } else {
+                        client.sendToolResponse(req.callId, offlineNotice, ok = false)
+                    }
+                }
                 showWhisper(offlineNotice)
                 refreshCurrentScreen()
                 return@createOrderAsync

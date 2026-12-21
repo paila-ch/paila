@@ -682,6 +682,32 @@ export function createBrainRuntime(
       const order = orderStore.createOrder({ prompt, source: source || 'email' });
       return executeOrder(order);
     },
+    onBounce: async ({ failedRecipients = [] }) => {
+      const targetText = failedRecipients.length > 0 ? failedRecipients.join(', ') : '';
+      const notice = proposalLang === 'de'
+        ? (targetText
+            ? `Die E-Mail an ${targetText} konnte leider nicht zugestellt werden. Bitte prüfe die E-Mail-Adresse.`
+            : 'Eine gesendete E-Mail konnte leider nicht zugestellt werden. Bitte prüfe die E-Mail-Adresse.')
+        : (targetText
+            ? `The email to ${targetText} could not be delivered. Please check the email address.`
+            : 'A sent email could not be delivered. Please check the email address.');
+      const title = proposalLang === 'de'
+        ? (targetText ? `E-Mail nicht zugestellt: ${targetText}` : 'E-Mail nicht zugestellt')
+        : (targetText ? `Email not delivered: ${targetText}` : 'Email not delivered');
+      const order = orderStore.createOrder({ prompt: title, source: 'email' });
+      orderStore.finalizeDraftMessage(order.id, notice);
+      orderStore.updateOrder(order.id, { status: 'error', summary: notice });
+      try {
+        await voice.speak(notice, { source: 'trusted' });
+      } catch {
+        // Ignore bridge TTS errors when Android bridge is unavailable
+      }
+      let tgStatus = null;
+      try { tgStatus = telegramChannel.getStatus(); } catch { /* ignore */ }
+      if (tgStatus?.configured && tgStatus?.ownerChatId) {
+        await telegramChannel.sendMessage(tgStatus.ownerChatId, `⚠️ ${notice}`).catch(() => {});
+      }
+    },
   });
 
   const resolvedTmpDir = path.resolve(os.tmpdir());

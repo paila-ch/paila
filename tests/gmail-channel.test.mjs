@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   GmailChannel,
+  detectBounceInfo,
   extractEmailAddress,
   extractPlainTextBody,
 } from '../brain/src/gmail-channel.mjs';
@@ -282,4 +283,222 @@ test('OrderStore accepts email source and loadConfig parses PAILA_GMAIL_*', () =
   assert.equal(cfg.gmail.enabled, true);
   assert.equal(cfg.gmail.pollIntervalMs, 30_000);
   assert.deepEqual(cfg.gmail.allowedSenders, ['lucia@example.com', 'jakob@example.com']);
+});
+
+test('reports delivery failure bounces via onBounce instead of ignoring Auto-Submitted', async () => {
+  const dir = makeTmpDir();
+  const ga = createMockGoogleAccount({
+    unreadIds: ['m_bounce', 'm_forged_bounce'],
+    messages: {
+      m_bounce: makeMessage({
+        id: 'm_bounce',
+        from: 'Mail Delivery Subsystem <mailer-daemon@googlemail.com>',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Address not found. Your message wasn\'t delivered to stefan@tauscher.ch.',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'stefan@tauscher.ch' },
+          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' },
+        ],
+      }),
+      m_forged_bounce: makeMessage({
+        id: 'm_forged_bounce',
+        from: 'mailer-daemon@evil.example',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for victim@example.com',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'victim@example.com' },
+          { name: 'Authentication-Results', value: 'mx.google.com; spf=fail; dkim=fail' },
+        ],
+      }),
+    },
+  });
+  const bounces = [];
+  const orders = [];
+  const ch = new GmailChannel({
+    googleAccount: ga,
+    stateDir: dir,
+    allowedSenders: ['admin@example.com'],
+    seedExistingOnFirstRun: false,
+    onOrder: async (o) => { orders.push(o); return { id: 'o1', summary: 'x' }; },
+    onBounce: async (b) => { bounces.push(b); },
+  });
+  const results = await ch.pollOnce();
+  assert.equal(orders.length, 0);
+  assert.equal(bounces.length, 1);
+  assert.deepEqual(bounces[0].failedRecipients, ['stefan@tauscher.ch']);
+  assert.equal(results.find((r) => r.id === 'm_bounce')?.action, 'bounce_reported');
+  assert.equal(results.find((r) => r.id === 'm_forged_bounce')?.action, 'ignored_auto');
+});
+
+test('detectBounceInfo handles DSN parts and rejects non-bounces, forwarded bounces, and partial auth failures', async () => {
+  // 1. Genuine RFC 3464 DSN with angle-bracketed Final-Recipient
+  const dsnPayload = {
+    mimeType: 'multipart/report',
+    headers: [{ name: 'Content-Type', value: 'multipart/report; report-type=delivery-status; boundary="b1"' }],
+    parts: [
+      { mimeType: 'text/plain', body: { data: b64url('Could not deliver.') } },
+      {
+        mimeType: 'message/delivery-status',
+        body: { data: b64url('Final-Recipient: rfc822; <recipient@example.ch.>\r\nAction: failed\r\n') },
+      },
+    ],
+  };
+  const dsnInfo = detectBounceInfo(
+    [
+      { name: 'From', value: 'MAILER-DAEMON@mx.example.ch' },
+      { name: 'Subject', value: 'Undelivered Mail Returned to Sender' },
+    ],
+    dsnPayload,
+    '',
+    'assistant@example.com'
+  );
+  assert.deepEqual(dsnInfo?.failedRecipients, ['recipient@example.ch']);
+
+  // 2. Body fallback skips Message-ID / References / In-Reply-To headers
+  const bodyFallback = detectBounceInfo(
+    [
+      { name: 'From', value: 'mailer-daemon@example.ch' },
+      { name: 'Subject', value: 'Mail delivery failed' },
+    ],
+    {
+      mimeType: 'text/plain',
+      body: {
+        data: b64url(
+          'Message-ID: <CAF12345@mail.gmail.com>\nReferences: <ref@mail.gmail.com>\nIn-Reply-To: <orig@mail.gmail.com>\nFailed for real.user@example.ch.'
+        ),
+      },
+    },
+    '',
+    'assistant@example.com'
+  );
+  assert.deepEqual(bodyFallback?.failedRecipients, ['real.user@example.ch']);
+
+  // 3. Read receipt (multipart/report; report-type=disposition-notification) is NOT a bounce
+  assert.equal(
+    detectBounceInfo(
+      [
+        { name: 'From', value: 'colleague@example.com' },
+        { name: 'Subject', value: 'Read: Hello' },
+        { name: 'Content-Type', value: 'multipart/report; report-type=disposition-notification' },
+      ],
+      { mimeType: 'multipart/report', parts: [] },
+      '',
+      'assistant@example.com'
+    ),
+    null
+  );
+
+  // 4. Human postmaster email without bounce evidence is NOT a bounce
+  assert.equal(
+    detectBounceInfo(
+      [
+        { name: 'From', value: 'postmaster@example.com' },
+        { name: 'Subject', value: 'Question about mail routing' },
+      ],
+      { mimeType: 'text/plain', body: { data: b64url('Can we talk?') } },
+      '',
+      'assistant@example.com'
+    ),
+    null
+  );
+
+  // 5. Channel-level checks: forwarded bounce in message/rfc822 dispatches to onOrder;
+  //    partial SPF fail and DMARC fail do not trigger onBounce; no onBounce -> ignored_bounce.
+  const dir = makeTmpDir();
+  const ga = createMockGoogleAccount({
+    unreadIds: ['m_no_handler_ok', 'm_dmarc_fail', 'm_spf_fail_only', 'm_fwd_bounce'],
+    messages: {
+      m_fwd_bounce: {
+        id: 'm_fwd_bounce',
+        snippet: 'Why did this bounce?',
+        payload: {
+          mimeType: 'multipart/mixed',
+          headers: [
+            { name: 'From', value: 'admin@example.com' },
+            { name: 'Subject', value: 'Why did this bounce?' },
+            { name: 'Authentication-Results', value: 'mx.google.com; spf=pass; dkim=pass' },
+          ],
+          parts: [
+            { mimeType: 'text/plain', body: { data: b64url('Why did this bounce?') } },
+            {
+              mimeType: 'message/rfc822',
+              parts: [
+                {
+                  mimeType: 'message/delivery-status',
+                  body: { data: b64url('Final-Recipient: rfc822; old@example.ch') },
+                },
+              ],
+            },
+          ],
+        },
+      },
+      m_spf_fail_only: makeMessage({
+        id: 'm_spf_fail_only',
+        from: 'mailer-daemon@evil.example',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for victim1@example.com',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'victim1@example.com' },
+          { name: 'Authentication-Results', value: 'mx.google.com; spf=fail; dkim=none' },
+        ],
+      }),
+      m_dmarc_fail: makeMessage({
+        id: 'm_dmarc_fail',
+        from: 'mailer-daemon@googlemail.com',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for victim2@example.com',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'victim2@example.com' },
+          { name: 'Authentication-Results', value: 'mx.google.com; spf=pass; dmarc=fail' },
+        ],
+      }),
+      m_no_handler_ok: makeMessage({
+        id: 'm_no_handler_ok',
+        from: 'mailer-daemon@googlemail.com',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for real@example.ch',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'real@example.ch' },
+          { name: 'Authentication-Results', value: 'mx.google.com; spf=pass; dkim=pass' },
+        ],
+      }),
+    },
+  });
+  const bounces = [];
+  const orders = [];
+  const ch = new GmailChannel({
+    googleAccount: ga,
+    stateDir: dir,
+    allowedSenders: ['admin@example.com'],
+    seedExistingOnFirstRun: false,
+    onOrder: async (o) => { orders.push(o); return { id: 'o_fwd', summary: 'Checked' }; },
+    onBounce: async (b) => { bounces.push(b); },
+  });
+  const results = await ch.pollOnce();
+  assert.equal(orders.length, 1);
+  assert.equal(results.find((r) => r.id === 'm_fwd_bounce')?.action, 'dispatched');
+  assert.equal(results.find((r) => r.id === 'm_spf_fail_only')?.action, 'ignored_auto');
+  assert.equal(results.find((r) => r.id === 'm_dmarc_fail')?.action, 'ignored_auto');
+  assert.equal(bounces.length, 1);
+  assert.deepEqual(bounces[0].failedRecipients, ['real@example.ch']);
+
+  // Without onBounce handler, valid bounce returns ignored_bounce instead of bounce_reported
+  const dir2 = makeTmpDir();
+  const ga2 = createMockGoogleAccount({
+    unreadIds: ['m_no_handler_ok'],
+    messages: { m_no_handler_ok: ga.state.messages.m_no_handler_ok },
+  });
+  const chNoBounce = new GmailChannel({
+    googleAccount: ga2,
+    stateDir: dir2,
+    allowedSenders: ['admin@example.com'],
+    seedExistingOnFirstRun: false,
+  });
+  const resNoBounce = await chNoBounce.pollOnce();
+  assert.equal(resNoBounce[0]?.action, 'ignored_bounce');
 });
