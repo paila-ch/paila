@@ -4293,6 +4293,61 @@ class MainActivity : Activity() {
 
     @Volatile private var liveTrackState: LiveTrackState? = null
     @Volatile private var liveLastPlaybackActiveMs = 0L
+    @Volatile private var liveUsingHwAec = false
+    private var prevLiveAudioMode: Int? = null
+    private var prevLiveSpeakerphoneOn: Boolean? = null
+
+    private fun isOnyxBooxDevice(): Boolean {
+        val m = android.os.Build.MANUFACTURER.lowercase(java.util.Locale.US)
+        val b = android.os.Build.BRAND.lowercase(java.util.Locale.US)
+        val d = android.os.Build.MODEL.lowercase(java.util.Locale.US)
+        return "onyx" in m || "boox" in m || "onyx" in b || "boox" in b || "boox" in d || "noteair" in d
+    }
+
+    private fun supportsHardwareSpeakerAec(): Boolean =
+        !isOnyxBooxDevice() && try {
+            android.media.audiofx.AcousticEchoCanceler.isAvailable()
+        } catch (_: Exception) {
+            false
+        }
+
+    private fun enterLiveCommAudioMode() {
+        val am = getSystemService(android.media.AudioManager::class.java) ?: return
+        if (prevLiveAudioMode == null) {
+            prevLiveAudioMode = am.mode
+            @Suppress("DEPRECATION")
+            prevLiveSpeakerphoneOn = am.isSpeakerphoneOn
+        }
+        try {
+            am.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                val speaker = am.availableCommunicationDevices.firstOrNull {
+                    it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                }
+                if (speaker != null) am.setCommunicationDevice(speaker)
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = true
+        } catch (e: Exception) {
+            android.util.Log.w("GeminiLive", "enterLiveCommAudioMode failed: ${e.message}")
+        }
+    }
+
+    private fun exitLiveCommAudioMode() {
+        val am = getSystemService(android.media.AudioManager::class.java) ?: return
+        val mode = prevLiveAudioMode ?: return
+        val spk = prevLiveSpeakerphoneOn ?: false
+        prevLiveAudioMode = null
+        prevLiveSpeakerphoneOn = null
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
+            }
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = spk
+            am.mode = mode
+        } catch (_: Exception) {}
+    }
 
     private fun isLiveSpeakerPhysicallyPlaying(): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
@@ -4333,16 +4388,19 @@ class MainActivity : Activity() {
 
     private fun startDirectLiveAudio(): Boolean {
         stopDirectLiveMic()
-        // Stay in MODE_NORMAL + AudioSource.MIC: Onyx Boox mutes mic input in MODE_IN_COMMUNICATION.
+        val wantHwAec = supportsHardwareSpeakerAec()
+        if (wantHwAec) enterLiveCommAudioMode()
         val rate = GeminiLiveProtocol.DEFAULT_INPUT_SAMPLE_RATE_HZ
         val minBuf = android.media.AudioRecord.getMinBufferSize(
             rate,
             android.media.AudioFormat.CHANNEL_IN_MONO,
             android.media.AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(rate / 5)
-        val recorder = try {
+        var usedHwAec = wantHwAec
+        var recorder = try {
             android.media.AudioRecord(
-                android.media.MediaRecorder.AudioSource.MIC,
+                if (wantHwAec) android.media.MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                else android.media.MediaRecorder.AudioSource.MIC,
                 rate,
                 android.media.AudioFormat.CHANNEL_IN_MONO,
                 android.media.AudioFormat.ENCODING_PCM_16BIT,
@@ -4350,9 +4408,27 @@ class MainActivity : Activity() {
             )
         } catch (_: Exception) {
             null
-        } ?: return false
-        if (recorder.state != android.media.AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        }
+        if (wantHwAec && (recorder == null || recorder.state != android.media.AudioRecord.STATE_INITIALIZED)) {
+            try { recorder?.release() } catch (_: Exception) {}
+            exitLiveCommAudioMode()
+            usedHwAec = false
+            recorder = try {
+                android.media.AudioRecord(
+                    android.media.MediaRecorder.AudioSource.MIC,
+                    rate,
+                    android.media.AudioFormat.CHANNEL_IN_MONO,
+                    android.media.AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (recorder == null || recorder.state != android.media.AudioRecord.STATE_INITIALIZED) {
+            try { recorder?.release() } catch (_: Exception) {}
+            exitLiveCommAudioMode()
+            liveUsingHwAec = false
             return false
         }
         val aec = try {
@@ -4365,13 +4441,17 @@ class MainActivity : Activity() {
                 android.media.audiofx.NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
             } else null
         } catch (_: Exception) { null }
-        android.util.Log.i("GeminiLive", "mic started aec=${aec != null} ns=${ns != null}")
+        liveUsingHwAec = usedHwAec && (aec?.enabled == true)
+        if (!liveUsingHwAec && usedHwAec) exitLiveCommAudioMode()
+        android.util.Log.i("GeminiLive", "mic started hwAec=$liveUsingHwAec aec=${aec != null} ns=${ns != null}")
         try {
             recorder.startRecording()
         } catch (_: Exception) {
             try { aec?.release() } catch (_: Exception) {}
             try { ns?.release() } catch (_: Exception) {}
             recorder.release()
+            exitLiveCommAudioMode()
+            liveUsingHwAec = false
             return false
         }
         liveAudioRecord = recorder
@@ -4393,9 +4473,8 @@ class MainActivity : Activity() {
                             while (preRoll.isNotEmpty()) {
                                 client.sendAudioPcm(preRoll.removeFirst(), rate)
                             }
-                            // Exact hardware DAC playback-head gate: suppress mic uplink while loudspeaker
-                            // is physically playing (+300ms room decay) so Boox never echoes itself.
-                            if (!isLiveSpeakerPhysicallyPlaying()) {
+                            // Hardware AEC devices get full-duplex barge-in; Boox/no-AEC uses exact DAC playback-head gate.
+                            if (liveUsingHwAec || !isLiveSpeakerPhysicallyPlaying()) {
                                 client.sendAudioPcm(chunk, rate)
                             }
                         }
@@ -4482,7 +4561,10 @@ class MainActivity : Activity() {
                     android.media.AudioTrack.Builder()
                         .setAudioAttributes(
                             android.media.AudioAttributes.Builder()
-                                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                                .setUsage(
+                                    if (liveUsingHwAec) android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
+                                    else android.media.AudioAttributes.USAGE_MEDIA
+                                )
                                 .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
                                 .build()
                         )
@@ -4610,6 +4692,8 @@ class MainActivity : Activity() {
             liveAudioTrackBufferedBytes = 0
             try { trk?.stop(); trk?.release() } catch (_: Exception) {}
         }
+        liveUsingHwAec = false
+        exitLiveCommAudioMode()
     }
 
     private fun archiveLiveChatToHistory() {
