@@ -111,6 +111,7 @@ class MainActivity : Activity() {
     private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT }
     private data class LiveChatEntry(val role: String, var text: String)
     private val liveChatEntries = ArrayList<LiveChatEntry>()
+    private val liveHandoffEntries = HashMap<String, Pair<LiveChatEntry, String>>()
     private var liveChatArchived = false
     private var liveChatSessionSeq = 0
     private var liveAssistantTurnOpen = false
@@ -4069,6 +4070,7 @@ class MainActivity : Activity() {
             return
         }
         liveChatEntries.clear()
+        liveHandoffEntries.clear()
         liveChatArchived = false
         liveChatSessionSeq++
         liveAssistantTurnOpen = false
@@ -4636,19 +4638,35 @@ class MainActivity : Activity() {
         liveVoiceGeneration++
         liveVoiceConnecting = false
         liveHandoffCalls.clear()
+        liveHandoffEntries.clear()
         val current = liveVoiceClient
         liveVoiceClient = null
         current?.close()
         stopDirectLiveAudio()
     }
 
-    /** Answers pending `hand_off_to_brain` calls once their Brain order finished; Gemini waits for this reply. */
+    /** Answers pending `hand_off_to_brain` calls once their Brain order finished, and shows live step progress while running. */
     private fun deliverLiveHandoffResults(orders: List<PailaOrder>) {
         if (liveHandoffCalls.isEmpty()) return
+        var progressUpdated = false
         for (order in orders) {
+            if (!liveHandoffCalls.containsKey(order.id)) continue
             val status = order.status.trim().lowercase()
-            if (status !in setOf("done", "error", "cancelled")) continue
+            if (status !in setOf("done", "error", "cancelled")) {
+                val step = order.steps.lastOrNull()?.label?.trim().orEmpty()
+                val tracked = liveHandoffEntries[order.id]
+                if (step.isNotEmpty() && tracked != null) {
+                    val (entry, baseText) = tracked
+                    val nextText = "$baseText\n⏳ $step"
+                    if (entry.text != nextText) {
+                        entry.text = nextText
+                        progressUpdated = true
+                    }
+                }
+                continue
+            }
             val callId = liveHandoffCalls.remove(order.id) ?: continue
+            val tracked = liveHandoffEntries.remove(order.id)
             val ok = status == "done"
             val result = if (ok) {
                 order.summary.ifBlank { tr("Das ist erledigt.", "That's done.") }
@@ -4656,8 +4674,16 @@ class MainActivity : Activity() {
                 tr("Das hat gerade nicht geklappt.", "That didn't work just now.")
             }
             android.util.Log.i("GeminiLive", "deliverHandoff order=${order.id} callId=$callId ok=$ok len=${result.length}")
-            appendLiveTranscript("system", result)
+            if (tracked != null) {
+                tracked.first.text = result
+                progressUpdated = true
+            } else {
+                appendLiveTranscript("system", result)
+            }
             liveVoiceClient?.sendToolResponse(callId, result, ok)
+        }
+        if (progressUpdated && screen == Screen.LIVE_CHAT) {
+            refreshCurrentScreen()
         }
     }
 
@@ -4682,7 +4708,13 @@ class MainActivity : Activity() {
                 return@createOrderAsync
             }
             brainReachable = true
-            if (client === liveVoiceClient) liveHandoffCalls[created.id] = req.callId
+            if (client === liveVoiceClient) {
+                liveHandoffCalls[created.id] = req.callId
+                val entry = liveChatEntries.lastOrNull { it.role == "system" }
+                if (entry != null) {
+                    liveHandoffEntries[created.id] = entry to entry.text
+                }
+            }
             pendingSubmittedOrderId = created.id
             upsertCachedOrder(created)
             selectedOrderId = created.id

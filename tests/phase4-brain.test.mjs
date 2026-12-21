@@ -213,6 +213,74 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.match(timeoutRes.error, /timed out/i);
   });
 
+  it('AgyRunner passes --model when configured and loadConfig handles PAILA_AGY_MODEL precedence', async () => {
+    const calls = [];
+    const spawnFn = (_bin, args) => {
+      calls.push(args);
+      if (args[0] === '--version') return createFakeChild({ stdout: '1.5.30\n', exitCode: 0 });
+      return createFakeChild({ stdout: 'ok\n', exitCode: 0 });
+    };
+
+    const withModel = new AgyRunner({
+      bin: 'agy',
+      mode: 'plan',
+      model: '  gemini-4-hydrogen-low  ',
+      skipPermissions: false,
+      spawnFn,
+    });
+    await withModel.checkAvailable();
+    await withModel.runPrompt('Hello', { conversationId: 'conv_m1', onProgress: () => {} });
+    assert.deepEqual(calls[0], ['--version']);
+    assert.deepEqual(calls[1], [
+      '--print=Hello',
+      '--mode', 'plan',
+      '--model', 'gemini-4-hydrogen-low',
+      '--output-format', 'stream-json',
+      '--conversation', 'conv_m1',
+    ]);
+
+    const skipPermWithModel = new AgyRunner({
+      bin: 'agy',
+      model: 'Gemini Hydrogen (Low)',
+      skipPermissions: true,
+      spawnFn,
+    });
+    await skipPermWithModel.runPrompt('Hi');
+    assert.deepEqual(calls[2], [
+      '--print=Hi',
+      '--dangerously-skip-permissions',
+      '--model', 'Gemini Hydrogen (Low)',
+    ]);
+
+    const blankModel = new AgyRunner({
+      bin: 'agy',
+      mode: 'auto',
+      model: '   ',
+      skipPermissions: false,
+      spawnFn,
+    });
+    await blankModel.runPrompt('No model');
+    assert.deepEqual(calls[3], ['--print=No model', '--mode', 'auto']);
+
+    const missingCfg = path.join(tmpDir, 'missing-model-config.json');
+    assert.equal(loadConfig({ env: { PAILA_CONFIG_PATH: missingCfg } }).agy.model, '');
+
+    const cfgPath = path.join(tmpDir, 'model-config.json');
+    fs.writeFileSync(cfgPath, JSON.stringify({ agy: { model: 'gemini-4-hydrogen-medium' } }), 'utf8');
+    assert.equal(
+      loadConfig({ env: { PAILA_CONFIG_PATH: cfgPath } }).agy.model,
+      'gemini-4-hydrogen-medium'
+    );
+    assert.equal(
+      loadConfig({ env: { PAILA_CONFIG_PATH: cfgPath, PAILA_AGY_MODEL: '  gemini-4-hydrogen-low  ' } }).agy.model,
+      'gemini-4-hydrogen-low'
+    );
+    assert.equal(
+      loadConfig({ env: { PAILA_CONFIG_PATH: cfgPath, PAILA_AGY_MODEL: '' } }).agy.model,
+      ''
+    );
+  });
+
   it('TelegramChannel enforces 6-digit pairing lock, rejects unauthorized chat IDs, and routes owner messages to onOrder', async () => {
     const stateDir = path.join(tmpDir, 'tg-state');
     const sent = [];
