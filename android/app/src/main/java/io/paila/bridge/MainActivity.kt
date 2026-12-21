@@ -4343,8 +4343,27 @@ class MainActivity : Activity() {
         return "onyx" in m || "boox" in m || "onyx" in b || "boox" in b || "boox" in d || "noteair" in d
     }
 
+    /**
+     * Samsung Galaxy Tab S2 VE (MSM8976, e.g. SM-T813 / gts210vewifi on LineageOS 18.1) reports
+     * AcousticEchoCanceler.isAvailable() == true via libqcomvoiceprocessing.so, but entering
+     * MODE_IN_COMMUNICATION + VOICE_COMMUNICATION routes into Qualcomm's broken compress-voip-call
+     * driver (msm_pcm_prepare ret=-22 / "DL data not available"). Force the Boox MODE_NORMAL +
+     * AudioSource.MIC + DAC playback-head echo-gate path instead.
+     */
+    private fun isGalaxyTabS2Device(): Boolean {
+        val model = android.os.Build.MODEL.lowercase(java.util.Locale.US)
+        val device = android.os.Build.DEVICE.lowercase(java.util.Locale.US)
+        val product = android.os.Build.PRODUCT.lowercase(java.util.Locale.US)
+        return model.startsWith("sm-t813") ||
+            model.startsWith("sm-t819") ||
+            model.startsWith("sm-t713") ||
+            model.startsWith("sm-t719") ||
+            "gts210ve" in device || "gts210ve" in product ||
+            "gts28ve" in device || "gts28ve" in product
+    }
+
     private fun supportsHardwareSpeakerAec(): Boolean =
-        !isOnyxBooxDevice() && try {
+        !isOnyxBooxDevice() && !isGalaxyTabS2Device() && try {
             android.media.audiofx.AcousticEchoCanceler.isAvailable()
         } catch (_: Exception) {
             false
