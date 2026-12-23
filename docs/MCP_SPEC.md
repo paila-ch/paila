@@ -18,6 +18,10 @@ Enforced in native Kotlin code, never in prompts:
 | **Tier 1 (Bounded)** | Allowed for `source="trusted"` within allowlists & non-sensitive packages; escalates to Tier 2 if `source="untrusted"` or out of bounds; denied when `PolicyGate.paused` is active | `phone.notify_reply`, `phone.sms_send` (allowlisted contacts), `phone.ui_act` (non-sensitive packages), `phone.camera_snap`, `phone.audio_speak`, `phone.audio_stop` |
 | **Tier 2 (Owner Approval)** | Always requires single-use, TTL-bound owner approval (`approvalId` + `approvalToken`) cryptographically bound to exact `toolName` + canonical JSON `argsHash`; denied when `PolicyGate.paused` is active | `phone.call_place`, `phone.kiosk_mode`, `phone.sms_send` (non-allowlisted), `phone.ui_act` (settings/banking/wallet/bridge), any Tier 1/2 call triggered by `source="untrusted"` |
 
+**Trust source:** `_meta.source` must be exactly `"trusted"` for a Tier 1 call to run without approval; a missing or blank source counts as `"untrusted"`. `phone.batch` passes its caller's source on to every sub-call (never its approval token).
+
+**Session taint (`bridge-client/src/mcp-stdio.mjs`):** calls start as `trusted` (set `PAILA_MCP_SOURCE=untrusted` to start untrusted). After a tool that returns outside content (screen, notifications, SMS, camera, audio, NFC, clipboard, content providers, media list, `phone.observe`, or a `phone.batch` containing one of them) every later call in that process is sent as `untrusted`.
+
 ## Registered Tools
 1. `phone.device_status` (T0) — Battery %, voltage (`batteryVoltageMv`), current (`batteryCurrentUa`), charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).
 2. `phone.notifications_list` (T0) — Active notifications with `canReply` indicator.

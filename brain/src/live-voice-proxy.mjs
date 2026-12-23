@@ -38,6 +38,57 @@ export const HAND_OFF_TO_BRAIN_TOOL = Object.freeze({
   }),
 });
 
+export const CANCEL_TASK_TOOL = Object.freeze({
+  name: 'cancel_task',
+  behavior: 'NON_BLOCKING',
+  description:
+    'Explicitly cancel the currently running PAILA Brain background task when the user asks to stop or abort it.',
+  parameters: Object.freeze({
+    type: 'object',
+    properties: Object.freeze({
+      orderId: Object.freeze({ type: 'string', description: 'Optional active order ID.' }),
+      reason: Object.freeze({ type: 'string', description: 'Short reason for cancelling.' }),
+    }),
+  }),
+});
+
+export const STEER_TASK_TOOL = Object.freeze({
+  name: 'steer_task',
+  behavior: 'NON_BLOCKING',
+  description:
+    'Send a follow-up correction or steering instruction to an active PAILA Brain background task.',
+  parameters: Object.freeze({
+    type: 'object',
+    properties: Object.freeze({
+      instruction: Object.freeze({ type: 'string', description: 'Clear steering instruction.' }),
+      orderId: Object.freeze({ type: 'string', description: 'Optional active order ID.' }),
+    }),
+    required: Object.freeze(['instruction']),
+  }),
+});
+
+export const MIN_VIDEO_FRAME_INTERVAL_MS = 1000;
+
+const ALLOWED_LIVE_TOOL_NAMES = new Set([
+  HAND_OFF_TO_BRAIN_TOOL.name,
+  CANCEL_TASK_TOOL.name,
+  STEER_TASK_TOOL.name,
+]);
+
+export function buildVideoFramePayload(dataBase64, mimeType = 'image/jpeg') {
+  const cleanData = String(dataBase64 || '').trim();
+  if (!cleanData) return null;
+  const cleanMime = typeof mimeType === 'string' && mimeType.trim() ? mimeType.trim() : 'image/jpeg';
+  return {
+    realtimeInput: {
+      video: {
+        mimeType: cleanMime,
+        data: cleanData,
+      },
+    },
+  };
+}
+
 export const DEFAULT_GEMINI_AUTH_TOKEN_URL =
   'https://generativelanguage.googleapis.com/v1alpha/auth_tokens';
 
@@ -206,6 +257,7 @@ export function buildLiveSystemInstruction({
   language = 'de',
   mode = 'voice',
   enableBrainHandoff = false,
+  includeTaskControls = false,
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const langMatch = String(language || '').trim().toLowerCase().match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*/);
@@ -245,6 +297,11 @@ export function buildLiveSystemInstruction({
         ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; sage dem Nutzer davor kurz in einem Satz, dass du dich darum kümmerst. Alltägliche Gespräche und Fragen beantworte direkt.'
         : 'For mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions, briefly tell the user in one short sentence that you are taking care of it right before calling hand_off_to_brain; handle everyday conversation and general questions directly.')
     : '';
+  const taskControlNote = includeTaskControls
+    ? (isGerman
+        ? 'Rufe cancel_task nur auf, wenn der Nutzer eine laufende Hintergrundaufgabe ausdrücklich abbrechen möchte, und steer_task, wenn er sie korrigieren oder umleiten möchte.'
+        : 'Only call cancel_task when the user explicitly asks to stop or abort a running background task, and call steer_task to redirect or refine it.')
+    : '';
 
   if (cleanProfile === 'simple') {
     if (isGerman) {
@@ -255,6 +312,7 @@ export function buildLiveSystemInstruction({
         'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
         handoffNote,
+        taskControlNote,
       ].filter(Boolean).join(' ');
     }
     return [
@@ -264,13 +322,14 @@ export function buildLiveSystemInstruction({
       'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
       handoffNote,
+      taskControlNote,
     ].filter(Boolean).join(' ');
   }
 
   const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
-  return [base, langGuard, timeContext, handoffNote].filter(Boolean).join(' ');
+  return [base, langGuard, timeContext, handoffNote, taskControlNote].filter(Boolean).join(' ');
 }
 
 export function buildGeminiBidiSetupMessage({
@@ -280,17 +339,20 @@ export function buildGeminiBidiSetupMessage({
   language = 'de',
   localVoice = '',
   enableBrainHandoff = false,
+  includeTaskControls = false,
 } = {}) {
   const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
   const resolvedModel = resolveLiveModel({ mode: cleanMode, model });
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const voiceName = resolveLiveVoiceName(localVoice);
   const handoffEnabled = cleanMode === 'voice' && Boolean(enableBrainHandoff);
+  const taskControlsEnabled = cleanMode === 'voice' && Boolean(includeTaskControls);
   const instructionText = buildLiveSystemInstruction({
     uiProfile: cleanProfile,
     language,
     mode: cleanMode,
     enableBrainHandoff: handoffEnabled,
+    includeTaskControls: taskControlsEnabled,
   });
 
   const generationConfig = cleanMode === 'transcribe'
@@ -317,8 +379,13 @@ export function buildGeminiBidiSetupMessage({
   if (cleanMode === 'voice') {
     setup.outputAudioTranscription = {};
   }
-  if (handoffEnabled) {
-    setup.tools = [{ functionDeclarations: [HAND_OFF_TO_BRAIN_TOOL] }];
+  if (handoffEnabled || taskControlsEnabled) {
+    const functionDeclarations = [];
+    if (handoffEnabled) functionDeclarations.push(HAND_OFF_TO_BRAIN_TOOL);
+    if (taskControlsEnabled) {
+      functionDeclarations.push(CANCEL_TASK_TOOL, STEER_TASK_TOOL);
+    }
+    setup.tools = [{ functionDeclarations }];
   }
   return { setup };
 }
@@ -439,6 +506,7 @@ export class LiveVoiceProxy {
     language = 'de',
     sherpaVoice = '',
     model = '',
+    includeTaskControls = false,
     ttlMs = DEFAULT_EPHEMERAL_TOKEN_TTL_MS,
     newSessionTtlMs = DEFAULT_NEW_SESSION_TTL_MS,
   } = {}) {
@@ -479,11 +547,13 @@ export class LiveVoiceProxy {
     const uiProfile = this.#resolveActiveUiProfile(profile);
     const voiceName = resolveLiveVoiceName(sherpaVoice);
     const speakingRate = uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE;
+    const taskControlsEnabled = Boolean(includeTaskControls);
     const systemInstruction = buildLiveSystemInstruction({
       uiProfile,
       language,
       mode: 'voice',
       enableBrainHandoff: true,
+      includeTaskControls: taskControlsEnabled,
     });
 
     const nowMs = Date.now();
@@ -552,6 +622,10 @@ export class LiveVoiceProxy {
       ? data.expireTime.trim()
       : expireTime;
 
+    const tools = taskControlsEnabled
+      ? [HAND_OFF_TO_BRAIN_TOOL, CANCEL_TASK_TOOL, STEER_TASK_TOOL]
+      : [HAND_OFF_TO_BRAIN_TOOL];
+
     return {
       ok: true,
       token: rawToken,
@@ -562,6 +636,7 @@ export class LiveVoiceProxy {
       uiProfile,
       speakingRate,
       tool: HAND_OFF_TO_BRAIN_TOOL,
+      tools,
       systemInstruction,
     };
   }
@@ -603,6 +678,8 @@ export class LiveVoiceProxy {
     const uiProfile = this.#resolveActiveUiProfile(parsedUrl.searchParams.get('profile') || '');
     const handoffParam = (parsedUrl.searchParams.get('handoff') || '').trim().toLowerCase();
     const enableBrainHandoff = handoffParam === '1' || handoffParam === 'true';
+    const taskControlsParam = (parsedUrl.searchParams.get('taskControls') || '').trim().toLowerCase();
+    const includeTaskControls = taskControlsParam === '1' || taskControlsParam === 'true';
 
     let resolvedModel;
     try {
@@ -661,6 +738,7 @@ export class LiveVoiceProxy {
       language,
       localVoice,
       enableBrainHandoff,
+      includeTaskControls,
     });
 
     const session = {
@@ -882,6 +960,7 @@ export class LiveVoiceProxy {
     }
 
     let rxBuf = Buffer.alloc(0);
+    let lastVideoFrameAt = 0;
     const processChunk = (chunk) => {
       if (session.closed || !chunk || chunk.length === 0) return;
       rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
@@ -941,6 +1020,16 @@ export class LiveVoiceProxy {
                 },
               },
             });
+          } else if (msg.type === 'video' && typeof msg.dataBase64 === 'string' && msg.dataBase64.trim()) {
+            // View-only live vision frame throttled to <= 1 FPS.
+            const nowMs = Date.now();
+            if (lastVideoFrameAt === 0 || nowMs - lastVideoFrameAt >= MIN_VIDEO_FRAME_INTERVAL_MS) {
+              const videoPayload = buildVideoFramePayload(msg.dataBase64, msg.mimeType);
+              if (videoPayload) {
+                lastVideoFrameAt = nowMs;
+                sendUpstreamJson(videoPayload);
+              }
+            }
           } else if (msg.type === 'end_turn') {
             sendUpstreamJson({ realtimeInput: { audioStreamEnd: true } });
           } else if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
@@ -951,12 +1040,18 @@ export class LiveVoiceProxy {
               },
             });
           } else if (msg.type === 'tool_response' && typeof msg.result === 'string') {
-            // Gemini waits for this reply after a hand_off_to_brain call (`?handoff=1`).
+            // Gemini waits for this reply after a tool call (`?handoff=1` / `?taskControls=1`).
+            const requestedTool = typeof msg.name === 'string' && msg.name.trim()
+              ? msg.name.trim()
+              : (typeof msg.toolName === 'string' ? msg.toolName.trim() : '');
+            const toolName = ALLOWED_LIVE_TOOL_NAMES.has(requestedTool)
+              ? requestedTool
+              : HAND_OFF_TO_BRAIN_TOOL.name;
             sendUpstreamJson({
               toolResponse: {
                 functionResponses: [{
                   ...(typeof msg.callId === 'string' && msg.callId.trim() ? { id: msg.callId.trim() } : {}),
-                  name: HAND_OFF_TO_BRAIN_TOOL.name,
+                  name: toolName,
                   scheduling: 'WHEN_IDLE',
                   response: { ok: msg.ok !== false, result: msg.result.trim() },
                 }],

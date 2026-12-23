@@ -146,7 +146,7 @@ export class HttpAgentRunner {
     return this.getStatus();
   }
 
-  async runPrompt(prompt, { conversationId = null, ephemeral = false, systemPrompt = null } = {}) {
+  async runPrompt(prompt, { conversationId = null, ephemeral = false, systemPrompt = null, signal = null } = {}) {
     const cleanPrompt = String(prompt ?? '').trim();
     if (!cleanPrompt) {
       return {
@@ -155,6 +155,17 @@ export class HttpAgentRunner {
         summary: 'Prompt must be non-empty',
         conversationId: conversationId ? String(conversationId) : null,
         error: 'Prompt must be non-empty',
+      };
+    }
+
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        text: '',
+        summary: 'Cancelled by user.',
+        conversationId: conversationId ? String(conversationId) : null,
+        error: 'Cancelled by user.',
+        cancelled: true,
       };
     }
 
@@ -175,13 +186,32 @@ export class HttpAgentRunner {
     const effectiveSystemPrompt = systemPrompt !== null ? String(systemPrompt).trim() : this.#systemPrompt;
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    let timedOut = false;
+    const onAbort = () => controller.abort(signal.reason);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.#timeoutMs);
     timer.unref?.();
 
     try {
       const replyText = this.#provider === 'gemini'
         ? await this.#callGemini(history, cleanPrompt, controller.signal, effectiveSystemPrompt)
         : await this.#callOpenAiCompatible(history, cleanPrompt, controller.signal, effectiveSystemPrompt);
+
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          text: '',
+          summary: 'Cancelled by user.',
+          conversationId: convId,
+          error: 'Cancelled by user.',
+          cancelled: true,
+        };
+      }
 
       if (!ephemeral && convId) {
         this.#appendHistory(convId, cleanPrompt, replyText);
@@ -194,7 +224,17 @@ export class HttpAgentRunner {
         conversationId: convId,
       };
     } catch (err) {
-      const isAbort = err?.name === 'AbortError';
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          text: '',
+          summary: 'Cancelled by user.',
+          conversationId: convId,
+          error: 'Cancelled by user.',
+          cancelled: true,
+        };
+      }
+      const isAbort = timedOut || err?.name === 'AbortError';
       const msg = isAbort
         ? `LLM request timed out after ${this.#timeoutMs}ms`
         : (err?.message || 'LLM request failed');
@@ -207,6 +247,9 @@ export class HttpAgentRunner {
       };
     } finally {
       clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener('abort', onAbort);
+      }
     }
   }
 

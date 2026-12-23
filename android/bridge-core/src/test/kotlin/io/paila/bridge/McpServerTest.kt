@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets
 class McpServerTest {
 
     private lateinit var server: McpServer
+    private lateinit var registry: ToolRegistry
     private val bridgeToken = "bridge_secret_token_123"
     private val ownerToken = "owner_secret_token_456"
     @Volatile private var simulatedActivePackage: String? = "com.whatsapp"
@@ -28,7 +29,7 @@ class McpServerTest {
     fun setUp() {
         simulatedActivePackage = "com.whatsapp"
         val gate = PolicyGate()
-        val registry = ToolRegistry(
+        registry = ToolRegistry(
             policyGate = gate,
             activePackageProvider = { simulatedActivePackage },
             notificationPackageResolver = { key ->
@@ -270,6 +271,7 @@ class McpServerTest {
                 JSONObject()
                     .put("name", "phone.notify_reply")
                     .put("arguments", JSONObject().put("key", "wa_1").put("text", "SIMULATE_FAIL"))
+                    .put("_meta", JSONObject().put("source", "trusted"))
             )
             .toString()
         val (failCode, failBody) = http("POST", "/mcp", bridgeToken, failCall)
@@ -312,6 +314,7 @@ class McpServerTest {
                             .put("text", "Connections")
                             .put("packageName", "com.whatsapp")
                     )
+                    .put("_meta", JSONObject().put("source", "trusted"))
             )
             .toString()
         val (code, body) = http("POST", "/mcp", bridgeToken, call)
@@ -319,6 +322,52 @@ class McpServerTest {
         val result = JSONObject(body).getJSONObject("result")
         assertFalse(result.getBoolean("isError"))
         assertEquals("ch.sbb.mobile.android.b2c", result.getJSONObject("structuredContent").getString("pkg"))
+    }
+
+    @Test
+    fun missingMetaSourceFailsClosedToUntrustedOnTier1Tools() {
+        simulatedActivePackage = "ch.sbb.mobile.android.b2c"
+        val callWithoutMeta = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 101)
+            .put("method", "tools/call")
+            .put(
+                "params",
+                JSONObject()
+                    .put("name", "phone.ui_act")
+                    .put("arguments", JSONObject().put("action", "click_text").put("text", "Connections"))
+            )
+            .toString()
+        val (code, body) = http("POST", "/mcp", bridgeToken, callWithoutMeta)
+        assertEquals(200, code)
+        val structured = JSONObject(body).getJSONObject("result").getJSONObject("structuredContent")
+        assertEquals("approval_required", structured.getString("status"))
+        assertEquals("untrusted", structured.getJSONObject("approval").getString("source"))
+    }
+
+    @Test
+    fun contextHandlerPassesCallerSourceToSubCalls() {
+        registry.register(
+            ToolDefinition(
+                name = "test.nested",
+                description = "Nested",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = JSONObject(),
+                contextHandler = { _, context ->
+                    registry.execute(
+                        "phone.ui_act",
+                        JSONObject().put("action", "tap"),
+                        JSONObject().put("source", context.source)
+                    ).payload
+                }
+            )
+        )
+        simulatedActivePackage = "ch.sbb.mobile.android.b2c"
+        val trusted = registry.execute("test.nested", JSONObject(), JSONObject().put("source", "trusted"))
+        assertTrue(trusted.ok)
+        assertEquals("ch.sbb.mobile.android.b2c", trusted.payload.getString("pkg"))
+        val untrusted = registry.execute("test.nested", JSONObject(), null)
+        assertEquals("approval_required", untrusted.payload.getString("status"))
     }
 
     @Test

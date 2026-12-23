@@ -18,6 +18,34 @@ const DEFAULT_COMPANION_URL = 'http://127.0.0.1:8780';
 const DEFAULT_TIMEOUT_MS = 45_000;
 let captureSeq = 0;
 
+/**
+ * Tools that ingest external/untrusted content (screen text, notifications, SMS, camera, NFC, audio,
+ * clipboard, content providers, received media names). `phone.batch` is checked per sub-call.
+ * Once an MCP stdio session reads from any of these tools, subsequent tool calls in the same
+ * session are tainted (`_meta.source = 'untrusted'`) so PolicyGate requires owner approval for
+ * non-Tier-0 actions.
+ */
+export const UNTRUSTED_DATA_TOOLS = new Set([
+  'phone.ui_dump',
+  'phone.screen_capture',
+  'phone.notifications_list',
+  'phone.sms_list',
+  'phone.camera_snap',
+  'phone.observe',
+  'phone.content_query',
+  'phone.clipboard',
+  'phone.media_list',
+  'phone.nfc_last',
+  'phone.audio_record',
+]);
+
+function readsUntrustedData(toolName, args) {
+  if (UNTRUSTED_DATA_TOOLS.has(toolName)) return true;
+  return toolName === 'phone.batch'
+    && Array.isArray(args?.calls)
+    && args.calls.some((call) => UNTRUSTED_DATA_TOOLS.has(String(call?.tool ?? '').trim()));
+}
+
 const BRAIN_META_TOOLS = [
   {
     name: 'paila_google_gmail_send',
@@ -313,6 +341,8 @@ export async function forwardRpcMessage(
     capturesDir = '',
     fetchFn = fetch,
     nameMap = null,
+    taintState = null,
+    defaultSource = 'trusted',
   } = {}
 ) {
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
@@ -333,11 +363,27 @@ export async function forwardRpcMessage(
   }
 
   let outgoing = msg;
+  let resolvedToolName = '';
   if (msg.method === 'tools/call' && msg.params && typeof msg.params.name === 'string') {
     const mappedName = resolveBridgeToolName(msg.params.name, nameMap);
-    if (mappedName !== msg.params.name) {
-      outgoing = { ...msg, params: { ...msg.params, name: mappedName } };
-    }
+    resolvedToolName = mappedName;
+    const rawMeta = (msg.params._meta && typeof msg.params._meta === 'object' && !Array.isArray(msg.params._meta))
+      ? msg.params._meta
+      : {};
+    const requestedSource = typeof rawMeta.source === 'string' && rawMeta.source.trim()
+      ? rawMeta.source.trim().toLowerCase()
+      : String(defaultSource || 'untrusted').trim().toLowerCase();
+    // Never allow a tainted session to downgrade back to 'trusted'.
+    const effectiveSource = (taintState?.tainted || requestedSource !== 'trusted') ? 'untrusted' : 'trusted';
+    const nextMeta = { ...rawMeta, source: effectiveSource };
+    outgoing = {
+      ...msg,
+      params: {
+        ...msg.params,
+        name: mappedName,
+        _meta: nextMeta,
+      },
+    };
   }
 
   const controller = new AbortController();
@@ -396,6 +442,9 @@ export async function forwardRpcMessage(
       return { jsonrpc: '2.0', ...parsed, id: msg.id, result: { ...parsed.result, tools } };
     }
     if (msg.method === 'tools/call') {
+      if (taintState && readsUntrustedData(resolvedToolName, msg.params?.arguments)) {
+        taintState.tainted = true;
+      }
       materializeMcpResponseMedia(parsed, capturesDir);
     }
     return { jsonrpc: '2.0', ...parsed, id: msg.id };
@@ -424,6 +473,10 @@ export function startStdioProxy({
 } = {}) {
   const cfg = resolveBridgeConfig({ env });
   const nameMap = new Map();
+  const initialSource = String(env.PAILA_MCP_SOURCE || 'trusted').trim().toLowerCase() === 'trusted'
+    ? 'trusted'
+    : 'untrusted';
+  const taintState = { tainted: initialSource !== 'trusted' };
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
   const pending = new Set();
 
@@ -442,7 +495,13 @@ export function startStdioProxy({
         })}\n`);
         return;
       }
-      const reply = await forwardRpcMessage(msg, { ...cfg, fetchFn, nameMap });
+      const reply = await forwardRpcMessage(msg, {
+        ...cfg,
+        fetchFn,
+        nameMap,
+        taintState,
+        defaultSource: initialSource,
+      });
       if (reply !== null) {
         output.write(`${JSON.stringify(reply)}\n`);
       }

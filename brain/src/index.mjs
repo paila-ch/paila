@@ -154,7 +154,19 @@ export function createBrainRuntime(
 
   let inFlightOrderId = null;
   let inFlightPromise = null;
+  let inFlightAbortController = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
+  const cancelOrder = (orderId) => {
+    if (inFlightOrderId === orderId && inFlightAbortController) {
+      try {
+        inFlightAbortController.abort(new Error('Cancelled by user'));
+      } catch {
+        // ignore abort listener errors
+      }
+      return true;
+    }
+    return false;
+  };
 
   const TRANSCRIPT_LINE_STREAM_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]*)(?:\r?\n[ \t]*\r?\n|\r?\n)([\s\S]*)/i;
   const TRANSCRIPT_LINE_FINAL_RE = /^\[TRANSCRIPT\][ \t]*([^\r\n]*)(?:\r?\n[ \t]*\r?\n|\r?\n|$)([\s\S]*)/i;
@@ -179,7 +191,12 @@ export function createBrainRuntime(
     if (!current) {
       return Promise.reject(new Error(`Order not found: ${orderId}`));
     }
+    if (current.status === 'cancelled') {
+      return Promise.resolve(orderStore.finalizeDraftMessage(orderId, ''));
+    }
     inFlightOrderId = orderId;
+    const abortController = new AbortController();
+    inFlightAbortController = abortController;
     const turnPromise = (async () => {
       let res;
       let lastStepLabel = '';
@@ -294,9 +311,13 @@ export function createBrainRuntime(
         }
 
         const activeRunner = await selectOrderRunner();
+        if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
+          return orderStore.finalizeDraftMessage(orderId, '');
+        }
         res = await activeRunner.runPrompt(effectivePrompt, {
           conversationId: current.conversationId,
           onProgress,
+          signal: abortController.signal,
         });
       } catch (err) {
         res = {
@@ -315,6 +336,7 @@ export function createBrainRuntime(
         if (inFlightOrderId === orderId) {
           inFlightOrderId = null;
           inFlightPromise = null;
+          inFlightAbortController = null;
         }
       }
 
@@ -777,6 +799,7 @@ export function createBrainRuntime(
     onExecuteOrder: (order) => executeOrder(order),
     onReplyOrder: (order, text) => replyOrder(order, text),
     onEditLastOrder: (order, text) => replyOrder(order, text),
+    onCancelOrder: (orderId) => cancelOrder(orderId),
     onDecideProposal: (payload) => decideHelperProposal(payload),
     onExpireProposals: () => notifyExpiredProposals(),
   });
@@ -806,6 +829,7 @@ export function createBrainRuntime(
     companionApi,
     executeOrder,
     replyOrder,
+    abortInFlightOrder: () => (inFlightOrderId ? cancelOrder(inFlightOrderId) : false),
   };
 }
 
@@ -907,6 +931,8 @@ async function main() {
       if (stopping) return;
       stopping = true;
       clearInterval(keepAlive);
+      // agy runs in its own process group, so a terminal Ctrl-C no longer reaches it directly.
+      runtime.abortInFlightOrder();
       runtime.heartbeat.stop();
       runtime.devopsService.stop();
       await runtime.telegramChannel.stop();

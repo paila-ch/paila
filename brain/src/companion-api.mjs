@@ -109,6 +109,7 @@ export class CompanionApiServer {
   #onExecuteOrder;
   #onReplyOrder;
   #onEditLastOrder;
+  #onCancelOrder;
   #onDecideProposal;
   #onExpireProposals;
   #server = null;
@@ -134,6 +135,7 @@ export class CompanionApiServer {
     onExecuteOrder = null,
     onReplyOrder = null,
     onEditLastOrder = null,
+    onCancelOrder = null,
     onDecideProposal = null,
     onExpireProposals = null,
   } = {}) {
@@ -161,6 +163,7 @@ export class CompanionApiServer {
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
     this.#onEditLastOrder = onEditLastOrder;
+    this.#onCancelOrder = onCancelOrder;
     this.#onDecideProposal = onDecideProposal;
     this.#onExpireProposals = onExpireProposals;
   }
@@ -368,6 +371,11 @@ export class CompanionApiServer {
           status: 'cancelled',
           summary: order.summary || 'Cancelled by user.',
         });
+        try {
+          this.#onCancelOrder?.(orderId);
+        } catch {
+          // Never let a runner abort error prevent marking the order cancelled.
+        }
       }
       return sendJson(res, 200, { ok: true, order });
     }
@@ -913,11 +921,19 @@ export class CompanionApiServer {
           });
         }
       }
+      if (body.includeTaskControls !== undefined && typeof body.includeTaskControls !== 'boolean') {
+        return sendJson(res, 400, {
+          ok: false,
+          error: 'includeTaskControls must be a boolean',
+          fallback: 'proxy',
+        });
+      }
       const result = await this.#liveVoiceProxy.mintLiveToken({
         profile: body.profile || '',
         language: body.language || 'de',
         sherpaVoice: body.sherpaVoice || body.localVoice || '',
         model: body.model || '',
+        includeTaskControls: Boolean(body.includeTaskControls),
       });
       if (!result?.ok) {
         const status = Number.isInteger(result?.status) ? result.status : 502;

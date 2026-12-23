@@ -16,12 +16,19 @@ import java.util.concurrent.ConcurrentHashMap
 fun JSONObject.optNonNullString(key: String, fallback: String = ""): String =
     if (isNull(key)) fallback else optString(key, fallback)
 
+/**
+ * @param contextHandler used instead of [handler] when set; for tools that call back into the
+ *   registry (`phone.batch`) and must hand the caller's trust source to every sub-call.
+ */
 data class ToolDefinition(
     val name: String,
     val description: String,
     val tier: CapabilityTier,
     val inputSchema: JSONObject,
-    val handler: (JSONObject) -> JSONObject
+    val contextHandler: ((JSONObject, CallContext) -> JSONObject)? = null,
+    val handler: (JSONObject) -> JSONObject = {
+        JSONObject().put("ok", false).put("error", "Tool has no handler")
+    }
 )
 
 data class ToolExecutionResult(
@@ -74,8 +81,10 @@ class ToolRegistry(
             )
 
         val activePkg = activePackageProvider()?.trim()?.takeIf { it.isNotEmpty() }
+        // Fail closed: callers that omit _meta.source are treated as untrusted so
+        // non-Tier-0 actions cannot bypass owner approval without an explicit trust claim.
         val context = CallContext(
-            source = meta?.optNonNullString("source", "trusted")?.ifBlank { "trusted" } ?: "trusted",
+            source = meta?.optNonNullString("source", "untrusted")?.ifBlank { "untrusted" } ?: "untrusted",
             approvalId = meta?.optNonNullString("approvalId", "")?.ifBlank { null },
             approvalToken = meta?.optNonNullString("approvalToken", "")?.ifBlank { null },
             activePackage = activePkg
@@ -100,7 +109,7 @@ class ToolRegistry(
         val result = when (decision) {
             is PolicyDecision.Allow -> {
                 try {
-                    val payload = tool.handler(effectiveArgs)
+                    val payload = tool.contextHandler?.invoke(effectiveArgs, context) ?: tool.handler(effectiveArgs)
                     val handlerOk = !payload.has("ok") || payload.optBoolean("ok", true)
                     ToolExecutionResult(ok = handlerOk, payload = payload, isError = !handlerOk)
                 } catch (e: Exception) {

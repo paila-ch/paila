@@ -116,11 +116,12 @@ class ActivityTimelineTest {
             }
         )
 
+        val trustedMeta = JSONObject().put("source", "trusted")
         registry.execute("phone.device_status", JSONObject(), null)
-        registry.execute("phone.call_place", JSONObject().put("number", "+41790000000"), null)
-        registry.execute("phone.audio_speak", JSONObject().put("text", "Hallo"), null)
+        registry.execute("phone.call_place", JSONObject().put("number", "+41790000000"), trustedMeta)
+        registry.execute("phone.audio_speak", JSONObject().put("text", "Hallo"), trustedMeta)
         gate.paused = true
-        registry.execute("phone.audio_speak", JSONObject().put("text", "Hallo"), null)
+        registry.execute("phone.audio_speak", JSONObject().put("text", "Hallo"), trustedMeta)
         registry.execute("phone.unknown_tool", JSONObject(), null)
 
         assertEquals(

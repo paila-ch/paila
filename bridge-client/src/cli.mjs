@@ -6,6 +6,7 @@ Usage:
   node bridge-client/src/cli.mjs health
   node bridge-client/src/cli.mjs tools
   node bridge-client/src/cli.mjs call <toolName> [jsonArgs] [--source trusted|untrusted] [--approval-id <id>] [--approval-token <tok>]
+      (without --source trusted, the bridge treats the call as untrusted and Tier 1 tools need approval)
   node bridge-client/src/cli.mjs approvals
   node bridge-client/src/cli.mjs approve <approvalId>
   node bridge-client/src/cli.mjs deny <approvalId>

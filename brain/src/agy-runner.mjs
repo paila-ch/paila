@@ -34,6 +34,8 @@ const TOOL_STEP_LABELS = {
   web_fetch: 'Opening a web page…',
   generate_image: 'Creating an image…',
   invoke_subagent: 'Delegating a task…',
+  swarm: 'Coordinating agent team…',
+  run_workflow: 'Running workflow…',
   call_mcp_tool: 'Using a tool…',
 };
 
@@ -128,7 +130,7 @@ export class AgyRunner {
     return { installed, loggedIn };
   }
 
-  async runPrompt(prompt, { conversationId = null, onProgress = null } = {}) {
+  async runPrompt(prompt, { conversationId = null, onProgress = null, signal = null, timeoutMs = null } = {}) {
     const cleanPrompt = String(prompt ?? '').trim();
     if (!cleanPrompt) {
       return {
@@ -139,6 +141,21 @@ export class AgyRunner {
         error: 'Prompt must be non-empty',
       };
     }
+
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        text: '',
+        summary: 'Cancelled by user.',
+        conversationId: conversationId ? String(conversationId) : null,
+        error: 'Cancelled by user.',
+        cancelled: true,
+      };
+    }
+
+    const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) >= 100
+      ? Number(timeoutMs)
+      : this.#timeoutMs;
 
     const useStream = typeof onProgress === 'function';
     const args = this.#skipPermissions
@@ -226,7 +243,7 @@ export class AgyRunner {
       }
     };
 
-    const res = await this.#exec(args, this.#timeoutMs, useStream ? handleStreamLine : null);
+    const res = await this.#exec(args, effectiveTimeoutMs, useStream ? handleStreamLine : null, signal);
     const hasStream = useStream && parsedStreamEvents > 0;
     const rawText = hasStream
       ? (streamFinalResponse?.trim() ? streamFinalResponse : streamText)
@@ -235,8 +252,19 @@ export class AgyRunner {
     const stderrClean = stripAgyStderrNoise(res.stderr);
     const outConvId = streamConvId || cleanConvId || null;
 
+    if (res.aborted) {
+      return {
+        ok: false,
+        text,
+        summary: 'Cancelled by user.',
+        conversationId: outConvId,
+        error: 'Cancelled by user.',
+        cancelled: true,
+      };
+    }
+
     if (res.timedOut) {
-      const errMsg = `agy timed out after ${this.#timeoutMs}ms`;
+      const errMsg = `agy timed out after ${effectiveTimeoutMs}ms`;
       return {
         ok: false,
         text,
@@ -299,10 +327,11 @@ export class AgyRunner {
     };
   }
 
-  #exec(args, timeoutMs, onStdoutLine = null) {
+  #exec(args, timeoutMs, onStdoutLine = null, signal = null) {
     return new Promise((resolve) => {
       let settled = false;
       let timedOut = false;
+      let aborted = false;
       let timeoutTimer = null;
       let killTimer = null;
       const stdoutChunks = [];
@@ -319,21 +348,79 @@ export class AgyRunner {
         onStdoutLine(tail);
       };
 
+      const killTree = (childProc, sig) => {
+        if (this.#spawnFn === nodeSpawn && process.platform !== 'win32' && Number.isInteger(childProc?.pid) && childProc.pid > 0) {
+          try {
+            process.kill(-childProc.pid, sig);
+            return;
+          } catch {
+            // Fall back to direct child signal if process group already exited.
+          }
+        }
+        try {
+          childProc?.kill?.(sig);
+        } catch {
+          // ignore
+        }
+      };
+
+      let onAbort = null;
       const finish = (result) => {
         if (settled) return;
         settled = true;
         flushLineBuffer();
         if (timeoutTimer) clearTimeout(timeoutTimer);
         if (killTimer) clearTimeout(killTimer);
+        if (signal && onAbort) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // ignore
+          }
+        }
         resolve(result);
       };
 
+      if (signal?.aborted) {
+        finish({ code: null, stdout: '', stderr: '', timedOut: false, aborted: true, spawnError: null });
+        return;
+      }
+
       let child;
       try {
-        child = this.#spawnFn(this.#bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const spawnOpts = { stdio: ['ignore', 'pipe', 'pipe'] };
+        if (this.#spawnFn === nodeSpawn && process.platform !== 'win32') {
+          spawnOpts.detached = true;
+        }
+        child = this.#spawnFn(this.#bin, args, spawnOpts);
       } catch (err) {
-        finish({ code: null, stdout: '', stderr: '', timedOut: false, spawnError: err });
+        finish({ code: null, stdout: '', stderr: '', timedOut: false, aborted: false, spawnError: err });
         return;
+      }
+
+      const terminateChild = (reason) => {
+        if (settled) return;
+        if (reason === 'abort') aborted = true;
+        else timedOut = true;
+        killTree(child, 'SIGTERM');
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            killTree(child, 'SIGKILL');
+            finish({
+              code: null,
+              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+              stderr: Buffer.concat(stderrChunks).toString('utf8'),
+              timedOut,
+              aborted,
+              spawnError: null,
+            });
+          }, 500);
+        }
+      };
+
+      if (signal) {
+        onAbort = () => terminateChild('abort');
+        signal.addEventListener('abort', onAbort, { once: true });
       }
 
       if (child.stdout) {
@@ -361,6 +448,7 @@ export class AgyRunner {
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           timedOut,
+          aborted,
           spawnError: err,
         });
       });
@@ -371,32 +459,12 @@ export class AgyRunner {
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
           timedOut,
+          aborted,
           spawnError: null,
         });
       });
 
-      timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        try {
-          child.kill?.('SIGTERM');
-        } catch {
-          // ignore
-        }
-        killTimer = setTimeout(() => {
-          try {
-            child.kill?.('SIGKILL');
-          } catch {
-            // ignore
-          }
-          finish({
-            code: null,
-            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-            stderr: Buffer.concat(stderrChunks).toString('utf8'),
-            timedOut: true,
-            spawnError: null,
-          });
-        }, 500);
-      }, timeoutMs);
+      timeoutTimer = setTimeout(() => terminateChild('timeout'), timeoutMs);
     });
   }
 }

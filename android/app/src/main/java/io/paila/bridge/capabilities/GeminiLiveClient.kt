@@ -1,8 +1,10 @@
 package io.paila.bridge.capabilities
 
+import io.paila.bridge.voice.CancelTaskRequest
 import io.paila.bridge.voice.GeminiLiveProtocol
 import io.paila.bridge.voice.GeminiLiveServerEvent
 import io.paila.bridge.voice.HandOffRequest
+import io.paila.bridge.voice.SteerTaskRequest
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -53,6 +55,8 @@ class GeminiLiveClient(
         fun onOutputTranscript(delta: String) {}
         fun onAudioChunk(pcmBytes: ByteArray, sampleRateHz: Int) {}
         fun onHandOffToBrain(request: HandOffRequest) {}
+        fun onCancelTask(request: CancelTaskRequest) {}
+        fun onSteerTask(request: SteerTaskRequest) {}
         fun onToolCallCancellation(ids: List<String>) {}
         fun onInterrupted() {}
         fun onTurnComplete() {}
@@ -461,6 +465,8 @@ class GeminiLiveClient(
                 is GeminiLiveServerEvent.OutputTranscript -> safeCallback { listener.onOutputTranscript(ev.text) }
                 is GeminiLiveServerEvent.AudioChunk -> safeCallback { listener.onAudioChunk(ev.pcmBytes, ev.sampleRateHz) }
                 is GeminiLiveServerEvent.HandOff -> safeCallback { listener.onHandOffToBrain(ev.request) }
+                is GeminiLiveServerEvent.CancelTask -> safeCallback { listener.onCancelTask(ev.request) }
+                is GeminiLiveServerEvent.SteerTask -> safeCallback { listener.onSteerTask(ev.request) }
                 is GeminiLiveServerEvent.ToolCallCancellation -> safeCallback { listener.onToolCallCancellation(ev.ids) }
                 is GeminiLiveServerEvent.Interrupted -> safeCallback { listener.onInterrupted() }
                 is GeminiLiveServerEvent.TurnComplete -> safeCallback { listener.onTurnComplete() }

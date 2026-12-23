@@ -650,7 +650,7 @@ class PailaBridgeService : Service() {
                         .put("calls", JSONObject().put("type", "array").put("items", JSONObject().put("type", "object")))
                         .put("stopOnError", JSONObject().put("type", "boolean")))
                     .put("required", JSONArray(listOf("calls"))),
-                handler = { args ->
+                contextHandler = { args, context ->
                     val calls = args.optJSONArray("calls")
                     if (calls == null || calls.length() == 0) {
                         JSONObject().put("ok", false).put("error", "Non-empty 'calls' array is required")
@@ -675,7 +675,11 @@ class PailaBridgeService : Service() {
                                 continue
                             }
                             val subArgs = item.optJSONObject("arguments") ?: JSONObject()
-                            val res = registry.execute(subTool, subArgs, null)
+                            val res = registry.execute(
+                                subTool,
+                                subArgs,
+                                JSONObject().put("source", context.source)
+                            )
                             if (!res.ok) allOk = false
                             results.put(JSONObject().put("tool", subTool).put("ok", res.ok).put("result", res.payload))
                             if (!res.ok && stopOnError) break

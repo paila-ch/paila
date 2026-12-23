@@ -14,6 +14,20 @@ data class HandOffRequest(
     val callId: String = ""
 )
 
+/** Explicit user request to cancel an active background Brain order. */
+data class CancelTaskRequest(
+    val orderId: String = "",
+    val reason: String = "",
+    val callId: String = ""
+)
+
+/** Explicit user request to steer/adjust an active background Brain order. */
+data class SteerTaskRequest(
+    val instruction: String,
+    val orderId: String = "",
+    val callId: String = ""
+)
+
 /**
  * Typed server events decoded from a Gemini `BidiGenerateContent` JSON frame.
  */
@@ -23,6 +37,8 @@ sealed class GeminiLiveServerEvent {
     data class OutputTranscript(val text: String) : GeminiLiveServerEvent()
     data class AudioChunk(val pcmBytes: ByteArray, val sampleRateHz: Int) : GeminiLiveServerEvent()
     data class HandOff(val request: HandOffRequest) : GeminiLiveServerEvent()
+    data class CancelTask(val request: CancelTaskRequest) : GeminiLiveServerEvent()
+    data class SteerTask(val request: SteerTaskRequest) : GeminiLiveServerEvent()
     data class ToolCallCancellation(val ids: List<String>) : GeminiLiveServerEvent()
     object Interrupted : GeminiLiveServerEvent()
     object TurnComplete : GeminiLiveServerEvent()
@@ -33,9 +49,13 @@ sealed class GeminiLiveServerEvent {
  */
 object GeminiLiveProtocol {
     const val TOOL_NAME = "hand_off_to_brain"
+    const val CANCEL_TASK_TOOL_NAME = "cancel_task"
+    const val STEER_TASK_TOOL_NAME = "steer_task"
     const val DEFAULT_MODEL = "gemini-4-live"
     const val DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24_000
     const val DEFAULT_INPUT_SAMPLE_RATE_HZ = 16_000
+    const val MIN_VIDEO_FRAME_INTERVAL_MS = 1_000L
+    const val DEFAULT_VIDEO_MIME_TYPE = "image/jpeg"
 
     val ALLOWED_KINDS: Set<String> = setOf("mail", "calendar", "hardware", "files", "other")
 
@@ -72,13 +92,55 @@ object GeminiLiveProtocol {
                 .put("required", JSONArray(listOf("request", "kind")))
         )
 
+    /** Returns the explicit `cancel_task` function declaration (never auto-triggered by barge-in). */
+    fun cancelTaskToolDeclarationJson(): JSONObject = JSONObject()
+        .put("name", CANCEL_TASK_TOOL_NAME)
+        .put("behavior", "NON_BLOCKING")
+        .put(
+            "description",
+            "Explicitly cancel the currently running PAILA Brain background task when the user asks to stop or abort it."
+        )
+        .put(
+            "parameters",
+            JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("orderId", JSONObject().put("type", "string").put("description", "Optional active order ID."))
+                        .put("reason", JSONObject().put("type", "string").put("description", "Short reason for cancelling."))
+                )
+        )
+
+    /** Returns the explicit `steer_task` function declaration for redirecting an active Brain task. */
+    fun steerTaskToolDeclarationJson(): JSONObject = JSONObject()
+        .put("name", STEER_TASK_TOOL_NAME)
+        .put("behavior", "NON_BLOCKING")
+        .put(
+            "description",
+            "Send a follow-up correction or steering instruction to an active PAILA Brain background task."
+        )
+        .put(
+            "parameters",
+            JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put("instruction", JSONObject().put("type", "string").put("description", "Clear steering instruction."))
+                        .put("orderId", JSONObject().put("type", "string").put("description", "Optional active order ID."))
+                )
+                .put("required", JSONArray(listOf("instruction")))
+        )
+
     /** Builds the initial `BidiGenerateContent` `setup` JSON message. */
     fun buildSetupMessage(
         model: String = DEFAULT_MODEL,
         systemInstruction: String = "",
         voiceName: String = "Aoede",
         includeBrainHandoff: Boolean = true,
-        customToolDeclaration: JSONObject? = null
+        customToolDeclaration: JSONObject? = null,
+        includeTaskControls: Boolean = false
     ): JSONObject {
         val cleanModel = model.trim().ifBlank { DEFAULT_MODEL }
         val fullModel = if (cleanModel.startsWith("models/")) cleanModel else "models/$cleanModel"
@@ -114,15 +176,19 @@ object GeminiLiveProtocol {
             )
         }
 
-        if (includeBrainHandoff) {
-            val toolDecl = customToolDeclaration ?: handOffToolDeclarationJson()
+        if (includeBrainHandoff || includeTaskControls) {
+            val decls = JSONArray()
+            if (includeBrainHandoff) {
+                decls.put(customToolDeclaration ?: handOffToolDeclarationJson())
+            }
+            if (includeTaskControls) {
+                decls.put(cancelTaskToolDeclarationJson())
+                decls.put(steerTaskToolDeclarationJson())
+            }
             setup.put(
                 "tools",
                 JSONArray().put(
-                    JSONObject().put(
-                        "functionDeclarations",
-                        JSONArray().put(toolDecl)
-                    )
+                    JSONObject().put("functionDeclarations", decls)
                 )
             )
         }
@@ -143,6 +209,33 @@ object GeminiLiveProtocol {
                 JSONObject()
                     .put("mimeType", "audio/pcm;rate=$safeRate")
                     .put("data", Base64.getEncoder().encodeToString(pcm16Bytes))
+            )
+        )
+    }
+
+    /** Returns true when at least [minIntervalMs] (default 1000ms, <=1 FPS) has elapsed since [lastSentMs]. */
+    fun shouldSendVideoFrame(
+        lastSentMs: Long,
+        nowMs: Long,
+        minIntervalMs: Long = MIN_VIDEO_FRAME_INTERVAL_MS
+    ): Boolean = lastSentMs <= 0L || (nowMs - lastSentMs) >= minIntervalMs.coerceAtLeast(MIN_VIDEO_FRAME_INTERVAL_MS)
+
+    /**
+     * Builds a view-only `realtimeInput.video` JSON message for a JPEG/PNG frame.
+     * Callers must throttle frames to <=1 FPS using [shouldSendVideoFrame].
+     */
+    fun buildVideoFrameMessage(
+        frameBytes: ByteArray,
+        mimeType: String = DEFAULT_VIDEO_MIME_TYPE
+    ): JSONObject {
+        val safeMime = mimeType.trim().ifBlank { DEFAULT_VIDEO_MIME_TYPE }
+        return JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "video",
+                JSONObject()
+                    .put("mimeType", safeMime)
+                    .put("data", Base64.getEncoder().encodeToString(frameBytes))
             )
         )
     }
@@ -173,10 +266,11 @@ object GeminiLiveProtocol {
         callId: String,
         responseText: String,
         ok: Boolean = true,
-        scheduling: String = "WHEN_IDLE"
+        scheduling: String = "WHEN_IDLE",
+        toolName: String = TOOL_NAME
     ): JSONObject {
         val respObj = JSONObject()
-            .put("name", TOOL_NAME)
+            .put("name", toolName.trim().ifBlank { TOOL_NAME })
             .put(
                 "response",
                 JSONObject()
@@ -257,6 +351,9 @@ object GeminiLiveProtocol {
         if (root.has("toolCall")) {
             parseToolCall(root).forEach { req ->
                 events.add(GeminiLiveServerEvent.HandOff(req))
+            }
+            parseTaskControlCalls(root).forEach { ev ->
+                events.add(ev)
             }
         }
 
@@ -345,6 +442,46 @@ object GeminiLiveProtocol {
         "Auf deine Mails und Termine kann ich gerade kurz nicht zugreifen."
     } else {
         "I can't reach your mail and calendar for a moment right now."
+    }
+
+    private fun parseTaskControlCalls(root: JSONObject): List<GeminiLiveServerEvent> {
+        val toolCall = root.optJSONObject("toolCall") ?: root
+        val calls = toolCall.optJSONArray("functionCalls") ?: return emptyList()
+        val out = ArrayList<GeminiLiveServerEvent>(calls.length())
+        for (i in 0 until calls.length()) {
+            val item = calls.optJSONObject(i) ?: continue
+            val name = optCleanString(item, "name").trim()
+            val args = item.optJSONObject("args") ?: JSONObject()
+            val callId = optCleanString(item, "id").trim()
+            when (name) {
+                CANCEL_TASK_TOOL_NAME -> {
+                    out.add(
+                        GeminiLiveServerEvent.CancelTask(
+                            CancelTaskRequest(
+                                orderId = optCleanString(args, "orderId").trim(),
+                                reason = optCleanString(args, "reason").trim(),
+                                callId = callId
+                            )
+                        )
+                    )
+                }
+                STEER_TASK_TOOL_NAME -> {
+                    val instruction = optCleanString(args, "instruction").trim()
+                    if (instruction.isNotEmpty()) {
+                        out.add(
+                            GeminiLiveServerEvent.SteerTask(
+                                SteerTaskRequest(
+                                    instruction = instruction,
+                                    orderId = optCleanString(args, "orderId").trim(),
+                                    callId = callId
+                                )
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return out
     }
 
     private fun optCleanString(obj: JSONObject, key: String): String =

@@ -1,8 +1,10 @@
 package io.paila.bridge
 
+import io.paila.bridge.voice.CancelTaskRequest
 import io.paila.bridge.voice.GeminiLiveProtocol
 import io.paila.bridge.voice.GeminiLiveServerEvent
 import io.paila.bridge.voice.HandOffRequest
+import io.paila.bridge.voice.SteerTaskRequest
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -196,5 +198,53 @@ class GeminiLiveProtocolTest {
 
         assertTrue(GeminiLiveProtocol.parseServerMessage("""{"toolCallCancellation":{"ids":["",null]}}""").isEmpty())
         assertTrue(GeminiLiveProtocol.parseServerMessage("""{"toolCallCancellation":{}}""").isEmpty())
+    }
+
+    @Test
+    fun buildsViewOnlyVideoFrameAndEnforcesOneFpsThrottle() {
+        val bytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val msg = GeminiLiveProtocol.buildVideoFrameMessage(bytes)
+        val video = msg.getJSONObject("realtimeInput").getJSONObject("video")
+        assertEquals("image/jpeg", video.getString("mimeType"))
+        assertArrayEquals(bytes, Base64.getDecoder().decode(video.getString("data")))
+
+        assertTrue(GeminiLiveProtocol.shouldSendVideoFrame(lastSentMs = 0L, nowMs = 100L))
+        assertFalse(GeminiLiveProtocol.shouldSendVideoFrame(lastSentMs = 1000L, nowMs = 1500L))
+        assertTrue(GeminiLiveProtocol.shouldSendVideoFrame(lastSentMs = 1000L, nowMs = 2000L))
+    }
+
+    @Test
+    fun setupAndParserSupportExplicitCancelAndSteerTaskTools() {
+        val setup = GeminiLiveProtocol.buildSetupMessage(
+            includeBrainHandoff = true,
+            includeTaskControls = true
+        ).getJSONObject("setup")
+        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val names = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }
+        assertEquals(listOf("hand_off_to_brain", "cancel_task", "steer_task"), names)
+
+        val raw = """
+            {
+              "toolCall": {
+                "functionCalls": [
+                  {
+                    "id": "fc_cancel",
+                    "name": "cancel_task",
+                    "args": { "orderId": "ord_1", "reason": "user said stop" }
+                  },
+                  {
+                    "id": "fc_steer",
+                    "name": "steer_task",
+                    "args": { "orderId": "ord_2", "instruction": "only check unread mails" }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val events = GeminiLiveProtocol.parseServerMessage(raw)
+        val cancel = events.filterIsInstance<GeminiLiveServerEvent.CancelTask>().single()
+        val steer = events.filterIsInstance<GeminiLiveServerEvent.SteerTask>().single()
+        assertEquals(CancelTaskRequest(orderId = "ord_1", reason = "user said stop", callId = "fc_cancel"), cancel.request)
+        assertEquals(SteerTaskRequest(instruction = "only check unread mails", orderId = "ord_2", callId = "fc_steer"), steer.request)
     }
 }
