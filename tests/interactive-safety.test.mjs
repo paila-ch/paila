@@ -151,7 +151,11 @@ test('mcp-stdio taints the session for observe, content_query and batched reads 
   };
   assert.equal(await taintAfter('phone_observe', { ui: true }), true);
   assert.equal(await taintAfter('phone_content_query', { uri: 'content://sms' }), true);
+  assert.equal(await taintAfter('phone_network_info'), true);
+  assert.equal(await taintAfter('phone_ble_scan'), true);
   assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }, { tool: ' phone.ui_dump ' }] }), true);
+  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }, { tool: 'phone.ble_scan' }] }), true);
+  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.network_info' }] }), true);
   assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }] }), false);
   assert.equal(await taintAfter('phone_batch', { calls: 'bad' }), false);
 });

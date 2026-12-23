@@ -20,7 +20,8 @@ let captureSeq = 0;
 
 /**
  * Tools that ingest external/untrusted content (screen text, notifications, SMS, camera, NFC, audio,
- * clipboard, content providers, received media names). `phone.batch` is checked per sub-call.
+ * clipboard, content providers, received media names, Wi-Fi SSIDs, and BLE device names).
+ * `phone.batch` is checked per sub-call.
  * Once an MCP stdio session reads from any of these tools, subsequent tool calls in the same
  * session are tainted (`_meta.source = 'untrusted'`) so PolicyGate requires owner approval for
  * non-Tier-0 actions.
@@ -35,6 +36,8 @@ export const UNTRUSTED_DATA_TOOLS = new Set([
   'phone.content_query',
   'phone.clipboard',
   'phone.media_list',
+  'phone.network_info',
+  'phone.ble_scan',
   'phone.nfc_last',
   'phone.audio_record',
 ]);
