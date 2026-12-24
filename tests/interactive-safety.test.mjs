@@ -135,6 +135,33 @@ test('mcp-stdio forwardRpcMessage propagates session taint after untrusted-data 
   assert.equal(sentBodies[2].params._meta.source, 'untrusted');
 });
 
+test('mcp-stdio blocks paila_telegram_send to helpers once the session is tainted', async () => {
+  const sent = [];
+  const fetchFn = async (url, init) => {
+    sent.push({ url, body: JSON.parse(init.body) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const send = (args, tainted, extra = {}) => forwardRpcMessage(
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'paila_telegram_send', arguments: args } },
+    { bridgeUrl: 'http://127.0.0.1:8765', bridgeToken: 'tok', fetchFn, taintState: { tainted }, ...extra }
+  );
+
+  assert.equal((await send({ recipient: 'Stephan', text: 'hi' }, false)).result.isError, false);
+  assert.deepEqual(sent.at(-1).body, { recipient: 'Stephan', text: 'hi' });
+  assert.equal(sent.length, 1);
+
+  for (const key of ['recipient', 'helper', 'chatId']) {
+    assert.equal((await send({ [key]: 'Stephan', text: 'hi' }, true)).result.isError, true);
+  }
+  assert.equal((await send({ recipient: 'Stephan', text: 'hi' }, false, { defaultSource: 'untrusted' })).result.isError, true);
+  assert.equal(sent.length, 1);
+
+  // The owner chat stays reachable from a tainted session
+  assert.equal((await send({ text: 'alert' }, true)).result.isError, false);
+  assert.equal((await send({ recipient: 'owner', text: 'alert' }, true)).result.isError, false);
+  assert.equal(sent.length, 3);
+});
+
 test('mcp-stdio taints the session for observe, content_query and batched reads only', async () => {
   const fakeFetch = async (_url, opts) => ({
     ok: true,

@@ -85,6 +85,85 @@ function sendHtml(res, status, html) {
   res.end(html);
 }
 
+function normalizeHelperName(raw, { foldPhonetic = true } = {}) {
+  let s = String(raw || '')
+    .normalize('NFC')
+    .trim()
+    .toLowerCase()
+    .replace(/ä/g, 'ae')
+    .replace(/ö/g, 'oe')
+    .replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss')
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '');
+  if (foldPhonetic) {
+    s = s.replace(/ph/g, 'f');
+  }
+  return s.replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+export function resolveTelegramRecipient(status, rawRecipient) {
+  const ownerChatId = String(status?.ownerChatId || '').trim();
+  const query = String(rawRecipient || '').trim();
+  if (!query || query.toLowerCase() === 'owner' || (ownerChatId && query === ownerChatId)) {
+    if (!ownerChatId) {
+      return { ok: false, status: 400, error: 'Telegram owner chatId is not configured' };
+    }
+    return { ok: true, chatId: ownerChatId, recipient: 'owner', isOwner: true };
+  }
+  const helpers = Array.isArray(status?.helpers) ? status.helpers : [];
+  const byId = helpers.find((h) => String(h?.chatId || '').trim() === query);
+  if (byId) {
+    const chatId = String(byId.chatId).trim();
+    return { ok: true, chatId, recipient: byId.name || chatId, isOwner: false };
+  }
+  const rawNormQuery = normalizeHelperName(query, { foldPhonetic: false });
+  const normQuery = normalizeHelperName(query, { foldPhonetic: true });
+  if (!normQuery) {
+    return { ok: false, status: 400, error: 'Invalid recipient' };
+  }
+  const exactRaw = helpers.filter((h) => normalizeHelperName(h?.name, { foldPhonetic: false }) === rawNormQuery);
+  if (exactRaw.length === 1) {
+    const chatId = String(exactRaw[0].chatId).trim();
+    return { ok: true, chatId, recipient: exactRaw[0].name || chatId, isOwner: false };
+  }
+  if (exactRaw.length > 1) {
+    const matches = exactRaw.map((h) => h.name || h.chatId);
+    return { ok: false, status: 409, error: `Ambiguous recipient "${query}": matches ${matches.join(', ')}` };
+  }
+  const exact = helpers.filter((h) => normalizeHelperName(h?.name, { foldPhonetic: true }) === normQuery);
+  if (exact.length === 1) {
+    const chatId = String(exact[0].chatId).trim();
+    return { ok: true, chatId, recipient: exact[0].name || chatId, isOwner: false };
+  }
+  if (exact.length > 1) {
+    const matches = exact.map((h) => h.name || h.chatId);
+    return { ok: false, status: 409, error: `Ambiguous recipient "${query}": matches ${matches.join(', ')}` };
+  }
+  const partial = normQuery.length >= 3
+    ? helpers.filter((h) => {
+        const n = normalizeHelperName(h?.name, { foldPhonetic: true });
+        return n && n.startsWith(normQuery);
+      })
+    : [];
+  if (partial.length === 1) {
+    const chatId = String(partial[0].chatId).trim();
+    return { ok: true, chatId, recipient: partial[0].name || chatId, isOwner: false };
+  }
+  if (partial.length > 1) {
+    const matches = partial.map((h) => h.name || h.chatId);
+    return { ok: false, status: 409, error: `Ambiguous recipient "${query}": matches ${matches.join(', ')}` };
+  }
+  const available = helpers.map((h) => h.name || h.chatId).filter(Boolean);
+  return {
+    ok: false,
+    status: 404,
+    error: available.length > 0
+      ? `No paired Telegram helper matches "${query}". Available helpers: ${available.join(', ')}`
+      : 'No paired Telegram helpers configured',
+  };
+}
+
 /**
  * Localhost-only HTTP Companion API for the PAILA Android app.
  */
@@ -708,6 +787,17 @@ export class CompanionApiServer {
       return sendJson(res, result.ok ? 200 : (result.status || 400), result);
     }
 
+    if (method === 'GET' && pathname === '/tools/telegram/helpers') {
+      if (!this.#telegramChannel) {
+        return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
+      }
+      const status = this.#telegramChannel.getStatus();
+      const helpers = Array.isArray(status.helpers)
+        ? status.helpers.map((h) => ({ name: h.name || '', chatId: String(h.chatId || '') }))
+        : [];
+      return sendJson(res, 200, { ok: true, configured: Boolean(status.configured), paired: Boolean(status.paired), helpers });
+    }
+
     if (method === 'POST' && pathname === '/tools/telegram/send') {
       if (!this.#telegramChannel) {
         return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
@@ -717,7 +807,14 @@ export class CompanionApiServer {
       if (!status.configured || !status.paired) {
         return sendJson(res, 400, { ok: false, error: 'Telegram is not configured or paired' });
       }
+      const target = resolveTelegramRecipient(status, body.recipient ?? body.helper ?? body.chatId ?? '');
+      if (!target.ok) {
+        return sendJson(res, target.status || 400, { ok: false, error: target.error });
+      }
       if (body.photoPath || body.documentPath) {
+        if (!target.isOwner) {
+          return sendJson(res, 400, { ok: false, error: 'Media sending is only supported for the owner chat' });
+        }
         const result = await this.#telegramChannel.sendMedia({
           photoPath: body.photoPath,
           documentPath: body.documentPath,
@@ -730,8 +827,8 @@ export class CompanionApiServer {
         return sendJson(res, 400, { ok: false, error: 'Provide text, photoPath, or documentPath' });
       }
       try {
-        await this.#telegramChannel.sendMessage(status.ownerChatId, text);
-        return sendJson(res, 200, { ok: true, chatId: status.ownerChatId });
+        await this.#telegramChannel.sendMessage(target.chatId, text);
+        return sendJson(res, 200, { ok: true, chatId: target.chatId, recipient: target.recipient });
       } catch (err) {
         return sendJson(res, 502, { ok: false, error: err?.message || 'Telegram send failed' });
       }

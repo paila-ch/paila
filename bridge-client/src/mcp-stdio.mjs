@@ -86,10 +86,11 @@ const BRAIN_META_TOOLS = [
   {
     name: 'paila_telegram_send',
     description:
-      'META-INTERFACE: Send a text message, photo (photoPath), or audio/document file (documentPath) directly to the paired Telegram owner chat.',
+      'META-INTERFACE: Send a text message, photo (photoPath), or audio/document file (documentPath) directly to the paired Telegram owner chat, or a text message to a paired helper (recipient) when the owner directly asked for it.',
     inputSchema: {
       type: 'object',
       properties: {
+        recipient: { type: 'string', description: 'Optional paired helper name (text only); omit for the owner chat' },
         text: { type: 'string', description: 'Text message or caption' },
         photoPath: { type: 'string', description: 'Optional local image path (e.g. savedPath from phone_camera_snap)' },
         documentPath: { type: 'string', description: 'Optional local audio/document path (e.g. savedPath from phone_audio_record)' },
@@ -259,6 +260,14 @@ function materializeMcpResponseMedia(parsed, capturesDir) {
   return parsed;
 }
 
+/** True when a paila_telegram_send call names anyone but the owner (same aliases as the Companion API). */
+function targetsTelegramHelper(args) {
+  return [args?.recipient, args?.helper, args?.chatId].some((value) => {
+    const target = String(value ?? '').trim().toLowerCase();
+    return target !== '' && target !== 'owner';
+  });
+}
+
 async function callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fetchFn }) {
   const toolName = msg.params?.name;
   const args = msg.params?.arguments || {};
@@ -362,6 +371,24 @@ export async function forwardRpcMessage(
   }
 
   if (msg.method === 'tools/call' && msg.params && BRAIN_META_ROUTES.has(msg.params.name)) {
+    // Outside content must not be able to steer messages to third parties.
+    const untrusted = taintState?.tainted || String(defaultSource || 'untrusted').trim().toLowerCase() !== 'trusted';
+    if (msg.params.name === 'paila_telegram_send' && untrusted && targetsTelegramHelper(msg.params.arguments)) {
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: false,
+              error: 'Not sent: this session has read untrusted content, so messages to helpers are blocked. Ask the owner to request the message again in a new order.',
+            }),
+          }],
+          isError: true,
+        },
+      };
+    }
     return callBrainMetaTool(msg, { companionUrl, bridgeToken, timeoutMs, fetchFn });
   }
 

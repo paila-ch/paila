@@ -20,7 +20,7 @@ Enforced in native Kotlin code, never in prompts:
 
 **Trust source:** `_meta.source` must be exactly `"trusted"` for a Tier 1 call to run without approval; a missing or blank source counts as `"untrusted"`. `phone.batch` passes its caller's source on to every sub-call (never its approval token).
 
-**Session taint (`bridge-client/src/mcp-stdio.mjs`):** calls start as `trusted` (set `PAILA_MCP_SOURCE=untrusted` to start untrusted). After a tool that returns outside content (screen, notifications, SMS, camera, audio, NFC, clipboard, content providers, media list, `phone.observe`, or a `phone.batch` containing one of them) every later call in that process is sent as `untrusted`.
+**Session taint (`bridge-client/src/mcp-stdio.mjs`):** calls start as `trusted` (set `PAILA_MCP_SOURCE=untrusted` to start untrusted). After a tool that returns outside content (screen, notifications, SMS, camera, audio, NFC, clipboard, content providers, media list, `phone.observe`, or a `phone.batch` containing one of them) every later call in that process is sent as `untrusted`. `paila_telegram_send` with a `recipient` other than the owner is refused in such a session; messages to the owner chat still work.
 
 ## Registered Tools
 1. `phone.device_status` (T0) — Battery %, voltage (`batteryVoltageMv`), current (`batteryCurrentUa`), charging state/source, temp, charge-cap alert (`>=80%`), thermal, network, ambient light, proximity, `modeHint` (`pocket` | `docked`).

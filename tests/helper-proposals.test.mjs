@@ -8,6 +8,7 @@ import { loadConfig } from '../brain/src/config.mjs';
 import { ProposalStore, MAX_PENDING_PER_HELPER } from '../brain/src/proposal-store.mjs';
 import { detectDeviceLocale, draftHelperProposal, formatProposalPrompt } from '../brain/src/proposal-drafter.mjs';
 import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
+import { CompanionApiServer, resolveTelegramRecipient } from '../brain/src/companion-api.mjs';
 import { createBrainRuntime } from '../brain/src/index.mjs';
 
 function makeTmpDir() {
@@ -688,4 +689,254 @@ test('draftHelperProposal prompt forbids confusing times like 17:00 with phone n
   assert.match(dePrompt, /Telefonnummern/);
   assert.match(enPrompt, /17:00/);
   assert.match(enPrompt, /phone number/i);
+});
+
+test('resolveTelegramRecipient matches owner, aliases, phonetic names safely, and rejects ambiguous/short/reverse prefixes', () => {
+  const status = {
+    ownerChatId: '9006756554',
+    helpers: [
+      { chatId: '8313704122', name: 'Stephan' },
+      { chatId: '111222333', name: 'Evelyne' },
+      { chatId: '444555666', name: 'An' },
+      { chatId: '777888999', name: 'owner' },
+    ],
+  };
+  assert.deepEqual(resolveTelegramRecipient(status, ''), { ok: true, chatId: '9006756554', recipient: 'owner', isOwner: true });
+  assert.deepEqual(resolveTelegramRecipient(status, 'owner'), { ok: true, chatId: '9006756554', recipient: 'owner', isOwner: true });
+  assert.deepEqual(resolveTelegramRecipient(status, '9006756554'), { ok: true, chatId: '9006756554', recipient: 'owner', isOwner: true });
+  assert.deepEqual(resolveTelegramRecipient(status, 'Stefan'), { ok: true, chatId: '8313704122', recipient: 'Stephan', isOwner: false });
+  assert.deepEqual(resolveTelegramRecipient(status, 'Stephan'), { ok: true, chatId: '8313704122', recipient: 'Stephan', isOwner: false });
+  assert.deepEqual(resolveTelegramRecipient(status, 'Ste'), { ok: true, chatId: '8313704122', recipient: 'Stephan', isOwner: false });
+  assert.deepEqual(resolveTelegramRecipient(status, '8313704122'), { ok: true, chatId: '8313704122', recipient: 'Stephan', isOwner: false });
+  // Helper named "owner" resolved by chatId must not be treated as the owner chat
+  assert.deepEqual(resolveTelegramRecipient(status, '777888999'), { ok: true, chatId: '777888999', recipient: 'owner', isOwner: false });
+
+  // Reverse prefix ("Anna" vs helper "An") and short prefix ("St" vs "Stephan") must not misroute
+  assert.equal(resolveTelegramRecipient(status, 'Anna').status, 404);
+  assert.equal(resolveTelegramRecipient(status, 'St').status, 404);
+  assert.equal(resolveTelegramRecipient(status, 'Nobody').status, 404);
+  assert.equal(resolveTelegramRecipient(status, '!!!').status, 400);
+
+  // Missing ownerChatId returns 400 rather than ok:true with empty chatId
+  const noOwner = resolveTelegramRecipient({ ownerChatId: '', helpers: [] }, '');
+  assert.equal(noOwner.ok, false);
+  assert.equal(noOwner.status, 400);
+
+  // Exact non-phonetic name wins over phonetic twin; ambiguous prefix returns 409
+  const twins = {
+    ownerChatId: '9006756554',
+    helpers: [
+      { chatId: '1001', name: 'Sophia' },
+      { chatId: '1002', name: 'Sofia' },
+    ],
+  };
+  assert.deepEqual(resolveTelegramRecipient(twins, 'Sophia'), { ok: true, chatId: '1001', recipient: 'Sophia', isOwner: false });
+  assert.deepEqual(resolveTelegramRecipient(twins, 'Sofia'), { ok: true, chatId: '1002', recipient: 'Sofia', isOwner: false });
+  assert.equal(resolveTelegramRecipient(twins, 'Sof').status, 409);
+  assert.equal(resolveTelegramRecipient(twins, 'Sofie').status, 404);
+
+  // Accented and non-Latin names stay addressable
+  const intl = {
+    ownerChatId: '9006756554',
+    helpers: [{ chatId: '2001', name: 'René' }, { chatId: '2002', name: 'Мария' }, { chatId: '2003', name: 'Jürg' }],
+  };
+  assert.equal(resolveTelegramRecipient(intl, 'Rene').chatId, '2001');
+  assert.equal(resolveTelegramRecipient(intl, 'Мария').chatId, '2002');
+  assert.equal(resolveTelegramRecipient(intl, 'Ju\u0308rg').chatId, '2003');
+});
+
+test('CompanionApiServer /tools/telegram/helpers and /tools/telegram/send route owner and helper messages safely', async (t) => {
+  const sent = [];
+  const mediaSent = [];
+  const tg = {
+    getStatus: () => ({
+      configured: true,
+      paired: true,
+      ownerChatId: '9006756554',
+      helpers: [
+        { chatId: '8313704122', name: 'Stephan' },
+        { chatId: '555666777', name: 'Stefan Alt' },
+        { chatId: '777888999', name: 'owner' },
+      ],
+    }),
+    sendMessage: async (chatId, text) => {
+      sent.push({ chatId, text });
+    },
+    sendMedia: async (opts) => {
+      mediaSent.push(opts);
+      return { ok: true, messageId: 1 };
+    },
+  };
+  const api = new CompanionApiServer({
+    host: '127.0.0.1',
+    port: 0,
+    bridgeToken: 'helper-send-tok',
+    telegramChannel: tg,
+  });
+  const { url } = await api.start();
+  t.after(() => api.stop());
+
+  const headers = { Authorization: 'Bearer helper-send-tok', 'Content-Type': 'application/json' };
+  const listRes = await (await fetch(`${url}/tools/telegram/helpers`, { headers })).json();
+  assert.equal(listRes.ok, true);
+  assert.deepEqual(listRes.helpers, [
+    { name: 'Stephan', chatId: '8313704122' },
+    { name: 'Stefan Alt', chatId: '555666777' },
+    { name: 'owner', chatId: '777888999' },
+  ]);
+
+  // Default recipient omitted -> owner chat
+  const ownerDefault = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ text: 'Hello owner' }),
+  })).json();
+  assert.equal(ownerDefault.ok, true);
+  assert.equal(ownerDefault.chatId, '9006756554');
+  assert.equal(ownerDefault.recipient, 'owner');
+
+  // Explicit owner chatId works for both text and media
+  const ownerById = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ chatId: '9006756554', text: 'Owner by id' }),
+  })).json();
+  assert.equal(ownerById.ok, true);
+  assert.equal(ownerById.chatId, '9006756554');
+
+  const ownerMedia = await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ chatId: '9006756554', photoPath: '/tmp/test.jpg' }),
+  });
+  assert.equal(ownerMedia.status, 200);
+  assert.equal(mediaSent.length, 1);
+
+  // Phonetic match via recipient
+  const sendRes = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ recipient: 'Stefan', text: 'Hast du heute um 16:30 Zeit?' }),
+  })).json();
+  assert.equal(sendRes.ok, true);
+  assert.equal(sendRes.chatId, '8313704122');
+  assert.equal(sendRes.recipient, 'Stephan');
+
+  // helper and chatId aliases for paired helper
+  const viaHelper = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ helper: 'Evelyne_missing', text: 'Nope' }),
+  }));
+  assert.equal(viaHelper.status, 404);
+
+  const viaHelperOk = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ helper: 'Stephan', text: 'Via helper alias' }),
+  })).json();
+  assert.equal(viaHelperOk.ok, true);
+  assert.equal(viaHelperOk.chatId, '8313704122');
+
+  const viaChatId = await (await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ chatId: '555666777', text: 'Via chatId alias' }),
+  })).json();
+  assert.equal(viaChatId.ok, true);
+  assert.equal(viaChatId.chatId, '555666777');
+
+  // Ambiguous phonetic prefix returns 409
+  const ambigRes = await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ recipient: 'Stef', text: 'Hi' }),
+  });
+  assert.equal(ambigRes.status, 409);
+
+  // Media to helper (including a helper literally named "owner" addressed by chatId) returns 400
+  const helperMedia = await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ recipient: 'Stephan', photoPath: '/tmp/test.jpg' }),
+  });
+  assert.equal(helperMedia.status, 400);
+
+  const spoofOwnerMedia = await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ chatId: '777888999', photoPath: '/tmp/test.jpg' }),
+  });
+  assert.equal(spoofOwnerMedia.status, 400);
+  assert.equal(mediaSent.length, 1);
+
+  assert.deepEqual(sent, [
+    { chatId: '9006756554', text: 'Hello owner' },
+    { chatId: '9006756554', text: 'Owner by id' },
+    { chatId: '8313704122', text: 'Hast du heute um 16:30 Zeit?' },
+    { chatId: '8313704122', text: 'Via helper alias' },
+    { chatId: '555666777', text: 'Via chatId alias' },
+  ]);
+
+  const badRes = await fetch(`${url}/tools/telegram/send`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ recipient: 'UnknownPerson', text: 'Hi' }),
+  });
+  assert.equal(badRes.status, 404);
+});
+
+test('createBrainRuntime injects paired-helper context via paila_telegram_send only on direct owner sources', async () => {
+  const dir = makeTmpDir();
+  const seenPrompts = [];
+  const cfg = loadConfig({
+    env: {
+      PAILA_STATE_DIR: dir,
+      PAILA_BRIDGE_TOKEN: 'ctx-tok',
+      PAILA_TELEGRAM_BOT_TOKEN: '123:tok',
+      PAILA_TELEGRAM_OWNER_CHAT_ID: '10001',
+      PAILA_TELEGRAM_HELPERS: '20002:Stephan',
+      PAILA_RUNNER: 'http',
+    },
+  });
+  cfg.companionApi.port = 0;
+
+  const rt = createBrainRuntime(cfg, {
+    httpRunner: {
+      isConfigured: () => true,
+      getStatus: () => ({ configured: true, provider: 'gemini', model: 'test' }),
+      async checkAvailable() { return { installed: true, loggedIn: true }; },
+      async runPrompt(prompt) {
+        seenPrompts.push(prompt);
+        return { ok: true, text: 'ok', summary: 'ok' };
+      },
+    },
+  });
+
+  try {
+    // Direct owner source is pointed at the taint-tracked MCP tool, never at the raw HTTP endpoint or token
+    const appOrder = rt.orderStore.createOrder({ prompt: 'Ask Stephan', source: 'app' });
+    await rt.executeOrder(appOrder);
+    assert.match(seenPrompts[0], /Stephan/);
+    assert.match(seenPrompts[0], /paila_telegram_send/);
+    assert.doesNotMatch(seenPrompts[0], /PAILA_BRIDGE_TOKEN|\/tools\/telegram\/send/);
+
+    // Indirect sources (email, proposal) must NOT receive helper messaging instructions
+    const emailOrder = rt.orderStore.createOrder({ prompt: 'Email body', source: 'email' });
+    await rt.executeOrder(emailOrder);
+    assert.doesNotMatch(seenPrompts[1], /paila_telegram_send/);
+
+    const propOrder = rt.orderStore.createOrder({ prompt: 'Proposal body', source: 'proposal' });
+    await rt.executeOrder(propOrder);
+    assert.doesNotMatch(seenPrompts[2], /paila_telegram_send/);
+
+    // Unpaired / unconfigured or no helpers -> no injection
+    rt.telegramChannel.configure({ helpers: [] });
+    const noHelperOrder = rt.orderStore.createOrder({ prompt: 'Hi', source: 'app' });
+    await rt.executeOrder(noHelperOrder);
+    assert.doesNotMatch(seenPrompts[3], /paila_telegram_send/);
+  } finally {
+    await rt.companionApi.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
