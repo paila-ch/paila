@@ -829,6 +829,7 @@ export function createBrainRuntime(
     companionApi,
     executeOrder,
     replyOrder,
+    isBusy: () => isOrderBusy() || liveVoiceProxy.getStatus().activeSessions > 0,
     abortInFlightOrder: () => (inFlightOrderId ? cancelOrder(inFlightOrderId) : false),
   };
 }
@@ -927,7 +928,7 @@ async function main() {
     // Keep process alive while daemon timer, companion API, and telegram channel run
     const keepAlive = setInterval(() => {}, 60_000);
     let stopping = false;
-    const shutdown = async () => {
+    const shutdown = async (exitCode = 0) => {
       if (stopping) return;
       stopping = true;
       clearInterval(keepAlive);
@@ -939,10 +940,40 @@ async function main() {
       await runtime.gmailChannel.stop();
       await runtime.lanSetupServer.stop();
       await runtime.companionApi.stop();
-      process.exit(0);
+      process.exit(exitCode);
     };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', () => shutdown(0));
+    process.on('SIGTERM', () => shutdown(0));
+    // EX_TEMPFAIL (sysexits.h): brain/scripts/run-brain.sh treats exit code 75 as an intentional
+    // immediate restart (e.g. after applying an upgrade), bypassing crash rollback and backoff.
+    const RESTART_EXIT_CODE = 75;
+    const RESTART_MAX_IDLE_WAIT_MS = 15 * 60_000;
+    let restartScheduled = false;
+    const restartWhenIdle = (deadlineMs) => {
+      if (stopping) return;
+      // Staging tests + agy review take minutes, so an order or voice call may have started meanwhile.
+      if (runtime.isBusy() && Date.now() < deadlineMs) {
+        setTimeout(() => restartWhenIdle(deadlineMs), 2_000);
+        return;
+      }
+      // A stop() that never settles must not leave a half-stopped daemon behind.
+      setTimeout(() => process.exit(RESTART_EXIT_CODE), 30_000);
+      shutdown(RESTART_EXIT_CODE).catch((err) => {
+        console.error(`[paila-brain] restart shutdown failed: ${err?.message || err}`);
+        process.exit(RESTART_EXIT_CODE);
+      });
+    };
+    // Only run-brain.sh restarts us; started directly, exiting would leave PAILA down, so the
+    // DevOps report recommends a manual restart instead.
+    if (process.env.PAILA_BRAIN_SUPERVISED === '1') {
+      runtime.devopsService.setOnUpgradeApplied(async (software) => {
+        if (restartScheduled || stopping) return;
+        restartScheduled = true;
+        console.log(`[paila-brain] upgrade applied (${software.previousCommit} -> ${software.currentCommit}); restarting daemon when idle...`);
+        // Defer shutdown briefly so HTTP callers (e.g. POST /devops/upgrade) receive their report first.
+        setTimeout(() => restartWhenIdle(Date.now() + RESTART_MAX_IDLE_WAIT_MS), 250);
+      });
+    }
     const apiInfo = await runtime.companionApi.start();
     console.log(`[paila-brain] companion api listening on ${apiInfo.url}`);
     runtime.devopsService.start();

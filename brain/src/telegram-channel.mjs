@@ -577,28 +577,73 @@ export class TelegramChannel {
   }
 
   async #pollLoop(onError) {
+    let backoffMs = 2_000;
+    const maxBackoffMs = 60_000;
+    const errorLogThrottleMs = 5 * 60_000;
+    let lastErrorKey = '';
+    let lastErrorLoggedAt = 0;
+    let suppressedCount = 0;
+
     while (this.#running) {
       try {
         await this.pollOnce();
+        backoffMs = 2_000;
+        if (suppressedCount > 0 && typeof onError === 'function') {
+          try {
+            onError(new Error(`recovered after ${suppressedCount} suppressed "${lastErrorKey}" error(s)`));
+          } catch {
+            // ignore
+          }
+        }
+        lastErrorKey = '';
+        lastErrorLoggedAt = 0;
+        suppressedCount = 0;
         if (this.#running) {
           await new Promise((resolve) => setImmediate(resolve));
         }
       } catch (err) {
         if (!this.#running || err?.name === 'AbortError') break;
-        if (typeof onError === 'function') {
-          try {
-            onError(err);
-          } catch {
-            // ignore
+        const msg = err?.message || String(err);
+        const code = err?.code || err?.cause?.code || '';
+        const errKey = `${err?.name || 'Error'}${code ? `[${code}]` : ''}: ${msg}`;
+        const now = Date.now();
+        if (errKey === lastErrorKey && (now - lastErrorLoggedAt) < errorLogThrottleMs) {
+          suppressedCount += 1;
+        } else {
+          const prevKey = lastErrorKey;
+          const prevSuppressed = suppressedCount;
+          const sameKey = errKey === prevKey;
+          lastErrorKey = errKey;
+          lastErrorLoggedAt = now;
+          suppressedCount = 0;
+          if (typeof onError === 'function') {
+            try {
+              if (prevSuppressed > 0 && sameKey) {
+                onError(new Error(`${msg} (+${prevSuppressed} suppressed)`, { cause: err }));
+              } else {
+                if (prevSuppressed > 0) {
+                  try {
+                    onError(new Error(`suppressed ${prevSuppressed} repeated "${prevKey}" error(s)`));
+                  } catch {
+                    // ignore
+                  }
+                }
+                onError(err);
+              }
+            } catch {
+              // ignore
+            }
           }
         }
+        const waitMs = backoffMs;
+        backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
         await new Promise((resolve) => {
           this.#backoffResolve = resolve;
           this.#backoffTimer = setTimeout(() => {
             this.#backoffTimer = null;
             this.#backoffResolve = null;
             resolve();
-          }, 2_000);
+          }, waitMs);
           this.#backoffTimer.unref?.();
         });
       }

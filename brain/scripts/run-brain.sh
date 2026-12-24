@@ -82,6 +82,9 @@ cleanup() {
 }
 trap cleanup INT TERM
 
+# Tells Brain that exit code 75 will be answered with a restart.
+export PAILA_BRAIN_SUPERVISED=1
+
 backoff=2
 max_backoff=60
 while true; do
@@ -93,6 +96,12 @@ while true; do
   child_pid=""
   if [ "$rc" -eq 0 ]; then
     exit 0
+  fi
+  if [ "$rc" -eq 75 ]; then
+    # EX_TEMPFAIL: intentional restart (e.g. after applying an upgrade); skip crash rollback and backoff.
+    echo "[paila-brain] restart requested (exit 75); restarting immediately..." >&2
+    backoff=2
+    continue
   fi
   # A/B slot crash-loop rollback: if Brain crashes within 15s of starting on a freshly installed,
   # not-yet-verified upgrade (HEAD == lastInstalledCommit, pendingVerification), roll back to previousCommit.

@@ -524,6 +524,62 @@ test('run-brain.sh --daemon rolls back to previousCommit after immediate startup
   assert.ok(stateAfter.lastReviewedAtMs > 0);
 });
 
+test('run-brain.sh --daemon treats exit 75 as an intentional restart without rollback or backoff', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-runbrain-restart-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const repoDir = path.join(root, 'repo');
+  const stateDir = path.join(root, 'state');
+  const runsFile = path.join(root, 'runs.log');
+  fs.mkdirSync(path.join(repoDir, 'brain', 'scripts'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'brain', 'src'), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.copyFileSync(path.resolve('brain/scripts/run-brain.sh'), path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'));
+
+  execFileSync('git', ['init', '-b', 'main', repoDir], { stdio: 'ignore' });
+  git(repoDir, ['config', 'user.email', 'test@paila.ch']);
+  git(repoDir, ['config', 'user.name', 'PAILA Test']);
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), 'process.exit(0);\n');
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v1']);
+  const v1Sha = git(repoDir, ['rev-parse', 'HEAD']);
+  // First run requests a restart, second run exits cleanly.
+  fs.writeFileSync(path.join(repoDir, 'brain', 'src', 'index.mjs'), `
+import fs from 'node:fs';
+const runsFile = ${JSON.stringify(runsFile)};
+const first = !fs.existsSync(runsFile);
+fs.appendFileSync(runsFile, String(process.env.PAILA_BRAIN_SUPERVISED) + '\\n');
+process.exit(first ? 75 : 0);
+`);
+  git(repoDir, ['add', '.']);
+  git(repoDir, ['commit', '-m', 'v2']);
+  const v2Sha = git(repoDir, ['rev-parse', 'HEAD']);
+
+  // A pending upgrade would be rolled back if exit 75 were mistaken for a startup crash.
+  fs.writeFileSync(path.join(stateDir, 'upgrade-state.json'), JSON.stringify({
+    previousCommit: v1Sha,
+    lastInstalledCommit: v2Sha,
+    lastDecision: 'install',
+    pendingVerification: true,
+    startupRolledBack: false,
+  }));
+
+  const { stderr } = await execFileAsync(
+    'bash',
+    [path.join(repoDir, 'brain', 'scripts', 'run-brain.sh'), '--daemon'],
+    {
+      cwd: repoDir,
+      env: { ...process.env, PAILA_HOME: root, PAILA_STATE_DIR: stateDir, PAILA_ENV_FILE: path.join(root, 'missing.env') },
+      timeout: 15_000,
+    }
+  );
+
+  assert.match(stderr, /restart requested \(exit 75\)/);
+  assert.doesNotMatch(stderr, /rolling back|exited unexpectedly/);
+  assert.equal(fs.readFileSync(runsFile, 'utf8'), '1\n1\n');
+  assert.equal(git(repoDir, ['rev-parse', 'HEAD']), v2Sha);
+});
+
 test('run-brain.sh --daemon does not roll back when HEAD is not the pending installed commit', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-runbrain-norollback-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

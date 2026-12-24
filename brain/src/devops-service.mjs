@@ -9,7 +9,7 @@ import { PailaUpgradeManager } from './upgrade-manager.mjs';
 const execFileAsync = promisify(nodeExecFile);
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
-const MAX_LOG_BYTES = 5 * 1024 * 1024;
+const MAX_LOG_BYTES = 1024 * 1024;
 const KEEP_LOG_BYTES = 512 * 1024;
 const MAX_ARTIFACT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ARTIFACT_DIR_BYTES = 100 * 1024 * 1024;
@@ -69,6 +69,7 @@ export class PailaDevOpsService {
   #nowFn;
   #uptimeFn;
   #modeCfg;
+  #onUpgradeApplied;
 
   constructor({
     stateDir,
@@ -94,6 +95,7 @@ export class PailaDevOpsService {
     nowFn = () => Date.now(),
     uptimeFn = () => os.uptime(),
     modeConfig = {},
+    onUpgradeApplied = null,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -114,10 +116,11 @@ export class PailaDevOpsService {
     this.#modeCfg = {
       batteryLowPct: Number.isFinite(modeConfig?.batteryLowPct) ? modeConfig.batteryLowPct : 20,
       batteryLowMv: Number.isFinite(modeConfig?.batteryLowMv) ? modeConfig.batteryLowMv : 3700,
-      batteryHighMv: Number.isFinite(modeConfig?.batteryHighMv) ? modeConfig.batteryHighMv : 4250,
-      batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4380,
+      batteryHighMv: Number.isFinite(modeConfig?.batteryHighMv) ? modeConfig.batteryHighMv : 4380,
+      batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4480,
       batteryTempAlertC: Number.isFinite(modeConfig?.batteryTempAlertC) ? modeConfig.batteryTempAlertC : 41,
     };
+    this.#onUpgradeApplied = typeof onUpgradeApplied === 'function' ? onUpgradeApplied : null;
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
     this.#googleAccount = googleAccount;
@@ -150,6 +153,10 @@ export class PailaDevOpsService {
       upgradeState: this.#upgradeManager.getState(),
       lastReport: this.#lastReport,
     };
+  }
+
+  setOnUpgradeApplied(fn) {
+    this.#onUpgradeApplied = typeof fn === 'function' ? fn : null;
   }
 
   start() {
@@ -321,6 +328,10 @@ export class PailaDevOpsService {
         );
       }
 
+      if (software.updated && !this.#onUpgradeApplied && !bmsReboot.triggered) {
+        recommendations.push('Restart Brain daemon to activate the applied upgrade');
+      }
+
       const report = {
         ok: warnings.length === 0,
         startedAt,
@@ -355,6 +366,17 @@ export class PailaDevOpsService {
       writeJsonAtomic(this.#reportFile, report);
       if (bmsReboot.triggered) {
         await this.#executeBmsReboot(uptimeSec);
+      } else if (software.updated && this.#onUpgradeApplied) {
+        try {
+          await this.#onUpgradeApplied(software);
+        } catch (err) {
+          const msg = err?.message || String(err);
+          console.error(`[paila-devops] onUpgradeApplied callback failed: ${msg}`);
+          warnings.push(`Upgrade applied (${software.currentCommit}), but restart callback failed: ${msg}`);
+          report.ok = false;
+          this.#lastReport = report;
+          writeJsonAtomic(this.#reportFile, report);
+        }
       }
       return report;
     } finally {

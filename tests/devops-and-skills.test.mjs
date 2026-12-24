@@ -10,7 +10,9 @@ import { PailaSkillManager, PAILA_SKILL_CATALOG } from '../brain/src/skill-manag
 import { OrderStore } from '../brain/src/order-store.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
 import { createBrainRuntime } from '../brain/src/index.mjs';
-import { loadConfig } from '../brain/src/config.mjs';
+import { loadConfig, DEFAULT_CONFIG } from '../brain/src/config.mjs';
+import { ModeController } from '../brain/src/mode-controller.mjs';
+import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -121,8 +123,8 @@ test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals M
     assert.equal(bmsDrift.batteryVoltageMv, 3620);
     assert.equal(bmsDrift.batteryTempC, 41.5);
 
-    const highVolt = await runStatusCheck({ batteryPct: 90, batteryVoltageMv: 4400, batteryTempC: 30, charging: true });
-    assert.ok(highVolt.warnings.some((w) => w.includes('High battery voltage (4400 mV, charging)')));
+    const highVolt = await runStatusCheck({ batteryPct: 90, batteryVoltageMv: 4500, batteryTempC: 30, charging: true });
+    assert.ok(highVolt.warnings.some((w) => w.includes('High battery voltage (4500 mV, charging)')));
 
     const overridden = await runStatusCheck(
       { batteryPct: 80, batteryVoltageMv: 4280, batteryTempC: 42, charging: false },
@@ -511,4 +513,131 @@ test('CompanionApiServer exposes /devops/status upgradeState and routes /devops/
   assert.equal(noForceRes.ok, true);
   assert.equal(seenCalls[2].force, false);
   assert.equal(verifiedCalls, 3);
+});
+
+test('PailaDevOpsService and ModeController use LiHV-safe default voltage thresholds and surface onUpgradeApplied outcomes', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-devops-lihv-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const stateDir = path.join(tmpRoot, 'state');
+
+  assert.equal(DEFAULT_CONFIG.mode.batteryHighMv, 4380);
+  assert.equal(DEFAULT_CONFIG.mode.batteryOverMaxMv, 4480);
+
+  // ModeController default LiHV boundaries
+  const mc = new ModeController();
+  const t0 = 1_700_000_000_000;
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4380, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4381, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'medium'), true);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4480, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4481, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'high'), true);
+
+  const makeDevops = ({ batteryVoltageMv, charging, updated = false, onUpgradeApplied = null }) => new PailaDevOpsService({
+    stateDir,
+    pailaHome: tmpRoot,
+    mcpConfigPath: path.join(tmpRoot, 'mcp.json'),
+    onUpgradeApplied,
+    bridgeClient: {
+      health: async () => ({ ok: true }),
+      callTool: async () => ({
+        ok: true,
+        data: { batteryPct: 91, batteryVoltageMv, batteryTempC: 21.2, charging },
+      }),
+    },
+    upgradeManager: {
+      getState: () => ({ channel: 'main', pendingVerification: false }),
+      markCurrentVerified: () => {},
+      checkAndUpgrade: async () => ({
+        channel: 'main',
+        currentCommit: 'abcdef1',
+        previousCommit: '1234567',
+        behind: 0,
+        updated,
+        rolledBack: false,
+        decision: updated ? 'install' : 'none',
+        risk: updated ? 'low' : '',
+        reason: updated ? 'ok' : '',
+      }),
+    },
+  });
+
+  // PailaDevOpsService default LiHV boundaries
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4310, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4380, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  assert.ok((await makeDevops({ batteryVoltageMv: 4381, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4381 mV, unplugged)')));
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4480, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  assert.ok((await makeDevops({ batteryVoltageMv: 4481, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4481 mV, charging)')));
+
+  // Successful onUpgradeApplied callback
+  let upgradedSoftware = null;
+  const devops = makeDevops({ batteryVoltageMv: 4310, charging: false, updated: true });
+  devops.setOnUpgradeApplied(async (sw) => { upgradedSoftware = sw; });
+  const report = await devops.runCheck({ applyUpdates: true, pruneArtifacts: false });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.warnings, []);
+  assert.equal(upgradedSoftware?.currentCommit, 'abcdef1');
+
+  // Missing callback emits recommendation
+  const noCbReport = await makeDevops({ batteryVoltageMv: 4310, charging: false, updated: true }).runCheck({ applyUpdates: true, pruneArtifacts: false });
+  assert.ok(noCbReport.recommendations.some((r) => r.includes('Restart Brain daemon')));
+
+  // Failing callback is surfaced in report warnings and persisted report
+  const failingReport = await makeDevops({
+    batteryVoltageMv: 4310,
+    charging: false,
+    updated: true,
+    onUpgradeApplied: async () => { throw new Error('restart boom'); },
+  }).runCheck({ applyUpdates: true, pruneArtifacts: false });
+  assert.equal(failingReport.ok, false);
+  assert.ok(failingReport.warnings.some((w) => w.includes('restart callback failed: restart boom')));
+  const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, 'devops-report.json'), 'utf8'));
+  assert.equal(persisted.ok, false);
+  assert.ok(persisted.warnings.some((w) => w.includes('restart boom')));
+});
+
+test('TelegramChannel #pollLoop separates distinct error keys, preserves original Error, and attributes suppressed counts to the prior key', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-tg-throttle-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const errReset = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
+  const errDns = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
+  const sequence = [errReset, errReset, errReset, errDns, 'ok'];
+  let idx = 0;
+
+  const tg = new TelegramChannel({
+    botToken: '123456:TEST_TOKEN',
+    ownerChatId: '42',
+    stateDir: tmpRoot,
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: [] }) }),
+  });
+
+  let stopResolve;
+  const done = new Promise((r) => { stopResolve = r; });
+  tg.pollOnce = async () => {
+    const next = sequence[idx++];
+    if (next === 'ok' || next === undefined) {
+      stopResolve();
+      return [];
+    }
+    throw next;
+  };
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const logged = [];
+  tg.start({ onError: (err) => logged.push(err) });
+
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(65_000);
+  }
+  await done;
+  await tg.stop();
+  t.mock.timers.reset();
+
+  // Expect: (1) original errReset, (2) summary for 2 suppressed ECONNRESET errors, (3) original errDns untouched
+  assert.equal(logged.length, 3);
+  assert.equal(logged[0], errReset);
+  assert.match(logged[1].message, /suppressed 2 repeated.*ECONNRESET/);
+  assert.equal(logged[2], errDns);
+  assert.equal(logged[2].message, 'fetch failed');
 });
