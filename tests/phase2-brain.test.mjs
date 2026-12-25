@@ -325,12 +325,23 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
     const mc = new ModeController({ batteryLowPct: 20, batteryLowMv: 3700, batteryHighMv: 4250, batteryOverMaxMv: 4380 });
     const t0 = 1_700_000_000_000;
 
-    // Drifted fuel gauge claims 52%, but voltage is below 3700 mV unplugged
-    const driftLow = mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });
+    // Transient single-sample load sag (aging cell) does not immediately flap into low_power
+    const sag1 = mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3685, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });
+    assert.equal(sag1.mode, 'pocket');
+    const sagRecovered = mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3890, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 60_000 });
+    assert.equal(sagRecovered.mode, 'pocket');
+
+    // Sustained low voltage (3 consecutive samples) detects BMS drift and stays in low_power until hysteresis (+50 mV) clears
+    assert.equal(mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 120_000 }).mode, 'pocket');
+    assert.equal(mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 180_000 }).mode, 'pocket');
+    const driftLow = mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3620, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 240_000 });
     assert.equal(driftLow.mode, 'low_power');
     assert.equal(driftLow.reason, 'battery_conservation');
     const lowAlert = driftLow.alerts.find((a) => a.code === 'battery_low');
     assert.ok(lowAlert && /BMS drift/.test(lowAlert.message));
+    // Hysteresis keeps low_power active at 3720 mV (< 3750 mV) and clears at 3750 mV
+    assert.equal(mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3720, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 300_000 }).mode, 'low_power');
+    assert.equal(mc.evaluate({ batteryPct: 52, batteryVoltageMv: 3750, charging: false, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 + 360_000 }).mode, 'pocket');
 
     // Charging above 4250 mV is tolerated during the 60-min CV grace window
     const hvStart = mc.evaluate({ batteryPct: 80, batteryVoltageMv: 4300, charging: true, thermalStatus: 0, networkType: 'wifi' }, { nowMs: t0 });

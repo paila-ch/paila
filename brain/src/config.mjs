@@ -13,6 +13,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     chargeCapAlertPct: 80,
     batteryLowPct: 20,
     batteryLowMv: 3700,
+    batteryLowMvSamples: 3,
+    batteryLowMvHysteresis: 50,
     batteryHighMv: 4380,
     batteryOverMaxMv: 4480,
     batteryHighChargingGraceMs: 60 * 60_000,
@@ -233,6 +235,16 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         env.PAILA_BATTERY_LOW_MV ?? fileCfg.mode?.batteryLowMv,
         DEFAULT_CONFIG.mode.batteryLowMv,
         { min: 3000, max: 4000 }
+      ),
+      batteryLowMvSamples: toPositiveInt(
+        env.PAILA_BATTERY_LOW_MV_SAMPLES ?? fileCfg.mode?.batteryLowMvSamples,
+        DEFAULT_CONFIG.mode.batteryLowMvSamples,
+        { min: 1, max: 10 }
+      ),
+      batteryLowMvHysteresis: toPositiveInt(
+        env.PAILA_BATTERY_LOW_MV_HYSTERESIS ?? fileCfg.mode?.batteryLowMvHysteresis,
+        DEFAULT_CONFIG.mode.batteryLowMvHysteresis,
+        { min: 0, max: 300 }
       ),
       batteryHighMv: toPositiveInt(
         env.PAILA_BATTERY_HIGH_MV ?? fileCfg.mode?.batteryHighMv,

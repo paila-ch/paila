@@ -996,6 +996,7 @@ async function main() {
     if (runtime.telegramChannel.getStatus().configured) {
       runtime.telegramChannel.start({
         onError: (err) => console.error(`[paila-brain] telegram error: ${err.message}`),
+        onInfo: (msg) => console.log(`[paila-brain] telegram info: ${msg}`),
       });
       console.log('[paila-brain] telegram polling started');
     }

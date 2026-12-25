@@ -8,6 +8,8 @@ export class ModeController {
   #currentMode = 'pocket';
   #lastTelemetry = null;
   #highVoltChargingSince = null;
+  #lowVoltageStreak = 0;
+  #lowVoltageActive = false;
 
   constructor(modeConfig = {}) {
     this.#cfg = {
@@ -17,6 +19,8 @@ export class ModeController {
       chargeCapAlertPct: modeConfig.chargeCapAlertPct ?? 80,
       batteryLowPct: modeConfig.batteryLowPct ?? 20,
       batteryLowMv: modeConfig.batteryLowMv ?? 3700,
+      batteryLowMvSamples: Math.max(1, Math.floor(modeConfig.batteryLowMvSamples ?? 3)),
+      batteryLowMvHysteresis: Math.max(0, Math.floor(modeConfig.batteryLowMvHysteresis ?? 50)),
       batteryHighMv: modeConfig.batteryHighMv ?? 4380,
       batteryOverMaxMv: modeConfig.batteryOverMaxMv ?? 4480,
       batteryHighChargingGraceMs: modeConfig.batteryHighChargingGraceMs ?? 60 * 60_000,
@@ -64,7 +68,24 @@ export class ModeController {
     }
 
     const lowByPct = !charging && batteryPct >= 0 && batteryPct <= this.#cfg.batteryLowPct;
-    const lowByVoltage = !charging && batteryVoltageMv !== null && batteryVoltageMv < this.#cfg.batteryLowMv;
+    if (charging || batteryVoltageMv === null) {
+      this.#lowVoltageStreak = 0;
+      this.#lowVoltageActive = false;
+    } else if (this.#lowVoltageActive) {
+      if (batteryVoltageMv >= this.#cfg.batteryLowMv + this.#cfg.batteryLowMvHysteresis) {
+        this.#lowVoltageActive = false;
+        this.#lowVoltageStreak = 0;
+      }
+    } else if (batteryVoltageMv < this.#cfg.batteryLowMv) {
+      this.#lowVoltageStreak += 1;
+      const criticalSag = batteryVoltageMv < (this.#cfg.batteryLowMv - 200);
+      if (this.#lowVoltageStreak >= this.#cfg.batteryLowMvSamples || batteryPct < 0 || lowByPct || criticalSag) {
+        this.#lowVoltageActive = true;
+      }
+    } else {
+      this.#lowVoltageStreak = 0;
+    }
+    const lowByVoltage = this.#lowVoltageActive;
     if (lowByPct || lowByVoltage) {
       const driftNote = lowByVoltage && !lowByPct && batteryPct >= 0
         ? ` (voltage ${batteryVoltageMv} mV vs reported ${batteryPct}% — possible BMS drift)`

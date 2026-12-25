@@ -1,6 +1,40 @@
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import crypto from 'node:crypto';
+
+const POLL_REQUEST_TIMEOUT_MS = 40_000;
+
+/**
+ * IPv4-explicit HTTPS GET for Telegram long-polling without pooled keepalive
+ * sockets (prevents stale mobile Wi-Fi NAT sockets and IPv6 stalls).
+ */
+function ipv4GetJson(url, { signal, timeoutMs = POLL_REQUEST_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      family: 4,
+      agent: false,
+      headers: { Connection: 'close', Accept: 'application/json' },
+      signal,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const body = Buffer.concat(chunks).toString('utf8');
+        resolve({
+          ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300,
+          status: res.statusCode ?? 0,
+          json: async () => JSON.parse(body),
+        });
+      });
+      res.on('error', reject);
+    });
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(Object.assign(new Error(`Telegram getUpdates socket timeout (${timeoutMs}ms)`), { code: 'ETIMEDOUT' }));
+    });
+    req.on('error', reject);
+  });
+}
 
 function generatePairingCode() {
   return String(crypto.randomInt(100_000, 1_000_000));
@@ -181,11 +215,11 @@ export class TelegramChannel {
     return this.#botUsername;
   }
 
-  start({ onError = null } = {}) {
+  start({ onError = null, onInfo = null } = {}) {
     if (!this.#botToken) return false;
     if (this.#running) return true;
     this.#running = true;
-    this.#loopPromise = this.#pollLoop(onError);
+    this.#loopPromise = this.#pollLoop(onError, onInfo);
     return true;
   }
 
@@ -557,7 +591,9 @@ export class TelegramChannel {
     this.#abortController = controller;
     try {
       const url = `https://api.telegram.org/bot${this.#botToken}/getUpdates?timeout=25&offset=${this.#offset}`;
-      const res = await this.#fetchFn(url, { method: 'GET', signal: controller.signal });
+      const res = this.#fetchFn === fetch
+        ? await ipv4GetJson(url, { signal: controller.signal })
+        : await this.#fetchFn(url, { method: 'GET', signal: controller.signal });
       if (!res.ok) {
         throw new Error(`Telegram getUpdates HTTP ${res.status}`);
       }
@@ -576,7 +612,7 @@ export class TelegramChannel {
     }
   }
 
-  async #pollLoop(onError) {
+  async #pollLoop(onError, onInfo) {
     let backoffMs = 2_000;
     const maxBackoffMs = 60_000;
     const errorLogThrottleMs = 5 * 60_000;
@@ -588,9 +624,9 @@ export class TelegramChannel {
       try {
         await this.pollOnce();
         backoffMs = 2_000;
-        if (suppressedCount > 0 && typeof onError === 'function') {
+        if (suppressedCount > 0 && typeof onInfo === 'function') {
           try {
-            onError(new Error(`recovered after ${suppressedCount} suppressed "${lastErrorKey}" error(s)`));
+            onInfo(`recovered after ${suppressedCount} suppressed "${lastErrorKey}" error(s)`);
           } catch {
             // ignore
           }

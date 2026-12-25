@@ -600,7 +600,7 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
 
   const errReset = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
   const errDns = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
-  const sequence = [errReset, errReset, errReset, errDns, 'ok'];
+  const sequence = [errReset, errReset, errReset, errDns, errDns, 'ok'];
   let idx = 0;
 
   const tg = new TelegramChannel({
@@ -623,9 +623,10 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
 
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const logged = [];
-  tg.start({ onError: (err) => logged.push(err) });
+  const infos = [];
+  tg.start({ onError: (err) => logged.push(err), onInfo: (msg) => infos.push(msg) });
 
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 7; i++) {
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     t.mock.timers.tick(65_000);
@@ -635,9 +636,12 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
   t.mock.timers.reset();
 
   // Expect: (1) original errReset, (2) summary for 2 suppressed ECONNRESET errors, (3) original errDns untouched
+  // And recovery after suppressed errDns goes to onInfo, not onError.
   assert.equal(logged.length, 3);
   assert.equal(logged[0], errReset);
   assert.match(logged[1].message, /suppressed 2 repeated.*ECONNRESET/);
   assert.equal(logged[2], errDns);
   assert.equal(logged[2].message, 'fetch failed');
+  assert.equal(infos.length, 1);
+  assert.match(infos[0], /recovered after 1 suppressed.*ENOTFOUND/);
 });
