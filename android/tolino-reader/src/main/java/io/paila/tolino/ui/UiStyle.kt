@@ -77,12 +77,12 @@ internal object UiStyle {
             val padV = dp(context, 10)
             setPadding(padH, padV, padH, padV)
         }
-        val fontBtnWidth = dp(context, 92)
+        val fontBtnWidth = dp(context, 104)
         val gap = dp(context, 10)
-        val smallerBtn = plainButton(context, "A-", textSizeSp = 26f).apply {
+        val smallerBtn = plainButton(context, "A-", textSizeSp = 32f).apply {
             setOnClickListener { onFontSmaller() }
         }
-        val largerBtn = plainButton(context, "A+", textSizeSp = 26f).apply {
+        val largerBtn = plainButton(context, "A+", textSizeSp = 32f).apply {
             setOnClickListener { onFontLarger() }
         }
 

@@ -39,7 +39,7 @@ class OverviewScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val backBtn = UiStyle.plainButton(context, "← Startseite", textSizeSp = 24f).apply {
+        val backBtn = UiStyle.plainButton(context, "← Startseite", textSizeSp = 30f).apply {
             setOnClickListener { onBackHome() }
         }
         val topBar = UiStyle.topBarWithFontButtons(
@@ -84,15 +84,15 @@ class OverviewScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        prevBtn = UiStyle.plainButton(context, "←", textSizeSp = 28f).apply {
-            minWidth = UiStyle.dp(context, 92)
+        prevBtn = UiStyle.plainButton(context, "←", textSizeSp = 34f).apply {
+            minWidth = UiStyle.dp(context, 104)
             setOnClickListener { prevPage() }
         }
-        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 24f).apply {
+        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.CENTER
         }
-        nextBtn = UiStyle.plainButton(context, "→", textSizeSp = 28f).apply {
-            minWidth = UiStyle.dp(context, 92)
+        nextBtn = UiStyle.plainButton(context, "→", textSizeSp = 34f).apply {
+            minWidth = UiStyle.dp(context, 104)
             setOnClickListener { nextPage() }
         }
         footerBar.addView(prevBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))

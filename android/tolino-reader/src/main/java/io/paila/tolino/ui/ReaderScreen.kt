@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -38,9 +39,9 @@ class ReaderScreen(
     private val footerLabel: TextView
     private val readAloudBtn: LinearLayout
     private val readAloudLabel: TextView
-    private val readAloudReason: TextView
     private val speakerIcon: ImageView
     private var readAloudAvailable: Boolean = false
+    private var lastUnreachableReason: String = DEFAULT_UNREACHABLE_REASON
     private var downX = 0f
 
     val lineBreaker: LineBreaker
@@ -54,7 +55,7 @@ class ReaderScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val overviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 24f).apply {
+        val overviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 30f).apply {
             setOnClickListener { onBackOverview() }
         }
         val topBar = UiStyle.topBarWithFontButtons(
@@ -81,7 +82,7 @@ class ReaderScreen(
         }
         addView(pageView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        endOverviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 28f).apply {
+        endOverviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 32f).apply {
             visibility = View.GONE
             setOnClickListener { onBackOverview() }
         }
@@ -93,7 +94,7 @@ class ReaderScreen(
             }
         )
 
-        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 24f).apply {
+        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.CENTER
             val fPadH = UiStyle.dp(context, 12)
             val fPadV = UiStyle.dp(context, 6)
@@ -102,51 +103,34 @@ class ReaderScreen(
         addView(footerLabel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         readAloudBtn = LinearLayout(context).apply {
-            orientation = VERTICAL
+            orientation = HORIZONTAL
             gravity = Gravity.CENTER
             background = UiStyle.borderedBox(context)
-            minimumHeight = UiStyle.dp(context, 76)
+            minimumHeight = UiStyle.dp(context, 84)
             val padH = UiStyle.dp(context, 14)
             val padV = UiStyle.dp(context, 10)
             setPadding(padH, padV, padH, padV)
             setOnClickListener { onReadAloud() }
         }
-        val readAloudRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-        }
         speakerIcon = ImageView(context).apply {
             setImageResource(R.drawable.ic_speaker)
             scaleType = ImageView.ScaleType.FIT_CENTER
         }
-        val iconSize = UiStyle.dp(context, 30)
-        readAloudRow.addView(speakerIcon, LayoutParams(iconSize, iconSize))
+        val iconSize = UiStyle.dp(context, 36)
+        readAloudBtn.addView(speakerIcon, LayoutParams(iconSize, iconSize))
         readAloudLabel = TextView(context).apply {
             text = "Vorlesen"
             setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-        }
-        readAloudRow.addView(
-            readAloudLabel,
-            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = UiStyle.dp(context, 10)
-            }
-        )
-        readAloudBtn.addView(readAloudRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-
-        readAloudReason = TextView(context).apply {
-            text = ""
-            setTextColor(Color.rgb(85, 85, 85))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         readAloudBtn.addView(
-            readAloudReason,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 2)
+            readAloudLabel,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = UiStyle.dp(context, 12)
             }
         )
         addView(
@@ -157,7 +141,7 @@ class ReaderScreen(
                 setMargins(mH, UiStyle.dp(context, 4), mH, mB)
             }
         )
-        setReadAloudAvailable(false, "PAILA ist gerade nicht in der Nähe")
+        setReadAloudAvailable(false, DEFAULT_UNREACHABLE_REASON)
     }
 
     fun showPage(article: Article, page: Page, fontSizeSp: Int, pageNumber: Int, totalPages: Int) {
@@ -177,6 +161,9 @@ class ReaderScreen(
 
     fun setReadAloudAvailable(available: Boolean, reason: String? = null) {
         readAloudAvailable = available
+        if (!available && !reason.isNullOrBlank()) {
+            lastUnreachableReason = reason
+        }
         val strokeColor = if (available) Color.BLACK else Color.rgb(136, 136, 136)
         val textColor = if (available) Color.BLACK else Color.rgb(85, 85, 85)
         readAloudBtn.background = GradientDrawable().apply {
@@ -188,39 +175,41 @@ class ReaderScreen(
         readAloudLabel.setTextColor(textColor)
         speakerIcon.alpha = if (available) 1.0f else 0.45f
         if (available) {
-            readAloudReason.visibility = View.GONE
+            readAloudLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32f)
+            readAloudLabel.text = "Vorlesen"
         } else {
-            readAloudReason.text = reason ?: "PAILA ist gerade nicht in der Nähe"
-            readAloudReason.visibility = View.VISIBLE
+            readAloudLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            readAloudLabel.text = "Vorlesen · $lastUnreachableReason"
         }
     }
 
     fun showReadAloudPending() {
         cancelReadAloudReset()
+        readAloudLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
         readAloudLabel.text = if (readAloudAvailable) "Wird gestartet …" else "Suche PAILA …"
-        readAloudReason.visibility = View.GONE
     }
 
     fun showReadAloudResult(success: Boolean, reachable: Boolean, unreachableReason: String? = null) {
         cancelReadAloudReset()
         if (success) {
             setReadAloudAvailable(true)
+            readAloudLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
             readAloudLabel.text = "PAILA liest …"
             scheduleReadAloudReset(3_000L)
         } else if (reachable) {
             setReadAloudAvailable(true)
+            readAloudLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
             readAloudLabel.text = "PAILA spricht gerade"
             scheduleReadAloudReset(4_000L)
         } else {
             setReadAloudAvailable(false, unreachableReason)
-            readAloudLabel.text = "Vorlesen"
         }
     }
 
     private fun scheduleReadAloudReset(delayMs: Long) {
         val r = Runnable {
             resetReadAloudRunnable = null
-            readAloudLabel.text = "Vorlesen"
+            setReadAloudAvailable(readAloudAvailable, lastUnreachableReason)
         }
         resetReadAloudRunnable = r
         handler.postDelayed(r, delayMs)
@@ -254,5 +243,9 @@ class ReaderScreen(
     override fun onDetachedFromWindow() {
         cancelReadAloudReset()
         super.onDetachedFromWindow()
+    }
+
+    companion object {
+        private const val DEFAULT_UNREACHABLE_REASON = "PAILA nicht in der Nähe"
     }
 }

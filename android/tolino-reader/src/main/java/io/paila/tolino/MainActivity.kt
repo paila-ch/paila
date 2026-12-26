@@ -440,9 +440,9 @@ class MainActivity : Activity() {
 
     private fun unreachableReason(): String {
         return if (prefs.baseUrl.isBlank() || prefs.token.isBlank()) {
-            "PAILA ist noch nicht verbunden"
+            "PAILA nicht verbunden"
         } else {
-            "PAILA ist gerade nicht in der Nähe"
+            "PAILA nicht in der Nähe"
         }
     }
 
