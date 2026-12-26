@@ -13,6 +13,10 @@ export const PAPER_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DEFAULT_20MIN_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten';
 export const DEFAULT_20MIN_SCHWEIZ_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten/schweiz';
 export const DEFAULT_DERBUND_NEWS_XML_URL = 'https://www.derbund.ch/news.xml';
+export const DEFAULT_DERBUND_HOME_URL = 'https://www.derbund.ch/';
+
+const DERBUND_UTILITY_SLUG_RE = /(?:impressum|leserbrief|marktplatz|kreuzwortraetsel|archiv-von-tamedia|datenschutz|agb|kontakt|abo-|newsletter)/i;
+const DERBUND_HOSTS = new Set(['derbund.ch', 'www.derbund.ch']);
 
 const PAPER_PILL_RE = /^📰\s.*\bbereit$/;
 const FEED_IDS = new Set(['20min', 'derbund']);
@@ -245,6 +249,40 @@ export function parseNewsSitemapItems(xml, { source = 'derbund', limit = 12 } = 
 }
 
 /**
+ * Parses top article headlines and links from the Der Bund homepage HTML as a fallback/supplement
+ * when `news.xml` returns few items (e.g. holidays).
+ */
+export function parseDerBundHomepageItems(html, { source = 'derbund', limit = 12 } = {}) {
+  const items = [];
+  const seen = new Set();
+  const matches = String(html || '').matchAll(/<a\b[^>]*href="(\/[a-z0-9-]+-\d{12})"[^>]*>([\s\S]*?)<\/a>/gi);
+  for (const m of matches) {
+    if (items.length >= limit) break;
+    const relPath = m[1];
+    if (DERBUND_UTILITY_SLUG_RE.test(relPath)) continue;
+    const url = `https://www.derbund.ch${relPath}`;
+    if (seen.has(url)) continue;
+    const inner = m[2];
+    const headingMatch = inner.match(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]>/i);
+    const title = decodeXmlEntities(headingMatch ? headingMatch[1] : inner)
+      .replace(/\u00ad/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (title.length < 18) continue;
+    seen.add(url);
+    items.push({
+      index: items.length + 1,
+      source,
+      title: title.slice(0, 140),
+      url,
+      summary: '',
+      publishedAt: '',
+    });
+  }
+  return items;
+}
+
+/**
  * Extracts readable paragraphs from a 20min.ch article HTML page (`__NEXT_DATA__`).
  */
 export function extract20MinArticleText(html) {
@@ -284,11 +322,36 @@ export function extract20MinArticleText(html) {
 }
 
 /**
- * Extracts article text and paywall flag from a Der Bund HTML page via JSON-LD.
+ * Extracts article text and paywall flag from a Der Bund HTML page.
+ * Prefers unlocked `<p class="...lead|articleParagraph...">` elements (present for free and
+ * subscriber-authenticated fetches), falling back to JSON-LD `articleBody`/`description`.
  */
 export function extractDerBundArticleText(html) {
   const raw = String(html || '');
   const paywalled = /"isAccessibleForFree"\s*:\s*(?:false|"False")/i.test(raw);
+
+  const articleMatch = raw.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+  const scope = articleMatch ? articleMatch[1] : raw;
+  const paragraphs = [];
+  const seen = new Set();
+  let bodyParagraphCount = 0;
+  const pMatches = scope.matchAll(/<p\b[^>]*class="([^"]*\b(?:lead|articleParagraph)\b[^"]*)"[^>]*>([\s\S]*?)<\/p>/gi);
+  for (const m of pMatches) {
+    const cls = m[1] || '';
+    const text = decodeXmlEntities(m[2] || '')
+      .replace(/\u00ad/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (text.length >= 20 && !seen.has(text)) {
+      seen.add(text);
+      paragraphs.push(text);
+      if (/\barticleParagraph\b/i.test(cls)) bodyParagraphCount += 1;
+    }
+  }
+  if (bodyParagraphCount >= 1) {
+    return { text: cleanText(paragraphs.join('\n\n')), paywalled: false };
+  }
+
   const ldMatches = raw.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
   for (const m of ldMatches) {
     try {
@@ -306,7 +369,25 @@ export function extractDerBundArticleText(html) {
       // ignore invalid JSON-LD block
     }
   }
+  if (paragraphs.length > 0) {
+    return { text: cleanText(paragraphs.join('\n\n')), paywalled };
+  }
   return { text: '', paywalled };
+}
+
+function parseSetCookieHeaders(res) {
+  const raw = typeof res?.headers?.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res?.headers?.get?.('set-cookie') ? [res.headers.get('set-cookie')] : []);
+  const pairs = [];
+  for (const header of raw) {
+    const first = String(header || '').split(';')[0].trim();
+    const eq = first.indexOf('=');
+    if (eq > 0) {
+      pairs.push([first.slice(0, eq).trim(), first.slice(eq + 1).trim()]);
+    }
+  }
+  return pairs;
 }
 
 /**
@@ -322,10 +403,12 @@ export class NewspaperStore {
   #displacedPillPath;
   #extractPdfFn;
   #fetchFn;
+  #derbundRefreshToken;
+  #derbundEntitlementToken = '';
   #papers = new Map();
   #readingState = null;
 
-  constructor({ stateDir = '', extractPdfFn = defaultExtractPdfText, fetchFn = fetch } = {}) {
+  constructor({ stateDir = '', extractPdfFn = defaultExtractPdfText, fetchFn = fetch, derbundRefreshToken = '' } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
     this.#papersDir = path.join(stateDir, 'papers');
@@ -334,6 +417,7 @@ export class NewspaperStore {
     this.#displacedPillPath = path.join(stateDir, 'paper-displaced-pill.json');
     this.#extractPdfFn = extractPdfFn;
     this.#fetchFn = fetchFn;
+    this.#derbundRefreshToken = String(derbundRefreshToken || '').trim();
   }
 
   get papersDir() {
@@ -499,16 +583,39 @@ export class NewspaperStore {
 
     const maxRedirects = 5;
     let current = validateArticleUrl(rawUrl);
+    const derbundCookies = new Map();
+    if (this.#derbundRefreshToken) {
+      derbundCookies.set('refreshToken', this.#derbundRefreshToken);
+    }
+    if (this.#derbundEntitlementToken) {
+      derbundCookies.set('entitlementToken', this.#derbundEntitlementToken);
+    }
+
     let res = null;
     for (let hop = 0; hop <= maxRedirects; hop++) {
+      const hopHost = current.hostname.toLowerCase();
+      const headers = {
+        Accept: 'text/html,application/xhtml+xml',
+        'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
+      };
+      if (DERBUND_HOSTS.has(hopHost) && derbundCookies.size > 0) {
+        headers.Cookie = [...derbundCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+      }
       res = await this.#fetchFn(current.toString(), {
         redirect: 'manual',
-        headers: {
-          Accept: 'text/html,application/xhtml+xml',
-          'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
-        },
+        headers,
         signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
       });
+      if (DERBUND_HOSTS.has(hopHost)) {
+        for (const [name, value] of parseSetCookieHeaders(res)) {
+          derbundCookies.set(name, value);
+          if (name === 'entitlementToken' && value) {
+            this.#derbundEntitlementToken = value;
+          } else if (name === 'refreshToken' && value && this.#derbundRefreshToken) {
+            this.#derbundRefreshToken = value;
+          }
+        }
+      }
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers?.get?.('location');
         if (!location) {
@@ -683,6 +790,55 @@ export class NewspaperStore {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const xml = await res.text();
         const items = parseNewsSitemapItems(xml, { source: 'derbund', limit: safeLimit });
+        if (items.length < safeLimit) {
+          try {
+            const homeJar = new Map();
+            if (this.#derbundRefreshToken) homeJar.set('refreshToken', this.#derbundRefreshToken);
+            if (this.#derbundEntitlementToken) homeJar.set('entitlementToken', this.#derbundEntitlementToken);
+            let homeUrl = DEFAULT_DERBUND_HOME_URL;
+            let homeRes = null;
+            for (let hop = 0; hop <= 3; hop++) {
+              const headers = {
+                Accept: 'text/html,application/xhtml+xml',
+                'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
+              };
+              if (homeJar.size > 0) {
+                headers.Cookie = [...homeJar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+              }
+              homeRes = await this.#fetchFn(homeUrl, {
+                redirect: 'manual',
+                headers,
+                signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+              });
+              for (const [name, value] of parseSetCookieHeaders(homeRes)) {
+                homeJar.set(name, value);
+                if (name === 'entitlementToken' && value) this.#derbundEntitlementToken = value;
+              }
+              if (homeRes.status >= 300 && homeRes.status < 400) {
+                const loc = homeRes.headers?.get?.('location');
+                if (!loc) break;
+                const next = new URL(loc, homeUrl);
+                if (next.protocol !== 'https:' || !DERBUND_HOSTS.has(next.hostname.toLowerCase())) break;
+                homeUrl = next.toString();
+                continue;
+              }
+              break;
+            }
+            if (homeRes?.ok) {
+              const homeHtml = await homeRes.text();
+              const seenUrls = new Set(items.map((a) => a.url));
+              const extra = parseDerBundHomepageItems(homeHtml, { source: 'derbund', limit: safeLimit * 2 });
+              for (const art of extra) {
+                if (items.length >= safeLimit) break;
+                if (seenUrls.has(art.url)) continue;
+                seenUrls.add(art.url);
+                items.push({ ...art, index: items.length + 1 });
+              }
+            }
+          } catch {
+            // Keep sitemap items if homepage fallback fails.
+          }
+        }
         const paper = {
           id: 'derbund',
           kind: 'feed',

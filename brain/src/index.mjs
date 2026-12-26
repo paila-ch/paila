@@ -127,7 +127,11 @@ export function createBrainRuntime(
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
   const uiProfileStore = new UiProfileStore({ stateDir: cfg.stateDir }).load();
-  const newspaperStore = new NewspaperStore({ stateDir: cfg.stateDir, fetchFn }).load();
+  const newspaperStore = new NewspaperStore({
+    stateDir: cfg.stateDir,
+    fetchFn,
+    derbundRefreshToken: process.env.DERBUND_REFRESH_TOKEN || '',
+  }).load();
   const deviceLocale = detectDeviceLocale();
   const proposalLang = deviceLocale.toLowerCase().startsWith('de') ? 'de' : 'en';
   const runner = agyRunner ?? new AgyRunner(cfg.agy);

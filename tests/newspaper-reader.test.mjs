@@ -1103,3 +1103,70 @@ test('Newspaper reader returns combined overview when prompt asks for Der Bund a
   assert.match(res.text, /Online-News: 20 Minuten/);
   assert.match(res.text, /20Min Schlagzeile/);
 });
+
+test('Der Bund subscriber refreshToken unlocks full HTML paragraphs, carries redirect cookies, and never leaks to 20min', async () => {
+  const { extractDerBundArticleText, parseDerBundHomepageItems } = await import('../brain/src/newspaper-store.mjs');
+
+  const homeHtml = `
+    <a href="/impressum-der-bund-239668062014"><h3>Impressum Der Bund</h3></a>
+    <a href="/boersenausblick-2027-201729688023"><h2>Kommt 2027 der grosse Crash? Was das neue Börsenjahr bringt</h2></a>
+    <a href="/lawine-wallis-668044108112"><h3>Lawine tötet Skitourengänger im Wallis</h3></a>
+  `;
+  const homeItems = parseDerBundHomepageItems(homeHtml, { limit: 5 });
+  assert.equal(homeItems.length, 2);
+  assert.equal(homeItems[0].url, 'https://www.derbund.ch/boersenausblick-2027-201729688023');
+
+  const unlockedHtml = `
+    <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false,"description":"Nur Teaser."}</script>
+    <article>
+      <p class="lead astro-1">Eine Um\u00adgestal\u00adtung des Bundesplatzes würde lange dauern.</p>
+      <p class="astro-2 articleParagraph">Hintergrund ist ein Postulat, das Mitglieder im Juli eingereicht hatten.</p>
+      <p class="astro-2 articleParagraph">Der Gemeinderat prüft stattdessen mobile Lösungen für heisse Tage.</p>
+    </article>
+  `;
+  const extracted = extractDerBundArticleText(unlockedHtml);
+  assert.equal(extracted.paywalled, false);
+  assert.match(extracted.text, /Umgestaltung des Bundesplatzes/);
+  assert.match(extracted.text, /mobile Lösungen/);
+
+  const stateDir = makeTmpDir();
+  const seenCookies = [];
+  let derbundCalls = 0;
+  const store = new NewspaperStore({
+    stateDir,
+    derbundRefreshToken: 'secret-refresh-token',
+    fetchFn: async (url, opts) => {
+      seenCookies.push({ url: String(url), cookie: opts?.headers?.Cookie || '' });
+      if (String(url).includes('derbund.ch')) {
+        derbundCalls += 1;
+        if (derbundCalls === 1) {
+          return {
+            ok: false,
+            status: 302,
+            headers: {
+              get: (k) => (k.toLowerCase() === 'location' ? String(url) : null),
+              getSetCookie: () => ['entitlementToken=minted-entitlement; Path=/; Secure'],
+            },
+            text: async () => '',
+          };
+        }
+        return { ok: true, status: 200, headers: { get: () => null, getSetCookie: () => [] }, text: async () => unlockedHtml };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null, getSetCookie: () => [] },
+        text: async () => '<script id="__NEXT_DATA__">{"props":{"pageProps":{"a":{"type":"text","text":"Freier Artikeltext auf zwanzig Minuten."}}}}</script>',
+      };
+    },
+  }).load();
+
+  const bundRes = await store.fetchArticleText('https://www.derbund.ch/boersenausblick-2027-201729688023');
+  assert.equal(bundRes.paywalled, false);
+  assert.match(bundRes.text, /Hintergrund ist ein Postulat/);
+  assert.match(seenCookies[0].cookie, /refreshToken=secret-refresh-token/);
+  assert.match(seenCookies[1].cookie, /entitlementToken=minted-entitlement/);
+
+  await store.fetchArticleText('https://www.20min.ch/story-123');
+  assert.equal(seenCookies[2].cookie, '');
+});
