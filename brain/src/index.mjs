@@ -333,7 +333,7 @@ export function createBrainRuntime(
           });
         } else if (
           !isSyntheticVoicePromptText(promptText)
-          && (isPaperReadingRequest(promptText, newspaperStore) || isPaperFollowUp(promptText, priorMessages))
+          && (isPaperReadingRequest(promptText, newspaperStore) || isPaperFollowUp(promptText, priorMessages, newspaperStore))
         ) {
           // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
           // untrusted newspaper text can never reach privileged `agy` or its local tools.

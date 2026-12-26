@@ -1270,7 +1270,7 @@ test('A bare topic after a newspaper overview opens that article in the isolated
   const stateDir = makeTmpDir();
   try {
     fs.mkdirSync(path.join(stateDir, 'papers'), { recursive: true });
-    const titles = ['Gemeinderat lehnt Beschattung ab', 'Trump kauft Hauptquartier des Roten Kreuzes', '«Der Backlash ist ein Kompliment an den Feminismus»'];
+    const titles = ['Gemeinderat lehnt Beschattung ab', 'Trump kauft Hauptquartier des Roten Kreuzes', '«Der Backlash ist ein Kompliment an den Feminismus»', 'Selenskyj warnt vor schwerem Angriff'];
     const writeFeed = (id, label, list) => fs.writeFileSync(path.join(stateDir, 'papers', `${id}.json`), JSON.stringify({
       id, kind: 'feed', label, pillLabel: label, date: '2026-12-26', ingestedAt: Date.now(),
       articles: list.map((title, i) => ({ index: i + 1, title, summary: '', url: `https://www.derbund.ch/${id}-${i + 1}` })),
@@ -1329,12 +1329,15 @@ test('A bare topic after a newspaper overview opens that article in the isolated
     // "Immobiliendeal" appears only in the spoken overview and resolves through its clause.
     await say(order, 'Immobiliendeal');
     assert.equal(fetched.at(-1), 'https://www.derbund.ch/derbund-2');
+    // The overview never mentioned this article, but the paper has it.
+    await say(order, 'selenskyj');
+    assert.equal(fetched.at(-1), 'https://www.derbund.ch/derbund-4');
     // An article without readable text is reported, not replaced by the headline list.
     await say(order, 'Beschattung');
-    assert.match(payloads[4], /Artikel 1: Gemeinderat lehnt Beschattung ab\n\(Der Artikeltext ist gerade nicht abrufbar/);
+    assert.match(payloads[5], /Artikel 1: Gemeinderat lehnt Beschattung ab\n\(Der Artikeltext ist gerade nicht abrufbar/);
     assert.equal(agyPrompts.length, 0, 'newspaper follow-ups never reach agy');
     // An unrelated question in the same chat leaves the reader, without newspaper text.
-    await say(order, 'Wie spät ist es?');
+    await say(order, 'Wie wird das Wetter in Bern?');
     assert.equal(agyPrompts.length, 1);
     assert.doesNotMatch(agyPrompts[0], /Immobiliendeal von Donald/);
   } finally {

@@ -120,7 +120,7 @@ function paperHistory(messages) {
  * newspaper answer just given in the same chat. Such turns must stay in the quarantined reader:
  * privileged `agy` never sees newspaper text and could not know what the user refers to.
  */
-export function isPaperFollowUp(prompt, messages) {
+export function isPaperFollowUp(prompt, messages, newspaperStore = null) {
   const text = String(prompt || '').trim();
   const prior = paperHistory(messages);
   if (!text || prior.length === 0 || PRIVILEGED_ACTION_RE.test(text)) return false;
@@ -128,7 +128,11 @@ export function isPaperFollowUp(prompt, messages) {
   const tokens = topicTokens(text);
   if (SIMPLIFY_RE.test(text) && wordsOf(text).length <= 8) return true;
   if (tokens.length === 0) return false;
-  return countMatches(tokens, wordsOf(prior[prior.length - 1].text)) > tokens.length / 2;
+  const priorAnswer = prior[prior.length - 1].text;
+  if (countMatches(tokens, wordsOf(priorAnswer)) > tokens.length / 2) return true;
+  // The overview names only some topics; the paper may well have an article on this one.
+  return Boolean(newspaperStore)
+    && papersFromHistory(prior, newspaperStore).some((p) => findArticleByTopic(text, p, priorAnswer));
 }
 
 /** Papers the chat has been about: the most recent user turn that names one decides. */
