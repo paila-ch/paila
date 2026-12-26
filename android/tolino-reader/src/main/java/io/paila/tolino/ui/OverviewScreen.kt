@@ -41,12 +41,12 @@ class OverviewScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val backBtn = UiStyle.plainButton(context, "← Startseite", textSizeSp = 20f).apply {
+        val backBtn = UiStyle.plainButton(context, "← Startseite", textSizeSp = 24f).apply {
             setOnClickListener { onBackHome() }
         }
         topBar.addView(backBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
-        titleView = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
+        titleView = UiStyle.plainLabel(context, "", textSizeSp = 28f, bold = true).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -74,15 +74,15 @@ class OverviewScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        prevBtn = UiStyle.plainButton(context, "←", textSizeSp = 24f).apply {
-            minWidth = UiStyle.dp(context, 84)
+        prevBtn = UiStyle.plainButton(context, "←", textSizeSp = 28f).apply {
+            minWidth = UiStyle.dp(context, 92)
             setOnClickListener { prevPage() }
         }
-        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 20f).apply {
+        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 24f).apply {
             gravity = Gravity.CENTER
         }
-        nextBtn = UiStyle.plainButton(context, "→", textSizeSp = 24f).apply {
-            minWidth = UiStyle.dp(context, 84)
+        nextBtn = UiStyle.plainButton(context, "→", textSizeSp = 28f).apply {
+            minWidth = UiStyle.dp(context, 92)
             setOnClickListener { nextPage() }
         }
         footerBar.addView(prevBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
@@ -150,7 +150,7 @@ class OverviewScreen(
         val end = (start + ITEMS_PER_PAGE).coerceAtMost(p.articles.size)
 
         if (p.articles.isEmpty()) {
-            val empty = UiStyle.plainLabel(context, "Keine Artikel in dieser Ausgabe.", textSizeSp = 22f).apply {
+            val empty = UiStyle.plainLabel(context, "Keine Artikel in dieser Ausgabe.", textSizeSp = 26f).apply {
                 gravity = Gravity.CENTER
             }
             listContainer.addView(empty, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
@@ -160,7 +160,7 @@ class OverviewScreen(
                 val row = TextView(context).apply {
                     text = "${i + 1}. ${article.title}"
                     setTextColor(Color.BLACK)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
                     setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     background = UiStyle.borderedBox(context)
@@ -193,6 +193,6 @@ class OverviewScreen(
     }
 
     companion object {
-        const val ITEMS_PER_PAGE = 5
+        const val ITEMS_PER_PAGE = 4
     }
 }

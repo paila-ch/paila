@@ -165,8 +165,8 @@ class Paginator(private val lineBreaker: LineBreaker) {
     }
 
     companion object {
-        val FONT_STEPS_SP = listOf(20, 24, 28, 32, 38, 44)
-        const val DEFAULT_FONT_SP = 28
+        val FONT_STEPS_SP = listOf(24, 28, 34, 40, 48, 56)
+        const val DEFAULT_FONT_SP = 34
 
         fun normalizeFontSize(fontSizeSp: Int): Int {
             return if (fontSizeSp in FONT_STEPS_SP) fontSizeSp else DEFAULT_FONT_SP

@@ -35,6 +35,7 @@ class ReaderScreen(
     private val pageView: PageView
     private val endOverviewBtn: TextView
     private val footerLabel: TextView
+    private val readAloudBtn: LinearLayout
     private val readAloudLabel: TextView
     private var downX = 0f
 
@@ -52,65 +53,30 @@ class ReaderScreen(
         val topBar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            val padH = UiStyle.dp(context, 10)
-            val padV = UiStyle.dp(context, 8)
+            val padH = UiStyle.dp(context, 12)
+            val padV = UiStyle.dp(context, 10)
             setPadding(padH, padV, padH, padV)
         }
 
-        val overviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 18f).apply {
+        val overviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 24f).apply {
             setOnClickListener { onBackOverview() }
         }
-        val smallerBtn = UiStyle.plainButton(context, "A-", textSizeSp = 20f).apply {
-            minWidth = UiStyle.dp(context, 72)
+        val fontBtnWidth = UiStyle.dp(context, 92)
+        val smallerBtn = UiStyle.plainButton(context, "A-", textSizeSp = 26f).apply {
             setOnClickListener { onFontSmaller() }
         }
-        val largerBtn = UiStyle.plainButton(context, "A+", textSizeSp = 20f).apply {
-            minWidth = UiStyle.dp(context, 72)
+        val largerBtn = UiStyle.plainButton(context, "A+", textSizeSp = 26f).apply {
             setOnClickListener { onFontLarger() }
         }
 
-        val readAloudBtn = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
-            background = UiStyle.borderedBox(context)
-            minimumHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-            val bPad = UiStyle.dp(context, 10)
-            setPadding(bPad, bPad, bPad, bPad)
-            setOnClickListener { onReadAloud() }
-        }
-        val speakerIcon = ImageView(context).apply {
-            setImageResource(R.drawable.ic_speaker)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        val iconSize = UiStyle.dp(context, 26)
-        readAloudBtn.addView(speakerIcon, LayoutParams(iconSize, iconSize))
-        readAloudLabel = TextView(context).apply {
-            text = "Vorlesen"
-            setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-        readAloudBtn.addView(
-            readAloudLabel,
-            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginStart = UiStyle.dp(context, 6)
-            }
-        )
-
-        val gap = UiStyle.dp(context, 8)
+        val gap = UiStyle.dp(context, 10)
+        // Pin A- and A+ to fixed right-aligned positions so they never shift.
         topBar.addView(overviewBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        topBar.addView(
-            smallerBtn,
-            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = gap }
-        )
+        topBar.addView(View(context), LayoutParams(0, 1, 1f))
+        topBar.addView(smallerBtn, LayoutParams(fontBtnWidth, LayoutParams.WRAP_CONTENT))
         topBar.addView(
             largerBtn,
-            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = gap }
-        )
-        topBar.addView(
-            readAloudBtn,
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = gap }
+            LayoutParams(fontBtnWidth, LayoutParams.WRAP_CONTENT).apply { marginStart = gap }
         )
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
@@ -129,7 +95,7 @@ class ReaderScreen(
         }
         addView(pageView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        endOverviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 24f).apply {
+        endOverviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 28f).apply {
             visibility = View.GONE
             setOnClickListener { onBackOverview() }
         }
@@ -141,17 +107,56 @@ class ReaderScreen(
             }
         )
 
-        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 18f).apply {
+        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 24f).apply {
             gravity = Gravity.CENTER
-            val fPad = UiStyle.dp(context, 12)
-            setPadding(fPad, fPad, fPad, fPad)
+            val fPadH = UiStyle.dp(context, 12)
+            val fPadV = UiStyle.dp(context, 6)
+            setPadding(fPadH, fPadV, fPadH, fPadV)
         }
         addView(footerLabel, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        readAloudBtn = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            background = UiStyle.borderedBox(context)
+            minimumHeight = UiStyle.dp(context, 76)
+            val bPad = UiStyle.dp(context, 12)
+            setPadding(bPad, bPad, bPad, bPad)
+            setOnClickListener { onReadAloud() }
+        }
+        val speakerIcon = ImageView(context).apply {
+            setImageResource(R.drawable.ic_speaker)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val iconSize = UiStyle.dp(context, 32)
+        readAloudBtn.addView(speakerIcon, LayoutParams(iconSize, iconSize))
+        readAloudLabel = TextView(context).apply {
+            text = "Vorlesen"
+            setTextColor(Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        readAloudBtn.addView(
+            readAloudLabel,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = UiStyle.dp(context, 10)
+            }
+        )
+        addView(
+            readAloudBtn,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                val mH = UiStyle.dp(context, 16)
+                val mB = UiStyle.dp(context, 14)
+                setMargins(mH, UiStyle.dp(context, 4), mH, mB)
+            }
+        )
     }
 
     fun showPage(article: Article, page: Page, fontSizeSp: Int, pageNumber: Int, totalPages: Int) {
         endOverviewBtn.visibility = View.GONE
         footerLabel.visibility = View.VISIBLE
+        readAloudBtn.visibility = View.VISIBLE
         footerLabel.text = "Seite $pageNumber von $totalPages"
         pageView.showPage(article, page, fontSizeSp)
     }
@@ -159,6 +164,7 @@ class ReaderScreen(
     fun showEndPage(message: String) {
         endOverviewBtn.visibility = View.VISIBLE
         footerLabel.visibility = View.GONE
+        readAloudBtn.visibility = View.GONE
         pageView.showEndMessage(message)
     }
 

@@ -3,6 +3,7 @@ package io.paila.tolino.ui
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
@@ -48,14 +49,14 @@ class HomeScreen(
         val pad = UiStyle.dp(context, 24)
         setPadding(pad, pad, pad, pad)
 
-        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
+        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 28f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
             setOnTouchListener { _, event -> handleHeaderTouch(event) }
         }
         addView(dateHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        bannerView = UiStyle.plainLabel(context, "", textSizeSp = 20f, bold = true).apply {
+        bannerView = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
             background = UiStyle.borderedBox(context)
             val bPad = UiStyle.dp(context, 14)
             setPadding(bPad, bPad, bPad, bPad)
@@ -79,10 +80,10 @@ class HomeScreen(
                 currentHandoff?.let(onOpenHandoff)
             }
         }
-        handoffTitle = UiStyle.plainLabel(context, "Von PAILA", textSizeSp = 26f, bold = true)
+        handoffTitle = UiStyle.plainLabel(context, "Von PAILA", textSizeSp = 32f, bold = true)
         handoffCard.addView(handoffTitle, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         handoffCard.addView(
-            UiStyle.plainLabel(context, "Tippen zum Lesen", textSizeSp = 18f),
+            UiStyle.plainLabel(context, "Tippen zum Lesen", textSizeSp = 22f),
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = UiStyle.dp(context, 6)
             }
@@ -104,7 +105,7 @@ class HomeScreen(
             }
         )
 
-        emptyView = UiStyle.plainLabel(context, "Die Zeitung kommt bald.", textSizeSp = 26f, bold = false).apply {
+        emptyView = UiStyle.plainLabel(context, "Die Zeitung kommt bald.", textSizeSp = 30f, bold = false).apply {
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
@@ -157,14 +158,10 @@ class HomeScreen(
             setPadding(tPad, tPad, tPad, tPad)
             setOnClickListener { onPaperSelected(paper) }
         }
-        val title = TextView(context).apply {
-            text = paper.label
-            setTextColor(Color.BLACK)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-        tile.addView(title, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        tile.addView(
+            buildPaperLogo(paper),
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+        )
 
         val paperDate = paper.parsedDate()
         val subtitleText = if (paperDate.isBefore(editionDate)) {
@@ -172,16 +169,100 @@ class HomeScreen(
         } else {
             "${paper.articles.size} Artikel"
         }
-        val subtitle = UiStyle.plainLabel(context, subtitleText, textSizeSp = 20f).apply {
+        val subtitle = UiStyle.plainLabel(context, subtitleText, textSizeSp = 26f).apply {
             gravity = Gravity.CENTER
         }
         tile.addView(
             subtitle,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 10)
+                topMargin = UiStyle.dp(context, 18)
             }
         )
         return tile
+    }
+
+    private fun buildPaperLogo(paper: Paper): View {
+        return when (paper.id) {
+            "derbund" -> {
+                LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    val ruleWidth = UiStyle.dp(context, 340)
+                    addView(
+                        View(context).apply { setBackgroundColor(Color.BLACK) },
+                        LayoutParams(ruleWidth, UiStyle.dp(context, 4))
+                    )
+                    addView(
+                        View(context).apply { setBackgroundColor(Color.BLACK) },
+                        LayoutParams(ruleWidth, UiStyle.dp(context, 1)).apply {
+                            topMargin = UiStyle.dp(context, 3)
+                        }
+                    )
+                    addView(
+                        TextView(context).apply {
+                            text = "DER BUND"
+                            setTextColor(Color.BLACK)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 48f)
+                            setTypeface(Typeface.SERIF, Typeface.BOLD)
+                            letterSpacing = 0.08f
+                            gravity = Gravity.CENTER
+                            val vPad = UiStyle.dp(context, 10)
+                            setPadding(0, vPad, 0, vPad)
+                        },
+                        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
+                    )
+                    addView(
+                        View(context).apply { setBackgroundColor(Color.BLACK) },
+                        LayoutParams(ruleWidth, UiStyle.dp(context, 1))
+                    )
+                    addView(
+                        View(context).apply { setBackgroundColor(Color.BLACK) },
+                        LayoutParams(ruleWidth, UiStyle.dp(context, 4)).apply {
+                            topMargin = UiStyle.dp(context, 3)
+                        }
+                    )
+                }
+            }
+            "20min" -> {
+                LinearLayout(context).apply {
+                    orientation = HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    val badgeSize = UiStyle.dp(context, 84)
+                    val badge = TextView(context).apply {
+                        text = "20"
+                        setTextColor(Color.WHITE)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 46f)
+                        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                        gravity = Gravity.CENTER
+                        background = GradientDrawable().apply {
+                            setColor(Color.BLACK)
+                            cornerRadius = UiStyle.dp(context, 10).toFloat()
+                        }
+                    }
+                    addView(badge, LayoutParams(badgeSize, badgeSize))
+                    val wordmark = TextView(context).apply {
+                        text = "minuten"
+                        setTextColor(Color.BLACK)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 46f)
+                        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    addView(
+                        wordmark,
+                        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = UiStyle.dp(context, 14)
+                        }
+                    )
+                }
+            }
+            else -> TextView(context).apply {
+                text = paper.label
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                gravity = Gravity.CENTER
+            }
+        }
     }
 
     private fun handleHeaderTouch(event: MotionEvent): Boolean {
