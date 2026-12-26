@@ -1077,3 +1077,29 @@ test('Newspaper reader reloads stale feeds and keeps follow-ups on the paper jus
   assert.equal(article.paperId, '20min');
   assert.ok(article.text.includes(body));
 });
+
+test('Newspaper reader returns combined overview when prompt asks for Der Bund and 20 Minuten', async () => {
+  const { answerPaperQuestion } = await import('../brain/src/newspaper-reader.mjs');
+  const stateDir = makeTmpDir();
+  const store = new NewspaperStore({
+    stateDir,
+    fetchFn: async (url) => ({
+      ok: true,
+      status: 200,
+      text: async () => (String(url).includes('20min')
+        ? '<item><title>20Min Schlagzeile</title><link>https://www.20min.ch/story-1</link></item>'
+        : '<urlset><url><loc>https://www.derbund.ch/story-1</loc><news:news><news:title>Bund Schlagzeile</news:title></news:news></url></urlset>'),
+    }),
+  }).load();
+
+  const res = await answerPaperQuestion({
+    prompt: 'Was gibt es Neues in Der Bund und 20 Minuten? Gib mir einen kurzen, ruhigen Überblick über die wichtigsten Themen.',
+    newspaperStore: store,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.isolated, true);
+  assert.match(res.text, /Online-News: Der Bund/);
+  assert.match(res.text, /Bund Schlagzeile/);
+  assert.match(res.text, /Online-News: 20 Minuten/);
+  assert.match(res.text, /20Min Schlagzeile/);
+});

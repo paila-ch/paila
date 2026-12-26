@@ -52,6 +52,17 @@ export function isPaperReadingRequest(prompt, newspaperStore = null) {
   return papers.some((p) => mentionsCustomLabel(text, p));
 }
 
+function selectCombinedNewsPapers(prompt, newspaperStore) {
+  const lower = String(prompt || '').toLowerCase();
+  const wants20Min = /\b20\s*min(?:uten)?\b/.test(lower);
+  const wantsBund = /\bder\s+bund\b|\bderbund\b/.test(lower);
+  if (!wants20Min || !wantsBund) return null;
+  return [
+    newspaperStore.getPaper('derbund-pdf') || newspaperStore.getPaper('derbund') || { id: 'derbund', kind: 'feed', needsRefresh: true },
+    newspaperStore.getPaper('20min-pdf') || newspaperStore.getPaper('20min') || { id: '20min', kind: 'feed', needsRefresh: true },
+  ];
+}
+
 function selectTargetPaper(prompt, newspaperStore) {
   const lower = String(prompt || '').toLowerCase();
   const papers = newspaperStore.listPapers();
@@ -178,16 +189,37 @@ export async function answerPaperQuestion({
     };
   }
 
-  let paper = selectTargetPaper(cleanPrompt, newspaperStore);
   const nav = detectNavigation(cleanPrompt);
+  const combined = !nav ? selectCombinedNewsPapers(cleanPrompt, newspaperStore) : null;
+  let paper = null;
   let refreshed = false;
-  // Nothing refreshes feeds in the background; reload stale ones unless the user is mid-article.
-  const isStale = paper?.kind === 'feed' && !nav && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
-  if ((paper?.needsRefresh || isStale) && (paper.id === '20min' || paper.id === 'derbund')) {
-    const before = paper.ingestedAt;
-    await newspaperStore.refreshNewsSources({ sources: [paper.id], limit: 10 }).catch(() => {});
-    paper = newspaperStore.getPaper(paper.id);
-    refreshed = Boolean(paper) && paper.ingestedAt !== before;
+  let excerptBlock = '';
+  let usedBookmark = false;
+
+  if (combined) {
+    const toRefresh = combined
+      .filter((p) => (p.id === '20min' || p.id === 'derbund') && (p.needsRefresh || (p.kind === 'feed' && Date.now() - (p.ingestedAt || 0) > FEED_MAX_AGE_MS)))
+      .map((p) => p.id);
+    if (toRefresh.length > 0) {
+      await newspaperStore.refreshNewsSources({ sources: toRefresh, limit: 10 }).catch(() => {});
+    }
+    const resolved = combined
+      .map((p) => newspaperStore.getPaper(p.id))
+      .filter((p) => p && (p.articles?.length > 0 || p.kind === 'pdf'));
+    paper = resolved[0] || combined.map((p) => newspaperStore.getPaper(p.id)).find(Boolean) || null;
+    if (resolved.length > 0) {
+      excerptBlock = resolved.map((p) => buildOverviewBlock(p)).join('\n\n');
+    }
+  } else {
+    paper = selectTargetPaper(cleanPrompt, newspaperStore);
+    // Nothing refreshes feeds in the background; reload stale ones unless the user is mid-article.
+    const isStale = paper?.kind === 'feed' && !nav && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
+    if ((paper?.needsRefresh || isStale) && (paper.id === '20min' || paper.id === 'derbund')) {
+      const before = paper.ingestedAt;
+      await newspaperStore.refreshNewsSources({ sources: [paper.id], limit: 10 }).catch(() => {});
+      paper = newspaperStore.getPaper(paper.id);
+      refreshed = Boolean(paper) && paper.ingestedAt !== before;
+    }
   }
 
   if (!paper) {
@@ -218,10 +250,7 @@ export async function answerPaperQuestion({
     chunkIndex = 0;
   }
 
-  let excerptBlock = '';
-  let usedBookmark = false;
-
-  if (paper.kind === 'pdf') {
+  if (!excerptBlock && paper.kind === 'pdf') {
     if (nav) {
       const sec = newspaperStore.getSectionText(paper.id, articleIndex);
       if (sec?.text) {
@@ -247,7 +276,7 @@ export async function answerPaperQuestion({
         excerptBlock = buildOverviewBlock(paper);
       }
     }
-  } else {
+  } else if (!excerptBlock) {
     // Feed paper (20 Minuten / Der Bund free)
     const targetArt = (paper.articles || []).find((a) => a.index === articleIndex) || paper.articles?.[0];
     if (nav && targetArt?.url) {
