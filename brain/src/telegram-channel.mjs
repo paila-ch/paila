@@ -103,6 +103,7 @@ export class TelegramChannel {
   #helpers = [];
   #pairingCode = '';
   #onOrder;
+  #onDocument;
   #onSupport;
   #onHelperProposal;
   #onProposalDecision;
@@ -122,6 +123,7 @@ export class TelegramChannel {
     helpers = [],
     stateDir = '',
     onOrder = null,
+    onDocument = null,
     onSupport = null,
     onHelperProposal = null,
     onProposalDecision = null,
@@ -131,6 +133,7 @@ export class TelegramChannel {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#filePath = path.join(stateDir, 'telegram.json');
     this.#onOrder = onOrder;
+    this.#onDocument = onDocument;
     this.#onSupport = onSupport;
     this.#onHelperProposal = onHelperProposal;
     this.#onProposalDecision = onProposalDecision;
@@ -261,6 +264,78 @@ export class TelegramChannel {
       await this.#loopPromise.catch(() => {});
       this.#loopPromise = null;
     }
+  }
+
+  async #handleDocumentMessage(chatId, msg) {
+    if (!this.#ownerChatId || chatId !== this.#ownerChatId) {
+      await this.sendMessage(chatId, 'Unauthorized.');
+      return { accepted: false, reason: 'unauthorized_document' };
+    }
+    if (!this.#onDocument) {
+      await this.sendMessage(chatId, 'Document ingestion is not enabled.');
+      return { accepted: false, reason: 'no_document_handler' };
+    }
+    const doc = msg.document;
+    const rawName = String(doc.file_name || 'document.pdf').trim();
+    const mimeType = String(doc.mime_type || '').trim().toLowerCase();
+    const isPdf = mimeType === 'application/pdf' || /\.pdf$/i.test(rawName);
+    if (!isPdf) {
+      await this.sendMessage(chatId, 'Currently only PDF documents are supported for reading.');
+      return { accepted: false, reason: 'unsupported_document_type' };
+    }
+    const maxBytes = 20 * 1024 * 1024;
+    if (Number(doc.file_size || 0) > maxBytes) {
+      await this.sendMessage(chatId, 'PDF exceeds the 20 MB Telegram download limit.');
+      return { accepted: false, reason: 'document_too_large' };
+    }
+    try {
+      const filePath = await this.#downloadDocumentFile(doc.file_id, rawName);
+      const res = await this.#onDocument({
+        filePath,
+        filename: rawName,
+        mimeType: mimeType || 'application/pdf',
+        caption: String(msg.caption || '').trim(),
+        chatId,
+      });
+      const reply = String(res?.reply || (res?.ok === false ? (res?.error || 'Could not process PDF.') : 'PDF ready.')).trim();
+      await this.sendMessage(chatId, reply);
+      return { accepted: Boolean(res?.ok !== false), paperId: res?.paper?.id || null, filePath };
+    } catch (err) {
+      const errMsg = err?.message || String(err);
+      await this.sendMessage(chatId, `Could not process PDF: ${errMsg}`);
+      return { accepted: false, reason: 'document_error', error: errMsg };
+    }
+  }
+
+  async #downloadDocumentFile(fileId, rawName) {
+    if (!this.#botToken) throw new Error('Telegram bot token not configured');
+    const getFileUrl = `https://api.telegram.org/bot${this.#botToken}/getFile?file_id=${encodeURIComponent(fileId)}`;
+    const metaRes = this.#fetchFn === fetch
+      ? await ipv4GetJson(getFileUrl)
+      : await this.#fetchFn(getFileUrl, { method: 'GET' });
+    if (!metaRes.ok) {
+      throw new Error(`Telegram getFile HTTP ${metaRes.status}`);
+    }
+    const meta = await metaRes.json();
+    const remotePath = String(meta?.result?.file_path || '').trim();
+    if (!meta?.ok || !remotePath) {
+      throw new Error(`Telegram getFile failed: ${meta?.description || 'missing file_path'}`);
+    }
+    const fileUrl = `https://api.telegram.org/file/bot${this.#botToken}/${remotePath}`;
+    const fileRes = await this.#fetchFn(fileUrl, { method: 'GET' });
+    if (!fileRes.ok) {
+      throw new Error(`Telegram file download HTTP ${fileRes.status}`);
+    }
+    const buf = Buffer.from(await fileRes.arrayBuffer());
+    if (buf.length === 0) {
+      throw new Error('Downloaded PDF is empty');
+    }
+    const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'document.pdf';
+    const uploadsDir = path.join(path.dirname(path.dirname(this.#filePath)), 'uploads');
+    fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+    const outPath = path.join(uploadsDir, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`);
+    fs.writeFileSync(outPath, buf, { mode: 0o600 });
+    return outPath;
   }
 
   async sendMessage(chatId, text, { replyMarkup = null } = {}) {
@@ -490,11 +565,19 @@ export class TelegramChannel {
     }
 
     const msg = update.message;
-    if (!msg || msg.chat?.id == null || typeof msg.text !== 'string') {
+    if (!msg || msg.chat?.id == null) {
       return { accepted: false, reason: 'ignored' };
     }
 
     const chatId = String(msg.chat.id);
+    if (msg.document && typeof msg.document === 'object' && msg.document.file_id) {
+      return this.#handleDocumentMessage(chatId, msg);
+    }
+
+    if (typeof msg.text !== 'string') {
+      return { accepted: false, reason: 'ignored' };
+    }
+
     const text = msg.text.trim();
     if (!text) {
       return { accepted: false, reason: 'empty' };

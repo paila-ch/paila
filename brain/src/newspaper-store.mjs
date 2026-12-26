@@ -1,0 +1,563 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile as execFileCb } from 'node:child_process';
+import { promisify } from 'node:util';
+import { MAX_PINNED_ACTIONS } from './ui-profile-store.mjs';
+
+const execFile = promisify(execFileCb);
+
+export const MAX_LIVE_DIGEST_CHARS = 3600;
+export const DEFAULT_20MIN_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten';
+export const DEFAULT_20MIN_SCHWEIZ_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten/schweiz';
+export const DEFAULT_DERBUND_NEWS_XML_URL = 'https://www.derbund.ch/news.xml';
+
+const PAPER_PILL_RE = /^📰\s+/;
+
+function atomicWrite(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, content, { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+function cleanText(raw) {
+  return String(raw || '')
+    .replace(/\u00a0/g, ' ')
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Infers canonical paper identity, display label, quiet pill label, and issue date
+ * from a filename or explicit title.
+ */
+export function detectPaperMeta(filename = '', explicitTitle = '') {
+  const base = path.basename(String(filename || ''));
+  const combined = `${explicitTitle} ${base}`.toLowerCase();
+  const dateMatch = combined.match(/(?:^|[^0-9])(20\d{2}-\d{2}-\d{2})(?:[^0-9]|$)/);
+  const date = dateMatch ? dateMatch[1] : new Date().toISOString().slice(0, 10);
+
+  if (/(?:^|[^a-z])nzz(?:[^a-z]|$)|neue[_\s-]*z[üu]rcher[_\s-]*zeitung/.test(combined)) {
+    return { id: 'nzz', label: 'NZZ', pillLabel: '📰 NZZ bereit', date };
+  }
+  if (/(?:^|[^a-z])der[_\s-]*bund(?:[^a-z]|$)|derbund/.test(combined)) {
+    return { id: 'derbund', label: 'Der Bund', pillLabel: '📰 Bund bereit', date };
+  }
+  if (/(?:^|[^0-9])20[_\s-]*min(?:uten)?(?:[^a-z]|$)/.test(combined)) {
+    return { id: '20min', label: '20 Minuten', pillLabel: '📰 20 Min bereit', date };
+  }
+  const cleanTitle = String(explicitTitle || base.replace(/\.pdf$/i, ''))
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b20\d{2}\s*\d{2}\s*\d{2}\b/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortLabel = cleanTitle ? cleanTitle.slice(0, 18).trim() : 'Zeitung';
+  const id = shortLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'paper';
+  return {
+    id,
+    label: shortLabel,
+    pillLabel: `📰 ${shortLabel} bereit`.slice(0, 28).trim(),
+    date,
+  };
+}
+
+/**
+ * Splits extracted newspaper PDF text (form-feed separated pages) into navigable sections/articles.
+ */
+export function extractSectionsFromPdfText(rawText, { maxSections = 40 } = {}) {
+  const pages = String(rawText || '').split('\f');
+  const sections = [];
+
+  for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    const pageText = cleanText(pages[pIdx]);
+    if (pageText.length < 80) continue;
+
+    const lines = pageText
+      .split('\n')
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+
+    // Pick a meaningful headline candidate from the top lines of the page.
+    let headline = '';
+    for (const line of lines.slice(0, 12)) {
+      if (line.length < 14 || line.length > 130) continue;
+      if (/^(seite|page|\d+|www\.|http|neue zürcher zeitung|donnerstag|freitag|samstag|sonntag|montag|dienstag|mittwoch)/i.test(line)) {
+        continue;
+      }
+      if (/^[\d\s.,:/-]+$/.test(line)) continue;
+      headline = line;
+      break;
+    }
+    if (!headline) {
+      headline = lines.find((l) => l.length >= 10)?.slice(0, 100) || `Seite ${pIdx + 1}`;
+    }
+
+    const bodyLines = lines.filter((l) => l !== headline);
+    const summary = bodyLines.join(' ').slice(0, 220).trim();
+
+    sections.push({
+      index: sections.length + 1,
+      page: pIdx + 1,
+      title: headline.slice(0, 120),
+      summary,
+      text: pageText,
+    });
+
+    if (sections.length >= maxSections) break;
+  }
+
+  return sections;
+}
+
+/**
+ * Default PDF text extraction via poppler's `pdftotext`.
+ */
+export async function defaultExtractPdfText(pdfPath, { timeoutMs = 45_000 } = {}) {
+  try {
+    const { stdout } = await execFile('pdftotext', ['-enc', 'UTF-8', pdfPath, '-'], {
+      timeout: timeoutMs,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    return String(stdout || '');
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error('pdftotext is not installed (install poppler in Termux: pkg install poppler)');
+    }
+    throw new Error(`pdftotext failed: ${err?.message || err}`);
+  }
+}
+
+/**
+ * Parses 20 Minuten RSS XML into normalized article items.
+ */
+export function parseRssItems(xml, { source = '20min', limit = 12 } = {}) {
+  const items = [];
+  const matches = String(xml || '').matchAll(/<item\b[^>]*>([\s\S]*?)<\/item>/gi);
+  for (const m of matches) {
+    if (items.length >= limit) break;
+    const block = m[1];
+    const titleMatch = block.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const linkMatch = block.match(/<link[^>]*>([\s\S]*?)<\/link>/i);
+    const descMatch = block.match(/<description[^>]*>([\s\S]*?)<\/description>/i);
+    const dateMatch = block.match(/<pubDate[^>]*>([\s\S]*?)<\/pubDate>/i);
+    const title = decodeXmlEntities(titleMatch?.[1] || '');
+    const url = decodeXmlEntities(linkMatch?.[1] || '');
+    const summary = decodeXmlEntities(descMatch?.[1] || '').slice(0, 240);
+    if (!title || !url) continue;
+    items.push({
+      index: items.length + 1,
+      source,
+      title,
+      url,
+      summary,
+      publishedAt: decodeXmlEntities(dateMatch?.[1] || ''),
+    });
+  }
+  return items;
+}
+
+/**
+ * Parses Der Bund Google News sitemap (`news.xml`) into normalized article items.
+ */
+export function parseNewsSitemapItems(xml, { source = 'derbund', limit = 12 } = {}) {
+  const items = [];
+  const matches = String(xml || '').matchAll(/<url\b[^>]*>([\s\S]*?)<\/url>/gi);
+  for (const m of matches) {
+    if (items.length >= limit) break;
+    const block = m[1];
+    const locMatch = block.match(/<loc[^>]*>([\s\S]*?)<\/loc>/i);
+    const titleMatch = block.match(/<news:title[^>]*>([\s\S]*?)<\/news:title>/i);
+    const dateMatch = block.match(/<news:publication_date[^>]*>([\s\S]*?)<\/news:publication_date>/i)
+      || block.match(/<lastmod[^>]*>([\s\S]*?)<\/lastmod>/i);
+    const url = decodeXmlEntities(locMatch?.[1] || '');
+    const title = decodeXmlEntities(titleMatch?.[1] || '');
+    if (!title || !url) continue;
+    items.push({
+      index: items.length + 1,
+      source,
+      title,
+      url,
+      summary: '',
+      publishedAt: decodeXmlEntities(dateMatch?.[1] || ''),
+    });
+  }
+  return items;
+}
+
+/**
+ * Extracts readable paragraphs from a 20min.ch article HTML page (`__NEXT_DATA__`).
+ */
+export function extract20MinArticleText(html) {
+  const match = String(html || '').match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
+  if (!match) return '';
+  try {
+    const data = JSON.parse(match[1]);
+    const texts = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      if (node.type === 'text' && typeof node.text === 'string') {
+        const t = node.text.trim();
+        if (t.length >= 20 && !seen.has(t)) {
+          seen.add(t);
+          texts.push(t);
+        }
+      }
+      if (typeof node.html === 'string' && node.type === 'paragraph') {
+        const t = decodeXmlEntities(node.html);
+        if (t.length >= 20 && !seen.has(t)) {
+          seen.add(t);
+          texts.push(t);
+        }
+      }
+      for (const v of Object.values(node)) visit(v);
+    };
+    visit(data?.props?.pageProps?.data?.content || data?.props?.pageProps || data);
+    return texts.join('\n\n').trim();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extracts article text and paywall flag from a Der Bund HTML page via JSON-LD.
+ */
+export function extractDerBundArticleText(html) {
+  const raw = String(html || '');
+  const paywalled = /"isAccessibleForFree"\s*:\s*(?:false|"False")/i.test(raw);
+  const ldMatches = raw.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  for (const m of ldMatches) {
+    try {
+      const parsed = JSON.parse(m[1]);
+      const items = Array.isArray(parsed) ? parsed : [parsed];
+      for (const item of items) {
+        if (typeof item?.articleBody === 'string' && item.articleBody.trim().length >= 40) {
+          return { text: cleanText(item.articleBody), paywalled };
+        }
+        if (typeof item?.description === 'string' && item.description.trim().length >= 30) {
+          return { text: cleanText(item.description), paywalled };
+        }
+      }
+    } catch {
+      // ignore invalid JSON-LD block
+    }
+  }
+  return { text: '', paywalled };
+}
+
+/**
+ * Persists ingested newspaper PDFs (NZZ, Der Bund, etc.) and live free news feeds
+ * (20 Minuten, Der Bund free), builds a compact digest for Gemini Live 4, tracks reading
+ * bookmarks, and manages the quiet Simple-Face "paper ready" pinned pill.
+ */
+export class NewspaperStore {
+  #stateDir;
+  #papersDir;
+  #readingStatePath;
+  #digestPath;
+  #extractPdfFn;
+  #fetchFn;
+  #papers = new Map();
+  #readingState = null;
+
+  constructor({ stateDir = '', extractPdfFn = defaultExtractPdfText, fetchFn = fetch } = {}) {
+    if (!stateDir) throw new TypeError('stateDir is required');
+    this.#stateDir = stateDir;
+    this.#papersDir = path.join(stateDir, 'papers');
+    this.#readingStatePath = path.join(stateDir, 'reading-state.json');
+    this.#digestPath = path.join(stateDir, 'reading-context.md');
+    this.#extractPdfFn = extractPdfFn;
+    this.#fetchFn = fetchFn;
+  }
+
+  get papersDir() {
+    return this.#papersDir;
+  }
+
+  get digestPath() {
+    return this.#digestPath;
+  }
+
+  load() {
+    this.#papers.clear();
+    if (fs.existsSync(this.#papersDir)) {
+      for (const entry of fs.readdirSync(this.#papersDir)) {
+        if (!entry.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(this.#papersDir, entry), 'utf8'));
+          if (parsed && typeof parsed.id === 'string' && parsed.id) {
+            this.#papers.set(parsed.id, parsed);
+          }
+        } catch {
+          // ignore corrupt paper metadata
+        }
+      }
+    }
+    if (fs.existsSync(this.#readingStatePath)) {
+      try {
+        this.#readingState = JSON.parse(fs.readFileSync(this.#readingStatePath, 'utf8'));
+      } catch {
+        this.#readingState = null;
+      }
+    }
+    return this;
+  }
+
+  listPapers() {
+    return [...this.#papers.values()]
+      .sort((a, b) => (b.ingestedAt || 0) - (a.ingestedAt || 0))
+      .map((p) => ({
+        id: p.id,
+        kind: p.kind || 'pdf',
+        label: p.label,
+        pillLabel: p.pillLabel,
+        date: p.date,
+        ingestedAt: p.ingestedAt,
+        articleCount: Array.isArray(p.articles) ? p.articles.length : 0,
+        textPath: p.textPath || '',
+        sourcePath: p.sourcePath || '',
+      }));
+  }
+
+  getPaper(id) {
+    return this.#papers.get(String(id || '').trim().toLowerCase()) || null;
+  }
+
+  getPrimaryPdfPaper() {
+    const pdfs = [...this.#papers.values()]
+      .filter((p) => p.kind === 'pdf')
+      .sort((a, b) => (b.ingestedAt || 0) - (a.ingestedAt || 0));
+    return pdfs[0] || null;
+  }
+
+  getReadingState() {
+    return this.#readingState ? { ...this.#readingState } : null;
+  }
+
+  setReadingState({ paperId, articleIndex = 1, chunkIndex = 0 } = {}) {
+    if (!paperId) throw new TypeError('paperId is required');
+    this.#readingState = {
+      paperId: String(paperId),
+      articleIndex: Math.max(1, Number(articleIndex) || 1),
+      chunkIndex: Math.max(0, Number(chunkIndex) || 0),
+      updatedAt: Date.now(),
+    };
+    atomicWrite(this.#readingStatePath, JSON.stringify(this.#readingState, null, 2));
+    this.#writeDigest();
+    return this.getReadingState();
+  }
+
+  async ingestPdf({ filePath, filename = '', title = '' } = {}) {
+    if (!filePath || !fs.existsSync(filePath)) {
+      throw new Error(`PDF file not found: ${filePath || '(empty)'}`);
+    }
+    const meta = detectPaperMeta(filename || filePath, title);
+    const rawText = await this.#extractPdfFn(filePath);
+    const cleaned = cleanText(rawText);
+    if (!cleaned) {
+      throw new Error(`No readable text extracted from ${path.basename(filePath)}`);
+    }
+
+    const sections = extractSectionsFromPdfText(rawText);
+    fs.mkdirSync(this.#papersDir, { recursive: true, mode: 0o700 });
+    const textPath = path.join(this.#papersDir, `${meta.id}.txt`);
+    const metaPath = path.join(this.#papersDir, `${meta.id}.json`);
+    atomicWrite(textPath, cleaned);
+
+    const paper = {
+      id: meta.id,
+      kind: 'pdf',
+      label: meta.label,
+      pillLabel: meta.pillLabel,
+      date: meta.date,
+      sourcePath: filePath,
+      textPath,
+      ingestedAt: Date.now(),
+      totalChars: cleaned.length,
+      articles: sections.map((s) => ({
+        index: s.index,
+        page: s.page,
+        title: s.title,
+        summary: s.summary,
+      })),
+    };
+    atomicWrite(metaPath, JSON.stringify(paper, null, 2));
+    this.#papers.set(paper.id, paper);
+    this.#writeDigest();
+    return paper;
+  }
+
+  async refreshNewsSources({ sources = ['20min', 'derbund'], limit = 10 } = {}) {
+    const results = {};
+    const wanted = new Set(sources.map((s) => String(s).toLowerCase()));
+
+    if (wanted.has('20min')) {
+      try {
+        const res = await this.#fetchFn(DEFAULT_20MIN_RSS_URL, {
+          headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const xml = await res.text();
+        const items = parseRssItems(xml, { source: '20min', limit });
+        const paper = {
+          id: '20min',
+          kind: 'feed',
+          label: '20 Minuten',
+          pillLabel: '📰 20 Min bereit',
+          date: new Date().toISOString().slice(0, 10),
+          ingestedAt: Date.now(),
+          articles: items,
+        };
+        atomicWrite(path.join(this.#papersDir, '20min.json'), JSON.stringify(paper, null, 2));
+        this.#papers.set('20min', paper);
+        results['20min'] = { ok: true, count: items.length };
+      } catch (err) {
+        results['20min'] = { ok: false, error: err?.message || String(err) };
+      }
+    }
+
+    if (wanted.has('derbund')) {
+      try {
+        const res = await this.#fetchFn(DEFAULT_DERBUND_NEWS_XML_URL, {
+          headers: { Accept: 'application/xml, text/xml' },
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const xml = await res.text();
+        const items = parseNewsSitemapItems(xml, { source: 'derbund', limit });
+        const paper = {
+          id: 'derbund',
+          kind: 'feed',
+          label: 'Der Bund',
+          pillLabel: '📰 Bund bereit',
+          date: new Date().toISOString().slice(0, 10),
+          ingestedAt: Date.now(),
+          articles: items,
+        };
+        atomicWrite(path.join(this.#papersDir, 'derbund.json'), JSON.stringify(paper, null, 2));
+        this.#papers.set('derbund', paper);
+        results.derbund = { ok: true, count: items.length };
+      } catch (err) {
+        results.derbund = { ok: false, error: err?.message || String(err) };
+      }
+    }
+
+    this.#writeDigest();
+    return results;
+  }
+
+  clearPaper(id) {
+    const cleanId = String(id || '').trim().toLowerCase();
+    const removed = this.#papers.delete(cleanId);
+    for (const ext of ['.json', '.txt']) {
+      const p = path.join(this.#papersDir, `${cleanId}${ext}`);
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+    if (this.#readingState?.paperId === cleanId) {
+      this.#readingState = null;
+      try {
+        if (fs.existsSync(this.#readingStatePath)) fs.unlinkSync(this.#readingStatePath);
+      } catch {
+        // ignore
+      }
+    }
+    this.#writeDigest();
+    return removed;
+  }
+
+  /**
+   * Builds a compact German digest for the Live 4 system instruction so Lucia gets
+   * sub-second voice conversation on headlines and knows what papers are ready.
+   */
+  buildLiveDigest({ maxChars = MAX_LIVE_DIGEST_CHARS } = {}) {
+    if (this.#papers.size === 0) return '';
+    const lines = [];
+    const ordered = [...this.#papers.values()].sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'pdf' ? -1 : 1;
+      return (b.ingestedAt || 0) - (a.ingestedAt || 0);
+    });
+
+    for (const paper of ordered) {
+      const header = paper.kind === 'pdf'
+        ? `Bereitliegende Zeitung: ${paper.label} vom ${paper.date} (Volltext: ${paper.textPath})`
+        : `Aktuelle Online-News: ${paper.label} (${paper.date})`;
+      lines.push(header);
+      const maxItems = paper.kind === 'pdf' ? 12 : 6;
+      for (const art of (paper.articles || []).slice(0, maxItems)) {
+        const snippet = art.summary ? ` — ${art.summary.slice(0, 110)}` : '';
+        lines.push(`- [${art.index}] ${art.title}${snippet}`);
+      }
+      lines.push('');
+    }
+
+    if (this.#readingState?.paperId) {
+      lines.push(
+        `Lesezeichen: ${this.#readingState.paperId}, Artikel ${this.#readingState.articleIndex}, Abschnitt ${this.#readingState.chunkIndex + 1}.`
+      );
+    }
+
+    return lines.join('\n').trim().slice(0, maxChars).trim();
+  }
+
+  #writeDigest() {
+    const digest = this.buildLiveDigest();
+    if (!digest) {
+      try {
+        if (fs.existsSync(this.#digestPath)) fs.unlinkSync(this.#digestPath);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    atomicWrite(this.#digestPath, `${digest}\n`);
+  }
+
+  /**
+   * Quietly updates the Simple-Face pinned actions so a paper pill (e.g. "📰 NZZ bereit")
+   * is shown ONLY when a PDF paper is ready, preserving existing caregiver pills.
+   */
+  syncPaperPill(uiProfileStore, { nowMs = Date.now() } = {}) {
+    if (!uiProfileStore?.getProfile || !uiProfileStore?.update) return null;
+    const current = uiProfileStore.getProfile();
+    const baseActions = (current.pinnedActions || []).filter((a) => !PAPER_PILL_RE.test(a.label));
+    const primary = this.getPrimaryPdfPaper();
+
+    const nextActions = primary
+      ? [
+          ...baseActions.slice(0, MAX_PINNED_ACTIONS - 1),
+          {
+            label: primary.pillLabel,
+            prompt: `Die ${primary.label} vom ${primary.date} liegt bereit. Gib mir einen kurzen, ruhigen Überblick über die wichtigsten Themen und frag mich, welchen Artikel ich hören möchte.`,
+          },
+        ]
+      : baseActions;
+
+    return uiProfileStore.update({ pinnedActions: nextActions }, { nowMs });
+  }
+}

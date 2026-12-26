@@ -258,6 +258,7 @@ export function buildLiveSystemInstruction({
   mode = 'voice',
   enableBrainHandoff = false,
   includeTaskControls = false,
+  readingContext = '',
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const langMatch = String(language || '').trim().toLowerCase().match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*/);
@@ -303,33 +304,52 @@ export function buildLiveSystemInstruction({
         : 'Only call cancel_task when the user explicitly asks to stop or abort a running background task, and call steer_task to redirect or refine it.')
     : '';
 
+  const cleanReading = String(readingContext || '').trim();
+  const readingNote = cleanReading
+    ? (isGerman
+        ? [
+            'Zeitungs-Vorlesemodus: Wenn der Nutzer über die bereitliegende Zeitung oder aktuelle Nachrichten sprechen oder einen Artikel hören möchte, nutze die Übersicht unten direkt für schnelle Antworten.',
+            'Beim Vorlesen eines Artikels lies ruhig und abschnittweise vor (2 bis 3 kurze Absätze auf einmal) und frage danach sanft, ob du weiterlesen, etwas einfacher erklären oder zum nächsten Artikel wechseln sollst.',
+            'Wenn der Nutzer den vollständigen Artikeltext, Details außerhalb der Übersicht oder aktuelle Online-Artikel (z. B. 20 Minuten oder Der Bund) möchte, rufe hand_off_to_brain mit kind "files" auf.',
+            `---\n${cleanReading}\n---`,
+          ].join(' ')
+        : [
+            'Newspaper reader mode: When the user asks about the ready newspaper or current news, use the digest below directly for fast answers.',
+            'When reading an article aloud, read calmly in chunks of 2 to 3 short paragraphs at a time, then gently ask whether to continue, explain anything, or move to the next article.',
+            'If the user wants the full article text, details beyond the digest, or fresh online news (e.g. 20 Minuten or Der Bund), call hand_off_to_brain with kind "files".',
+            `---\n${cleanReading}\n---`,
+          ].join(' '))
+    : '';
+
   if (cleanProfile === 'simple') {
     if (isGerman) {
       return [
         SIMPLE_CALM_GERMAN_INSTRUCTION,
         langGuard,
         timeContext,
-        'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen.',
+        'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen (außer beim abschnittweisen Vorlesen eines Zeitungsartikels).',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
         handoffNote,
         taskControlNote,
+        readingNote,
       ].filter(Boolean).join(' ');
     }
     return [
       SIMPLE_CALM_ENGLISH_INSTRUCTION,
       langGuard,
       timeContext,
-      'Reply in 2 to 4 short, warm, easy-to-follow sentences.',
+      'Reply in 2 to 4 short, warm, easy-to-follow sentences (except when reading a newspaper article aloud in chunks).',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
       handoffNote,
       taskControlNote,
+      readingNote,
     ].filter(Boolean).join(' ');
   }
 
   const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
-  return [base, langGuard, timeContext, handoffNote, taskControlNote].filter(Boolean).join(' ');
+  return [base, langGuard, timeContext, handoffNote, taskControlNote, readingNote].filter(Boolean).join(' ');
 }
 
 export function buildGeminiBidiSetupMessage({
@@ -340,6 +360,7 @@ export function buildGeminiBidiSetupMessage({
   localVoice = '',
   enableBrainHandoff = false,
   includeTaskControls = false,
+  readingContext = '',
 } = {}) {
   const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
   const resolvedModel = resolveLiveModel({ mode: cleanMode, model });
@@ -353,6 +374,7 @@ export function buildGeminiBidiSetupMessage({
     mode: cleanMode,
     enableBrainHandoff: handoffEnabled,
     includeTaskControls: taskControlsEnabled,
+    readingContext: cleanMode === 'voice' ? readingContext : '',
   });
 
   const generationConfig = cleanMode === 'transcribe'
@@ -438,6 +460,7 @@ export class LiveVoiceProxy {
   #stateDir;
   #bridgeToken;
   #uiProfileStore;
+  #newspaperStore;
   #upstreamUrl;
   #constrainedWsUrl;
   #authTokenUrl;
@@ -450,6 +473,7 @@ export class LiveVoiceProxy {
     stateDir = '',
     bridgeToken = '',
     uiProfileStore = null,
+    newspaperStore = null,
     upstreamUrl = DEFAULT_GEMINI_LIVE_WS_URL,
     constrainedWsUrl = DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL,
     authTokenUrl = DEFAULT_GEMINI_AUTH_TOKEN_URL,
@@ -460,6 +484,7 @@ export class LiveVoiceProxy {
     this.#stateDir = String(stateDir || '').trim();
     this.#bridgeToken = String(bridgeToken || '');
     this.#uiProfileStore = uiProfileStore;
+    this.#newspaperStore = newspaperStore;
     this.#upstreamUrl = String(upstreamUrl || DEFAULT_GEMINI_LIVE_WS_URL).trim();
     this.#constrainedWsUrl = String(constrainedWsUrl || DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL).trim();
     this.#authTokenUrl = String(authTokenUrl || DEFAULT_GEMINI_AUTH_TOKEN_URL).trim();
@@ -548,12 +573,14 @@ export class LiveVoiceProxy {
     const voiceName = resolveLiveVoiceName(sherpaVoice);
     const speakingRate = uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE;
     const taskControlsEnabled = Boolean(includeTaskControls);
+    const readingContext = this.#newspaperStore?.buildLiveDigest?.() || '';
     const systemInstruction = buildLiveSystemInstruction({
       uiProfile,
       language,
       mode: 'voice',
       enableBrainHandoff: true,
       includeTaskControls: taskControlsEnabled,
+      readingContext,
     });
 
     const nowMs = Date.now();
@@ -731,6 +758,7 @@ export class LiveVoiceProxy {
 
     const voiceName = resolveLiveVoiceName(localVoice);
     const speakingRate = uiProfile === 'simple' ? SIMPLE_SPEAKING_RATE : STANDARD_SPEAKING_RATE;
+    const readingContext = mode === 'voice' ? (this.#newspaperStore?.buildLiveDigest?.() || '') : '';
     const setupMessage = buildGeminiBidiSetupMessage({
       model: resolvedModel,
       mode,
@@ -739,6 +767,7 @@ export class LiveVoiceProxy {
       localVoice,
       enableBrainHandoff,
       includeTaskControls,
+      readingContext,
     });
 
     const session = {

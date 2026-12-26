@@ -27,6 +27,7 @@ import { PailaSkillManager } from './skill-manager.mjs';
 import { VoiceAdvisor } from './voice-advisor.mjs';
 import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
+import { NewspaperStore } from './newspaper-store.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -125,6 +126,7 @@ export function createBrainRuntime(
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
   const uiProfileStore = new UiProfileStore({ stateDir: cfg.stateDir }).load();
+  const newspaperStore = new NewspaperStore({ stateDir: cfg.stateDir, fetchFn }).load();
   const deviceLocale = detectDeviceLocale();
   const proposalLang = deviceLocale.toLowerCase().startsWith('de') ? 'de' : 'en';
   const runner = agyRunner ?? new AgyRunner(cfg.agy);
@@ -674,6 +676,22 @@ export function createBrainRuntime(
       const order = orderStore.createOrder({ prompt, source: source || 'telegram' });
       return executeOrder(order);
     },
+    onDocument: async ({ filePath, filename, caption }) => {
+      try {
+        const paper = await newspaperStore.ingestPdf({
+          filePath,
+          filename,
+          title: caption || '',
+        });
+        newspaperStore.syncPaperPill(uiProfileStore);
+        const reply = proposalLang === 'de'
+          ? `📰 ${paper.label} (${paper.date}) geladen (${paper.articles.length} Abschnitte). Option «${paper.pillLabel}» ist jetzt still auf dem Bildschirm bereit.`
+          : `📰 ${paper.label} (${paper.date}) loaded (${paper.articles.length} sections). Option "${paper.pillLabel}" is now quietly ready on screen.`;
+        return { ok: true, paper, reply };
+      } catch (err) {
+        return { ok: false, error: err?.message || 'PDF ingest failed' };
+      }
+    },
     onSupport: ({ note, channel }) => requestHubSupport({ note, channel }),
     onHelperProposal: (payload) => handleHelperProposal(payload),
     onProposalDecision: (payload) => decideHelperProposal({ ...payload, asyncExecution: true }),
@@ -790,6 +808,7 @@ export function createBrainRuntime(
     stateDir: cfg.stateDir,
     bridgeToken: cfg.bridgeToken,
     uiProfileStore,
+    newspaperStore,
     fetchFn,
   });
 
@@ -800,6 +819,7 @@ export function createBrainRuntime(
     orderStore,
     proposalStore,
     uiProfileStore,
+    newspaperStore,
     agyRunner: runner,
     httpRunner: httpAgent,
     runnerBackend,

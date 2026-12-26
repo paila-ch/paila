@@ -184,6 +184,7 @@ export class CompanionApiServer {
   #voiceAdvisor;
   #liveVoiceProxy;
   #uiProfileStore;
+  #newspaperStore;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -210,6 +211,7 @@ export class CompanionApiServer {
     voiceAdvisor = null,
     liveVoiceProxy = null,
     uiProfileStore = null,
+    newspaperStore = null,
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -238,6 +240,7 @@ export class CompanionApiServer {
     this.#voiceAdvisor = voiceAdvisor;
     this.#liveVoiceProxy = liveVoiceProxy;
     this.#uiProfileStore = uiProfileStore;
+    this.#newspaperStore = newspaperStore;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -505,6 +508,98 @@ export class CompanionApiServer {
         });
       }
       return sendJson(res, body.approve ? 202 : 200, result);
+    }
+
+    if (method === 'GET' && pathname === '/papers') {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        papers: this.#newspaperStore.listPapers(),
+        readingState: this.#newspaperStore.getReadingState(),
+        digest: this.#newspaperStore.buildLiveDigest(),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/papers/ingest') {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      const body = await readJsonBody(req);
+      const filePath = String(body.path || body.filePath || '').trim();
+      if (!filePath) {
+        return sendJson(res, 400, { ok: false, error: 'path is required' });
+      }
+      try {
+        const paper = await this.#newspaperStore.ingestPdf({
+          filePath,
+          filename: String(body.filename || '').trim(),
+          title: String(body.title || '').trim(),
+        });
+        const uiProfile = this.#uiProfileStore
+          ? this.#newspaperStore.syncPaperPill(this.#uiProfileStore)
+          : null;
+        return sendJson(res, 200, {
+          ok: true,
+          paper: {
+            id: paper.id,
+            label: paper.label,
+            pillLabel: paper.pillLabel,
+            date: paper.date,
+            articleCount: paper.articles.length,
+            textPath: paper.textPath,
+          },
+          uiProfile,
+        });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'PDF ingest failed' });
+      }
+    }
+
+    if (method === 'POST' && pathname === '/papers/refresh-news') {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      const body = await readJsonBody(req).catch(() => ({}));
+      const sources = Array.isArray(body?.sources) ? body.sources : ['20min', 'derbund'];
+      const limit = Math.max(1, Math.min(20, Number(body?.limit) || 10));
+      const results = await this.#newspaperStore.refreshNewsSources({ sources, limit });
+      return sendJson(res, 200, {
+        ok: true,
+        results,
+        papers: this.#newspaperStore.listPapers(),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/papers/reading-state') {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      const body = await readJsonBody(req);
+      try {
+        const readingState = this.#newspaperStore.setReadingState({
+          paperId: body.paperId,
+          articleIndex: body.articleIndex,
+          chunkIndex: body.chunkIndex,
+        });
+        return sendJson(res, 200, { ok: true, readingState });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid reading state' });
+      }
+    }
+
+    const deletePaperMatch = pathname.match(/^\/papers\/([^/]+)$/);
+    if (method === 'DELETE' && deletePaperMatch) {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      const id = decodeURIComponent(deletePaperMatch[1]);
+      const removed = this.#newspaperStore.clearPaper(id);
+      const uiProfile = this.#uiProfileStore
+        ? this.#newspaperStore.syncPaperPill(this.#uiProfileStore)
+        : null;
+      return sendJson(res, 200, { ok: true, removed, uiProfile });
     }
 
     if (method === 'POST' && pathname === '/uploads') {
