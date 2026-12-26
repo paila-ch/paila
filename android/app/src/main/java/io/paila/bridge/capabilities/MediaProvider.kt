@@ -31,6 +31,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Size
 import io.paila.bridge.ui.PailaHumanFormatter
 import io.paila.bridge.ui.PailaTheme
+import io.paila.bridge.ui.UiLocale
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -585,7 +586,13 @@ class MediaProvider(private val context: Context) {
             }
             val gen = speechGeneration
             val previousVoice = try { engine.voice } catch (_: Exception) { null }
-            val targetLocale = resolveSupportedLocale(engine, locale)
+            // Without an explicit locale (e.g. replies spoken by the Brain) the text itself picks the voice.
+            val requestedLocale = locale ?: when (PailaHumanFormatter.detectSpeechLanguage(spokenText)) {
+                UiLocale.DE -> Locale.GERMAN
+                UiLocale.EN -> Locale.ENGLISH
+                null -> null
+            }
+            val targetLocale = resolveSupportedLocale(engine, requestedLocale)
             val switched = targetLocale != null && try {
                 engine.setLanguage(targetLocale) >= TextToSpeech.LANG_AVAILABLE
             } catch (_: Exception) {
@@ -627,7 +634,7 @@ class MediaProvider(private val context: Context) {
                 errorMsg = e.message ?: e.javaClass.simpleName
                 TextToSpeech.ERROR
             } finally {
-                if (switched && locale != null) {
+                if (switched && requestedLocale != null) {
                     try {
                         val prevLoc = previousVoice?.locale
                         if (previousVoice != null && prevLoc != null &&

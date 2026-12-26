@@ -606,4 +606,24 @@ class PailaHumanFormatterTest {
             }
         }
     }
+
+    @Test
+    fun speechLanguageFollowsTheTextNotTheUi() {
+        val de = listOf(
+            "Der Gemeinderat der Stadt Bern ist gegen eine Beschattung des Bundesplatzes.",
+            "In Zug stand die Feldstrasse nach einem Wasserleitungsbruch unter Wasser.",
+            "Trump kauft das Hauptquartier des Roten Kreuzes zum Discountpreis",
+            "Online-News: 20 Minuten. Woher der Winterspeck kommt"
+        )
+        val en = listOf(
+            "I'm awake and here for you.",
+            "The weather in Zürich is mild today.",
+            "Your next appointment is with Dr. Müller at 10."
+        )
+        de.forEach { assertEquals(it, UiLocale.DE, PailaHumanFormatter.detectSpeechLanguage(it)) }
+        en.forEach { assertEquals(it, UiLocale.EN, PailaHumanFormatter.detectSpeechLanguage(it)) }
+        listOf("", "42", "OK", "PAILA").forEach {
+            assertEquals(it, null, PailaHumanFormatter.detectSpeechLanguage(it))
+        }
+    }
 }

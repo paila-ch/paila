@@ -500,6 +500,13 @@ class MainActivity : Activity() {
 
     private fun javaLocale(): Locale = if (locale == UiLocale.DE) Locale.GERMAN else Locale.ENGLISH
 
+    /** Voice language for read-aloud content (chat replies, newspapers); falls back to the UI language. */
+    private fun speechLocale(text: String): Locale = when (PailaHumanFormatter.detectSpeechLanguage(text)) {
+        UiLocale.DE -> Locale.GERMAN
+        UiLocale.EN -> Locale.ENGLISH
+        null -> javaLocale()
+    }
+
     private fun hasVisibleDraft(view: View): Boolean = when {
         view.visibility != View.VISIBLE -> false
         view is EditText -> !view.text.isNullOrBlank()
@@ -941,10 +948,9 @@ class MainActivity : Activity() {
         val clean = text.trim()
         if (clean.isBlank()) return
         val media = PailaBridgeService.activeMediaProvider ?: return
-        val lang = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
         media.speak(
             text = clean,
-            locale = lang,
+            locale = speechLocale(clean),
             rate = PailaTheme.ttsRate(this),
             flush = true
         )
@@ -3538,8 +3544,7 @@ class MainActivity : Activity() {
                             if (media.isSpeaking() && media.activeSpeechTag() == msgSpeakTag) {
                                 media.stopSpeaking()
                             } else {
-                                val loc = if (locale == UiLocale.DE) java.util.Locale.GERMAN else java.util.Locale.ENGLISH
-                                media.speak(msg.text, loc, flush = true, tag = msgSpeakTag)
+                                media.speak(msg.text, speechLocale(msg.text), flush = true, tag = msgSpeakTag)
                             }
                         }
                     }

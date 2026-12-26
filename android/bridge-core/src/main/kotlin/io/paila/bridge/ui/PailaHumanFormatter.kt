@@ -376,6 +376,38 @@ object PailaHumanFormatter {
         return WHITESPACE_RUN.replace(noEmph, " ").trim()
     }
 
+    private val SPEECH_WORD_RE = Regex("\\p{L}+")
+    private val GERMAN_CUES = setOf(
+        "der", "die", "das", "den", "dem", "des", "ein", "eine", "einen", "einem", "einer", "und", "oder", "aber",
+        "ist", "sind", "wird", "werden", "wurde", "hat", "haben", "nicht", "auch", "auf", "aus", "bei", "mit",
+        "nach", "von", "vom", "zu", "zum", "zur", "für", "über", "im", "ich", "du", "sie", "wir", "dir", "dich",
+        "mir", "es", "sich", "wie", "wenn", "dass", "noch", "heute", "guten", "kein", "keine"
+    )
+    private val ENGLISH_CUES = setOf(
+        "the", "a", "an", "and", "or", "but", "is", "are", "be", "been", "has", "have", "had", "not", "of", "to",
+        "for", "with", "from", "on", "at", "by", "it", "its", "this", "that", "these", "you", "your", "i", "my",
+        "me", "we", "our", "they", "he", "she", "will", "would", "can", "could", "do", "does", "what", "there", "today"
+    )
+
+    /**
+     * Language to read [text] aloud in. The content decides, not the UI language: an English UI still
+     * reads a German newspaper with a German voice. Returns null when the text gives no clear signal.
+     */
+    fun detectSpeechLanguage(text: String): UiLocale? {
+        var de = 0
+        var en = 0
+        for (m in SPEECH_WORD_RE.findAll(text.take(4_000))) {
+            val word = m.value.lowercase(Locale.ROOT)
+            if (word in GERMAN_CUES) de += 1
+            if (word in ENGLISH_CUES) en += 1
+        }
+        return when {
+            de > en -> UiLocale.DE
+            en > de -> UiLocale.EN
+            else -> null
+        }
+    }
+
     /**
      * Converts a Markdown/chat reply into clean, natural-sounding text for TTS:
      * strips formatting symbols, URLs, and emojis, and inserts pauses at headings,

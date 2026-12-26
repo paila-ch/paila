@@ -58,6 +58,7 @@ PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir
 | `dev_unlocked` | boolean | `false` (7 taps on the Settings version line; "Hide Developer drawer" resets it) |
 | `tts_voice` | `system`, `dii`, `kerstin`, `thorsten`, or validated catalog model ID | unset → `system`, unless Sherpa-ONNX is the only/default engine |
 | `tts_voice_label` | display label string (≤ 80 chars) | empty (used for dynamic catalog voices) |
+| *(speech language)* | not a preference: read-aloud detects German or English from the text and falls back to the UI language, so German newspapers use a German voice under an English UI | automatic |
 | `tts_rate` | float `0.5`–`1.5` | `0.7` in Simple mode, else `1.0` (used by `phone.audio_speak` when no `rate` is passed) |
 | `stt_mode` | `system`, `in_app` | `system` |
 | `support_hub_url` | http(s) URL | `https://hub.paila.io` |
