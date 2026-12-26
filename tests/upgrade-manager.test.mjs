@@ -707,3 +707,30 @@ test('scripts/release.sh --dry-run validates clean main branch and prints releas
   assert.match(stdout, /git push origin main:stable/);
   assert.match(stdout, /PAILA_UPDATE_CHANNEL=stable/);
 });
+
+test('markCurrentVerified adopts a newer HEAD commit instead of leaving pendingVerification wedged', (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-verify-adopt-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const stateDir = path.join(tmpRoot, 'state');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'upgrade-state.json'), JSON.stringify({
+    lastInstalledCommit: '0ac04fc79977b64c76ec6c595482c28a9038c62b',
+    pendingVerification: true,
+    verifiedAt: null,
+    installedAtMs: 1_700_000_000_000,
+  }));
+
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome: tmpRoot,
+    repoRoot: tmpRoot,
+    processStartedAtMs: 1_700_000_060_000,
+    nowFn: () => 1_700_000_120_000,
+  });
+
+  mgr.markCurrentVerified('e805312');
+  const st = mgr.getState();
+  assert.equal(st.pendingVerification, false);
+  assert.equal(st.lastInstalledCommit, 'e805312');
+  assert.ok(st.verifiedAt);
+});
