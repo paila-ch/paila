@@ -404,7 +404,142 @@ export class NewspaperStore {
   }
 
   getPaper(id) {
-    return this.#papers.get(String(id || '').trim().toLowerCase()) || null;
+    const cleanId = String(id || '').trim().toLowerCase();
+    if (!isValidPaperId(cleanId)) return null;
+    return this.#papers.get(cleanId) || null;
+  }
+
+  /**
+   * Returns a specific 1-based section/page from a stored PDF paper (never via shell/agy).
+   */
+  getSectionText(paperId, sectionIndex = 1) {
+    const paper = this.getPaper(paperId);
+    if (!paper || paper.kind !== 'pdf' || !paper.textPath) return null;
+    const textPath = this.#resolvePaperFilePath(paper.id, '.txt');
+    if (!textPath || !fs.existsSync(textPath)) return null;
+    try {
+      const raw = fs.readFileSync(textPath, 'utf8');
+      const sections = extractSectionsFromPdfText(raw);
+      const idx = Math.max(1, Math.floor(Number(sectionIndex) || 1));
+      const found = sections.find((s) => s.index === idx) || sections[idx - 1] || null;
+      return found ? { index: found.index, page: found.page, title: found.title, text: found.text } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Finds the most relevant sections of a stored PDF paper by keyword overlap,
+   * bounded by `maxChars` so isolated LLM calls stay fast and compact.
+   */
+  findRelevantSections(paperId, query, { limit = 3, maxChars = 12_000 } = {}) {
+    const paper = this.getPaper(paperId);
+    if (!paper || paper.kind !== 'pdf' || !paper.textPath) return [];
+    const textPath = this.#resolvePaperFilePath(paper.id, '.txt');
+    if (!textPath || !fs.existsSync(textPath)) return [];
+    try {
+      const raw = fs.readFileSync(textPath, 'utf8');
+      const sections = extractSectionsFromPdfText(raw);
+      if (sections.length === 0) return [];
+
+      const stop = new Set(['der', 'die', 'das', 'und', 'oder', 'aber', 'mit', 'von', 'für', 'aus', 'über', 'was', 'wie', 'wer', 'gibt', 'steht', 'heute', 'bitte', 'lies', 'mir', 'den', 'dem', 'ein', 'eine', 'einen', 'einer', 'nzz', 'zeitung', 'artikel', 'themen', 'kurz', 'überblick']);
+      const tokens = String(query || '')
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter((t) => t.length >= 3 && !stop.has(t));
+
+      const scored = sections.map((s) => {
+        const hay = `${s.title}\n${s.text}`.toLowerCase();
+        let score = 0;
+        for (const tok of tokens) {
+          if (s.title.toLowerCase().includes(tok)) score += 4;
+          else if (hay.includes(tok)) score += 1;
+        }
+        return { section: s, score };
+      });
+
+      const positive = scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
+      if (positive.length === 0) return [];
+
+      const out = [];
+      let budget = maxChars;
+      for (const { section } of positive.slice(0, Math.max(1, limit))) {
+        if (budget <= 200) break;
+        const snippet = section.text.slice(0, Math.min(4500, budget)).trim();
+        out.push({ index: section.index, page: section.page, title: section.title, text: snippet });
+        budget -= snippet.length;
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * SSRF-safe fetcher for full free article text from 20 Minuten or Der Bund only.
+   */
+  async fetchArticleText(rawUrl, { maxBytes = 1_500_000 } = {}) {
+    const allowedHosts = new Set(['www.20min.ch', '20min.ch', 'www.derbund.ch', 'derbund.ch']);
+    const validateArticleUrl = (candidate) => {
+      let parsed;
+      try {
+        parsed = new URL(String(candidate || '').trim());
+      } catch {
+        throw new TypeError('Invalid article URL');
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new TypeError('Article URL must use https:');
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (!allowedHosts.has(host)) {
+        throw new TypeError(`Disallowed article host: ${host}`);
+      }
+      return parsed;
+    };
+
+    const maxRedirects = 5;
+    let current = validateArticleUrl(rawUrl);
+    let res = null;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      res = await this.#fetchFn(current.toString(), {
+        redirect: 'manual',
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
+        },
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers?.get?.('location');
+        if (!location) {
+          throw new Error(`Article redirect (${res.status}) missing Location header`);
+        }
+        if (hop === maxRedirects) {
+          throw new Error('Too many article redirects');
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(location, current);
+        } catch {
+          throw new TypeError('Invalid article redirect URL');
+        }
+        current = validateArticleUrl(nextUrl.toString());
+        continue;
+      }
+      break;
+    }
+    if (res?.url) {
+      current = validateArticleUrl(res.url);
+    }
+    if (!res?.ok) {
+      throw new Error(`Article HTTP ${res?.status}`);
+    }
+    const host = current.hostname.toLowerCase();
+    const html = (await res.text()).slice(0, maxBytes);
+    if (host.includes('20min.ch')) {
+      return { text: extract20MinArticleText(html), paywalled: false };
+    }
+    return extractDerBundArticleText(html);
   }
 
   getPrimaryPdfPaper() {
@@ -418,7 +553,7 @@ export class NewspaperStore {
     return this.#readingState ? { ...this.#readingState } : null;
   }
 
-  setReadingState({ paperId, articleIndex = 1, chunkIndex = 0 } = {}) {
+  setReadingState({ paperId, articleIndex = 1, chunkIndex = 0, overview = false } = {}) {
     const cleanId = String(paperId || '').trim().toLowerCase();
     if (!cleanId) throw new TypeError('paperId is required');
     if (!PAPER_ID_RE.test(cleanId)) throw new TypeError('Invalid paperId');
@@ -426,6 +561,7 @@ export class NewspaperStore {
       paperId: cleanId,
       articleIndex: Math.max(1, Number(articleIndex) || 1),
       chunkIndex: Math.max(0, Number(chunkIndex) || 0),
+      ...(overview === true ? { overview: true } : {}), // only headlines read so far
       updatedAt: Date.now(),
     };
     atomicWrite(this.#readingStatePath, JSON.stringify(this.#readingState, null, 2));
@@ -617,9 +753,8 @@ export class NewspaperStore {
     for (const paper of ordered) {
       const safeLabel = stripControlChars(paper.label);
       const safeDate = stripControlChars(paper.date);
-      const safeTextPath = stripControlChars(paper.textPath);
       const header = paper.kind === 'pdf'
-        ? `Bereitliegende Zeitung: ${safeLabel} vom ${safeDate} (Volltext: ${safeTextPath})`
+        ? `Bereitliegende Zeitung: ${safeLabel} vom ${safeDate}`
         : `Aktuelle Online-News: ${safeLabel} (${safeDate})`;
       lines.push(header);
       const maxItems = paper.kind === 'pdf' ? 12 : 6;

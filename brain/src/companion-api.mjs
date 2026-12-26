@@ -4,6 +4,7 @@ import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { isValidPaperId } from './newspaper-store.mjs';
+import { answerPaperQuestion } from './newspaper-reader.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
@@ -571,6 +572,48 @@ export class CompanionApiServer {
         results,
         papers: this.#newspaperStore.listPapers(),
       });
+    }
+
+    if (method === 'POST' && pathname === '/papers/ask') {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      const body = await readJsonBody(req);
+      const prompt = String(body.prompt || body.question || '').trim();
+      if (!prompt) {
+        return sendJson(res, 400, { ok: false, error: 'prompt is required' });
+      }
+      const uiProfile = this.#uiProfileStore?.getProfile?.()?.profile || 'simple';
+      const language = String(body.language || 'de').trim() || 'de';
+      const answer = await answerPaperQuestion({
+        prompt,
+        newspaperStore: this.#newspaperStore,
+        httpRunner: this.#httpRunner,
+        uiProfile,
+        language,
+      });
+      return sendJson(res, answer.ok ? 200 : 502, answer);
+    }
+
+    const sectionPaperMatch = pathname.match(/^\/papers\/([^/]+)\/section\/(\d+)$/);
+    if (method === 'GET' && sectionPaperMatch) {
+      if (!this.#newspaperStore) {
+        return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
+      }
+      let id;
+      try {
+        id = decodeURIComponent(sectionPaperMatch[1]).trim().toLowerCase();
+      } catch {
+        return sendJson(res, 400, { ok: false, error: 'Invalid paper id' });
+      }
+      if (!isValidPaperId(id)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid paper id' });
+      }
+      const section = this.#newspaperStore.getSectionText(id, Number(sectionPaperMatch[2]));
+      if (!section) {
+        return sendJson(res, 404, { ok: false, error: 'Section not found' });
+      }
+      return sendJson(res, 200, { ok: true, section });
     }
 
     if (method === 'POST' && pathname === '/papers/reading-state') {

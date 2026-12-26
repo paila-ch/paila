@@ -28,6 +28,7 @@ import { VoiceAdvisor } from './voice-advisor.mjs';
 import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 import { NewspaperStore } from './newspaper-store.mjs';
+import { isPaperReadingRequest, answerPaperQuestion } from './newspaper-reader.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -273,26 +274,49 @@ export function createBrainRuntime(
         }
       };
 
+      let isIsolatedPaper = false;
       try {
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
+        const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
+        // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
+        // untrusted newspaper text can never reach privileged `agy` or its local tools.
+        // Only exclude synthetic audio-clip placeholders whose text is not a transcript yet.
+        if (!isSyntheticVoicePromptText(promptText) && isPaperReadingRequest(promptText, newspaperStore)) {
+          isIsolatedPaper = true;
+          orderStore.addStep(orderId, { label: 'Reading paper (isolated)', ok: true });
+          if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
+            return orderStore.finalizeDraftMessage(orderId, '');
+          }
+          res = await answerPaperQuestion({
+            prompt: promptText,
+            newspaperStore,
+            httpRunner: httpAgent,
+            uiProfile: activeUiProfile,
+            language: proposalLang,
+            signal: abortController.signal,
+          });
+        } else {
         let effectivePrompt = promptText;
         if (isVoiceTurn) {
           effectivePrompt = `${effectivePrompt}\n\n[Format: On your very first line, output ONLY "[TRANSCRIPT] " followed by a verbatim transcript of the user's voice message (no quotes or extra labels), then a blank line, then your reply.]`;
         }
-        const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
         if (activeUiProfile === 'simple') {
           effectivePrompt = `${effectivePrompt}\n\n[Style: Simple mode for an elderly user. Reply in 2-4 short, warm, plain sentences in the user's language. No markdown, no bullet lists, no file paths, no links, no email addresses, no technical notes, and never mention any audio filename.]`;
           try {
             const recentOrders = orderStore
               .listOrders({ limit: 8 })
-              .filter((o) => o && o.id !== orderId && o.status === 'done')
+              .filter((o) => o
+                && o.id !== orderId
+                && o.status === 'done'
+                && !o.untrusted
+                && !o.steps?.some((s) => s?.label === 'Reading paper (isolated)'))
               .slice(0, 5);
             if (recentOrders.length > 0) {
               const recallLines = recentOrders.map((o) => {
                 const when = new Date(o.updatedAt || o.createdAt || Date.now()).toISOString().slice(0, 16).replace('T', ' ');
                 const lastAssistant = Array.isArray(o.messages)
-                  ? [...o.messages].reverse().find((m) => m.role === 'assistant' && m.text)
+                  ? [...o.messages].reverse().find((m) => m.role === 'assistant' && m.text && !m.untrusted)
                   : null;
                 const answer = String(lastAssistant?.text || o.summary || '').replace(/\s+/g, ' ').trim().slice(0, 200);
                 const label = String(o.title || o.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80);
@@ -305,11 +329,16 @@ export function createBrainRuntime(
           }
         }
         if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
-          const prior = current.messages.slice(0, -1).slice(-8);
-          const transcript = prior
-            .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
-            .join('\n\n');
-          effectivePrompt = `${effectivePrompt}\n\n[Previous conversation in this order:\n${transcript}]`;
+          const prior = current.messages
+            .slice(0, -1)
+            .filter((m) => !(m.role === 'assistant' && m.untrusted))
+            .slice(-8);
+          if (prior.length > 0) {
+            const transcript = prior
+              .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
+              .join('\n\n');
+            effectivePrompt = `${effectivePrompt}\n\n[Previous conversation in this order:\n${transcript}]`;
+          }
         }
         if (source === 'app' || source === 'voice' || source === 'telegram') {
           try {
@@ -336,6 +365,7 @@ export function createBrainRuntime(
           onProgress,
           signal: abortController.signal,
         });
+        }
       } catch (err) {
         res = {
           ok: false,
@@ -362,9 +392,10 @@ export function createBrainRuntime(
         return orderStore.finalizeDraftMessage(orderId, ''); // drop any half-streamed draft
       }
       const rawReplyText = String(res.text || res.summary || res.error || '').trim();
-      const parsedReply = applyTranscriptIfFound(rawReplyText);
+      const isolatedTurn = Boolean(isIsolatedPaper || res.isolated);
+      const parsedReply = isolatedTurn ? { transcript: '', body: rawReplyText } : applyTranscriptIfFound(rawReplyText);
       const replyText = String(parsedReply.body || '').trim() || parsedReply.transcript || rawReplyText;
-      const finalSummary = res.ok && isVoiceTurn
+      const finalSummary = res.ok && isVoiceTurn && !isolatedTurn
         ? String(extractTranscriptPrefix(res.summary || replyText).body || replyText).trim()
         : (res.summary || res.error || replyText);
       if (res.ok) {
@@ -372,12 +403,13 @@ export function createBrainRuntime(
       } else {
         orderStore.addStep(orderId, { label: res.error || 'Execution failed', ok: false });
       }
-      orderStore.finalizeDraftMessage(orderId, replyText);
+      orderStore.finalizeDraftMessage(orderId, replyText, isolatedTurn ? { untrusted: true } : undefined);
 
       const updated = orderStore.updateOrder(orderId, {
         status: res.ok ? 'done' : 'error',
         summary: finalSummary,
         conversationId: res.conversationId ?? current.conversationId ?? null,
+        ...(isolatedTurn ? { untrusted: true } : {}),
       });
 
       if (source === 'voice' && (replyText || updated.summary)) {
@@ -391,9 +423,9 @@ export function createBrainRuntime(
         try {
           memory.remember({
             kind: 'order',
-            source: 'trusted',
+            source: isolatedTurn ? 'untrusted' : 'trusted',
             text: `${updated.title}: ${updated.summary}`.slice(0, 500),
-            metadata: { orderId: updated.id, source },
+            metadata: { orderId: updated.id, source, ...(isolatedTurn ? { isolated: true } : {}) },
           });
         } catch {
           // Best-effort memory log

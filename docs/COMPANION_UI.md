@@ -39,7 +39,8 @@ The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-
 PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir>/papers/`; `<stateDir>/reading-context.md` holds the digest given to Live voice as untrusted data.
 - **Requirement:** PDF text extraction needs `pdftotext` (Termux: `pkg install poppler`, Debian/Ubuntu: `apt-get install poppler-utils`). The bootstrap script does not install it.
 - **Telegram (owner chat only):** send a PDF (max 20 MB); a caption is used as its title.
-- **API (Bearer token):** `GET /papers`, `POST /papers/ingest` (`{path, filename?, title?}`, max 50 MB), `POST /papers/refresh-news` (`{sources?, limit?}`), `POST /papers/reading-state` (`{paperId, articleIndex, chunkIndex}`), `DELETE /papers/<id>`.
+- **API (Bearer token):** `GET /papers`, `POST /papers/ingest` (`{path, filename?, title?}`, max 50 MB), `POST /papers/refresh-news` (`{sources?, limit?}`), `POST /papers/ask` (`{prompt, language?}`), `GET /papers/<id>/section/<n>`, `POST /papers/reading-state` (`{paperId, articleIndex, chunkIndex}`), `DELETE /papers/<id>`.
+- **Isolation:** newspaper questions (orders and `/papers/ask`) are answered only by the tool-less HTTP LLM, never by `agy`; without a configured LLM the plain excerpt is returned. The replies are marked `untrusted` and left out of later `agy` prompts. Feeds older than 30 minutes are reloaded when asked about.
 - **Pill:** while a PDF is loaded, one pinned action reads e.g. `📰 NZZ bereit`. If all 3 slots are taken it temporarily replaces the last one, which is restored when the last PDF is deleted (unless the pinned actions were changed meanwhile).
 
 ## Preferences (`paila_bridge_prefs`)

@@ -188,7 +188,7 @@ export class OrderStore {
    * Replaces a trailing draft assistant message with the final reply (or drops the draft if empty).
    * If no trailing draft exists and `text` is non-empty, appends a normal assistant message.
    */
-  finalizeDraftMessage(id, text) {
+  finalizeDraftMessage(id, text, meta = {}) {
     this.load();
     const order = this.#findMutable(id);
     const cleanText = String(text ?? '').trim();
@@ -200,7 +200,11 @@ export class OrderStore {
       order.messages.pop();
     }
     if (cleanText) {
-      order.messages.push({ role: 'assistant', text: cleanText, ts: now });
+      const msg = { role: 'assistant', text: cleanText, ts: now };
+      if (meta?.untrusted === true || meta?.isolated === true) {
+        msg.untrusted = true;
+      }
+      order.messages.push(msg);
     }
     order.updatedAt = now;
     this.#save();
@@ -361,6 +365,9 @@ export class OrderStore {
       const cleanTitle = makeTitle(patch.title);
       if (cleanTitle) order.title = cleanTitle;
     }
+    if (patch.untrusted === true) {
+      order.untrusted = true;
+    }
 
     order.updatedAt = Number.isFinite(patch.updatedAt) ? patch.updatedAt : Date.now();
     this.#save();
@@ -378,6 +385,17 @@ export class OrderStore {
 
   #normalizeOrder(raw) {
     const now = Date.now();
+    const messages = Array.isArray(raw.messages)
+      ? raw.messages
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
+          // Drop any `draft` flag: no turn survives a restart, so a persisted draft is never resumed.
+          .map((m) => {
+            const msg = { role: m.role, text: m.text, ts: Number.isFinite(m.ts) ? m.ts : now };
+            if (m.untrusted === true) msg.untrusted = true;
+            return msg;
+          })
+      : [];
+    const untrusted = raw.untrusted === true || messages.some((m) => m.untrusted === true);
     return {
       id: String(raw.id),
       source: VALID_SOURCES.has(raw.source) ? raw.source : 'app',
@@ -390,13 +408,9 @@ export class OrderStore {
             .filter((s) => s && typeof s.label === 'string')
             .map((s) => ({ ts: Number.isFinite(s.ts) ? s.ts : now, label: s.label, ok: s.ok !== false }))
         : [],
-      messages: Array.isArray(raw.messages)
-        ? raw.messages
-            .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string')
-            // Drop any `draft` flag: no turn survives a restart, so a persisted draft is never resumed.
-            .map((m) => ({ role: m.role, text: m.text, ts: Number.isFinite(m.ts) ? m.ts : now }))
-        : [],
+      messages,
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
+      ...(untrusted ? { untrusted: true } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
       updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,
     };
