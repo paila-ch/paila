@@ -3,7 +3,23 @@ import https from 'node:https';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-const POLL_REQUEST_TIMEOUT_MS = 40_000;
+const POLL_REQUEST_TIMEOUT_MS = 35_000;
+const TRANSIENT_POLL_LOG_THRESHOLD = 3;
+const TRANSIENT_POLL_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'UND_ERR_SOCKET',
+]);
+
+function isTransientPollError(err) {
+  const code = String(err?.code || err?.cause?.code || '');
+  if (TRANSIENT_POLL_CODES.has(code)) return true;
+  const msg = String(err?.message || '');
+  return /\b(ECONNRESET|ETIMEDOUT|EPIPE|EAI_AGAIN|socket timeout|HTTP (502|503|504))\b/i.test(msg);
+}
 
 /**
  * IPv4-explicit HTTPS GET for Telegram long-polling without pooled keepalive
@@ -590,7 +606,7 @@ export class TelegramChannel {
     const controller = new AbortController();
     this.#abortController = controller;
     try {
-      const url = `https://api.telegram.org/bot${this.#botToken}/getUpdates?timeout=25&offset=${this.#offset}`;
+      const url = `https://api.telegram.org/bot${this.#botToken}/getUpdates?timeout=20&offset=${this.#offset}`;
       const res = this.#fetchFn === fetch
         ? await ipv4GetJson(url, { signal: controller.signal })
         : await this.#fetchFn(url, { method: 'GET', signal: controller.signal });
@@ -619,12 +635,13 @@ export class TelegramChannel {
     let lastErrorKey = '';
     let lastErrorLoggedAt = 0;
     let suppressedCount = 0;
+    let consecutiveTransient = 0;
 
     while (this.#running) {
       try {
         await this.pollOnce();
         backoffMs = 2_000;
-        if (suppressedCount > 0 && typeof onInfo === 'function') {
+        if (suppressedCount > 0 && lastErrorKey && typeof onInfo === 'function') {
           try {
             onInfo(`recovered after ${suppressedCount} suppressed "${lastErrorKey}" error(s)`);
           } catch {
@@ -634,6 +651,7 @@ export class TelegramChannel {
         lastErrorKey = '';
         lastErrorLoggedAt = 0;
         suppressedCount = 0;
+        consecutiveTransient = 0;
         if (this.#running) {
           await new Promise((resolve) => setImmediate(resolve));
         }
@@ -643,7 +661,14 @@ export class TelegramChannel {
         const code = err?.code || err?.cause?.code || '';
         const errKey = `${err?.name || 'Error'}${code ? `[${code}]` : ''}: ${msg}`;
         const now = Date.now();
-        if (errKey === lastErrorKey && (now - lastErrorLoggedAt) < errorLogThrottleMs) {
+        if (isTransientPollError(err)) {
+          consecutiveTransient += 1;
+        } else {
+          consecutiveTransient = 0;
+        }
+        if (consecutiveTransient > 0 && consecutiveTransient < TRANSIENT_POLL_LOG_THRESHOLD && !lastErrorKey) {
+          // Absorb brief transient network blips (e.g. Wi-Fi NAT ECONNRESET) without spamming brain.log.
+        } else if (errKey === lastErrorKey && (now - lastErrorLoggedAt) < errorLogThrottleMs) {
           suppressedCount += 1;
         } else {
           const prevKey = lastErrorKey;

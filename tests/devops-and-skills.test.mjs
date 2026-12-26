@@ -123,8 +123,8 @@ test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals M
     assert.equal(bmsDrift.batteryVoltageMv, 3620);
     assert.equal(bmsDrift.batteryTempC, 41.5);
 
-    const highVolt = await runStatusCheck({ batteryPct: 90, batteryVoltageMv: 4500, batteryTempC: 30, charging: true });
-    assert.ok(highVolt.warnings.some((w) => w.includes('High battery voltage (4500 mV, charging)')));
+    const highVolt = await runStatusCheck({ batteryPct: 90, batteryVoltageMv: 4560, batteryTempC: 30, charging: true });
+    assert.ok(highVolt.warnings.some((w) => w.includes('High battery voltage (4560 mV, charging)')));
 
     const overridden = await runStatusCheck(
       { batteryPct: 80, batteryVoltageMv: 4280, batteryTempC: 42, charging: false },
@@ -520,17 +520,21 @@ test('PailaDevOpsService and ModeController use LiHV-safe default voltage thresh
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
   const stateDir = path.join(tmpRoot, 'state');
 
-  assert.equal(DEFAULT_CONFIG.mode.batteryHighMv, 4380);
-  assert.equal(DEFAULT_CONFIG.mode.batteryOverMaxMv, 4480);
+  assert.equal(DEFAULT_CONFIG.mode.chargeCapAlertPct, 90);
+  assert.equal(DEFAULT_CONFIG.mode.batteryHighMv, 4480);
+  assert.equal(DEFAULT_CONFIG.mode.batteryOverMaxMv, 4550);
 
-  // ModeController default LiHV boundaries
+  // ModeController default LiHV boundaries (Boox charges up to ~4457 mV)
   const mc = new ModeController();
   const t0 = 1_700_000_000_000;
-  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4380, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
-  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4381, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'medium'), true);
-  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4480, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
-  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4481, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'high'), true);
+  assert.equal(mc.evaluate({ batteryPct: 85, batteryVoltageMv: 4457, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'charge_cap_warning'), false);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4457, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'charge_cap_warning'), true);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4480, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4481, charging: false }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'medium'), true);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4550, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage'), false);
+  assert.equal(mc.evaluate({ batteryPct: 90, batteryVoltageMv: 4551, charging: true }, { nowMs: t0 }).alerts.some((a) => a.code === 'battery_overvoltage' && a.severity === 'high'), true);
 
+  let verifiedCount = 0;
   const makeDevops = ({ batteryVoltageMv, charging, updated = false, onUpgradeApplied = null }) => new PailaDevOpsService({
     stateDir,
     pailaHome: tmpRoot,
@@ -545,7 +549,7 @@ test('PailaDevOpsService and ModeController use LiHV-safe default voltage thresh
     },
     upgradeManager: {
       getState: () => ({ channel: 'main', pendingVerification: false }),
-      markCurrentVerified: () => {},
+      markCurrentVerified: () => { verifiedCount += 1; },
       checkAndUpgrade: async () => ({
         channel: 'main',
         currentCommit: 'abcdef1',
@@ -560,12 +564,14 @@ test('PailaDevOpsService and ModeController use LiHV-safe default voltage thresh
     },
   });
 
-  // PailaDevOpsService default LiHV boundaries
-  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4310, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
-  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4380, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
-  assert.ok((await makeDevops({ batteryVoltageMv: 4381, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4381 mV, unplugged)')));
-  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4480, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
-  assert.ok((await makeDevops({ batteryVoltageMv: 4481, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4481 mV, charging)')));
+  // PailaDevOpsService default LiHV boundaries + battery warnings do not block markCurrentVerified
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4457, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4480, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  const beforeWarnVerify = verifiedCount;
+  assert.ok((await makeDevops({ batteryVoltageMv: 4481, charging: false }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4481 mV, unplugged)')));
+  assert.equal(verifiedCount, beforeWarnVerify + 1);
+  assert.deepEqual((await makeDevops({ batteryVoltageMv: 4550, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings, []);
+  assert.ok((await makeDevops({ batteryVoltageMv: 4551, charging: true }).runCheck({ applyUpdates: false, pruneArtifacts: false })).warnings.some((w) => w.includes('High battery voltage (4551 mV, charging)')));
 
   // Successful onUpgradeApplied callback
   let upgradedSoftware = null;
@@ -594,13 +600,15 @@ test('PailaDevOpsService and ModeController use LiHV-safe default voltage thresh
   assert.ok(persisted.warnings.some((w) => w.includes('restart boom')));
 });
 
-test('TelegramChannel #pollLoop separates distinct error keys, preserves original Error, and attributes suppressed counts to the prior key', async (t) => {
+test('TelegramChannel #pollLoop absorbs brief transient ECONNRESET blips and throttles persistent errors', async (t) => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-tg-throttle-'));
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
   const errReset = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } });
   const errDns = Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
-  const sequence = [errReset, errReset, errReset, errDns, errDns, 'ok'];
+  // 2 transient blips + recovery (silent), then 4 consecutive ECONNRESET (logs on 3rd, suppresses 4th),
+  // then 2 ENOTFOUND (logs 1st immediately, suppresses 2nd), then recovery.
+  const sequence = [errReset, errReset, 'ok1', errReset, errReset, errReset, errReset, errDns, errDns, 'ok2'];
   let idx = 0;
 
   const tg = new TelegramChannel({
@@ -614,7 +622,8 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
   const done = new Promise((r) => { stopResolve = r; });
   tg.pollOnce = async () => {
     const next = sequence[idx++];
-    if (next === 'ok' || next === undefined) {
+    if (next === 'ok1') return [];
+    if (next === 'ok2' || next === undefined) {
       stopResolve();
       return [];
     }
@@ -626,7 +635,7 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
   const infos = [];
   tg.start({ onError: (err) => logged.push(err), onInfo: (msg) => infos.push(msg) });
 
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 12; i++) {
     await new Promise((r) => setImmediate(r));
     await new Promise((r) => setImmediate(r));
     t.mock.timers.tick(65_000);
@@ -635,11 +644,10 @@ test('TelegramChannel #pollLoop separates distinct error keys, preserves origina
   await tg.stop();
   t.mock.timers.reset();
 
-  // Expect: (1) original errReset, (2) summary for 2 suppressed ECONNRESET errors, (3) original errDns untouched
-  // And recovery after suppressed errDns goes to onInfo, not onError.
+  // Expect: (1) errReset on 3rd consecutive failure, (2) summary for 1 suppressed ECONNRESET, (3) original errDns untouched
   assert.equal(logged.length, 3);
   assert.equal(logged[0], errReset);
-  assert.match(logged[1].message, /suppressed 2 repeated.*ECONNRESET/);
+  assert.match(logged[1].message, /suppressed 1 repeated.*ECONNRESET/);
   assert.equal(logged[2], errDns);
   assert.equal(logged[2].message, 'fetch failed');
   assert.equal(infos.length, 1);

@@ -116,8 +116,8 @@ export class PailaDevOpsService {
     this.#modeCfg = {
       batteryLowPct: Number.isFinite(modeConfig?.batteryLowPct) ? modeConfig.batteryLowPct : 20,
       batteryLowMv: Number.isFinite(modeConfig?.batteryLowMv) ? modeConfig.batteryLowMv : 3700,
-      batteryHighMv: Number.isFinite(modeConfig?.batteryHighMv) ? modeConfig.batteryHighMv : 4380,
-      batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4480,
+      batteryHighMv: Number.isFinite(modeConfig?.batteryHighMv) ? modeConfig.batteryHighMv : 4480,
+      batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4550,
       batteryTempAlertC: Number.isFinite(modeConfig?.batteryTempAlertC) ? modeConfig.batteryTempAlertC : 41,
     };
     this.#onUpgradeApplied = typeof onUpgradeApplied === 'function' ? onUpgradeApplied : null;
@@ -182,6 +182,7 @@ export class PailaDevOpsService {
     const startedAt = new Date(this.#nowFn()).toISOString();
     const actions = [];
     const warnings = [];
+    const batteryWarnings = [];
     const recommendations = [];
 
     try {
@@ -215,16 +216,17 @@ export class PailaDevOpsService {
         ? deviceStatus.batteryTempC
         : null;
       if (batteryPct !== null && batteryPct < this.#modeCfg.batteryLowPct && !deviceStatus.charging) {
-        warnings.push(`Low battery (${batteryPct}%, unplugged)`);
+        batteryWarnings.push(`Low battery (${batteryPct}%, unplugged)`);
       } else if (batteryVoltageMv !== null && batteryVoltageMv < this.#modeCfg.batteryLowMv && !deviceStatus.charging) {
-        warnings.push(`Low battery voltage (${batteryVoltageMv} mV, reported ${batteryPct !== null ? `${batteryPct}%` : 'unknown'}, unplugged — possible BMS drift)`);
+        batteryWarnings.push(`Low battery voltage (${batteryVoltageMv} mV, reported ${batteryPct !== null ? `${batteryPct}%` : 'unknown'}, unplugged — possible BMS drift)`);
       }
       if (batteryVoltageMv !== null && (batteryVoltageMv > this.#modeCfg.batteryOverMaxMv || (!deviceStatus.charging && batteryVoltageMv > this.#modeCfg.batteryHighMv))) {
-        warnings.push(`High battery voltage (${batteryVoltageMv} mV${deviceStatus.charging ? ', charging' : ', unplugged'})`);
+        batteryWarnings.push(`High battery voltage (${batteryVoltageMv} mV${deviceStatus.charging ? ', charging' : ', unplugged'})`);
       }
       if (batteryTempC !== null && batteryTempC >= this.#modeCfg.batteryTempAlertC) {
-        warnings.push(`High battery temperature (${batteryTempC} °C)`);
+        batteryWarnings.push(`High battery temperature (${batteryTempC} °C)`);
       }
+      warnings.push(...batteryWarnings);
 
       // 2. Disk hygiene & log rotation
       let bytesFreed = 0;
@@ -289,7 +291,8 @@ export class PailaDevOpsService {
       } else if (software.behind > 0) {
         recommendations.push(`PAILA repo is ${software.behind} commit(s) behind ${software.targetRef || 'origin/main'}`);
       }
-      if (!software.updated && !software.rolledBack && warnings.length === 0 && software.currentCommit) {
+      const softwareWarningsCount = warnings.length - batteryWarnings.length;
+      if (!software.updated && !software.rolledBack && softwareWarningsCount === 0 && software.currentCommit) {
         this.#upgradeManager.markCurrentVerified(software.currentCommit);
       }
 
