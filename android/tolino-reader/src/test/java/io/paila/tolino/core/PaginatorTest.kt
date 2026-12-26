@@ -219,6 +219,22 @@ class PaginatorTest {
     }
 
     @Test
+    fun legacyFontSizesMigrateToNearestStep() {
+        for (step in Paginator.FONT_STEPS_SP) {
+            assertEquals(step, Paginator.normalizeFontSize(step))
+        }
+        assertEquals(24, Paginator.normalizeFontSize(20))
+        assertEquals(24, Paginator.normalizeFontSize(24))
+        assertEquals(28, Paginator.normalizeFontSize(28))
+        assertEquals(34, Paginator.normalizeFontSize(32))
+        assertEquals(40, Paginator.normalizeFontSize(38))
+        assertEquals(48, Paginator.normalizeFontSize(44))
+        assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(0))
+        assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(-1))
+        assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(100))
+    }
+
+    @Test
     fun cacheContainsOnlyCurrentAndTwoNeighbours() {
         val articles = (1..6).map { i ->
             Article("derbund-00000000000$i", "Artikel $i", null, listOf("Inhalt für Artikel Nummer $i."))

@@ -1206,3 +1206,43 @@ test('extract20MinArticleText joins modern 20min textBlockArray elements cleanly
   assert.equal(paras[1], 'Laut «24 Heures» herrscht Ärger in der Westschweiz bei den Beratungen zu den Bilateralen III.');
   assert.equal(paras[2], 'Sechs Sektionen rügen die Parteispitze');
 });
+
+test('extract20MinArticleText keeps short crossheads, separates block items, and collects mixed fallback elements', () => {
+  const html = `<script id="__NEXT_DATA__">${JSON.stringify({
+    props: {
+      pageProps: {
+        data: {
+          content: {
+            article: {
+              elements: [
+                { type: 'lead', htmlText: 'Kurze Zusammenfassung eines Artikels mit gemischten Elementtypen.' },
+                { type: 'crosshead', htmlText: 'Was nun?' },
+                {
+                  type: 'textBlockArray',
+                  items: [
+                    { type: 'paragraph', text: 'Erster eigenständiger Absatz im Block-Array.' },
+                    { type: 'paragraph', text: 'Zweiter eigenständiger Absatz im Block-Array.' },
+                    { type: 'paragraph', html: '<p>Dritter Absatz mit html-Feld im Block-Array.</p>' },
+                  ],
+                },
+                { type: 'text', text: 'Ein weiterer Absatz im klassischen text-Elementformat.' },
+                { type: 'paragraph', html: '<p>Und noch ein Absatz im paragraph-Elementformat.</p>' },
+              ],
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+  const text = extract20MinArticleText(html);
+  const paras = text.split('\n\n');
+  assert.deepEqual(paras, [
+    'Kurze Zusammenfassung eines Artikels mit gemischten Elementtypen.',
+    'Was nun?',
+    'Erster eigenständiger Absatz im Block-Array.',
+    'Zweiter eigenständiger Absatz im Block-Array.',
+    'Dritter Absatz mit html-Feld im Block-Array.',
+    'Ein weiterer Absatz im klassischen text-Elementformat.',
+    'Und noch ein Absatz im paragraph-Elementformat.',
+  ]);
+});

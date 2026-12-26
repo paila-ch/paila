@@ -86,9 +86,11 @@ class PoliciesTest {
         assertEquals(KeyAction.NEXT, KeyMap.map(KeyMap.KEYCODE_PAGE_DOWN, 0))
         assertEquals(KeyAction.NEXT, KeyMap.map(KeyMap.KEYCODE_VOLUME_DOWN, 0))
         assertEquals(KeyAction.NEXT, KeyMap.map(KeyMap.KEYCODE_DPAD_RIGHT, 0))
+        assertEquals(KeyAction.NEXT, KeyMap.map(KeyMap.KEYCODE_DPAD_DOWN, 0))
         assertEquals(KeyAction.PREV, KeyMap.map(KeyMap.KEYCODE_PAGE_UP, 0))
         assertEquals(KeyAction.PREV, KeyMap.map(KeyMap.KEYCODE_VOLUME_UP, 0))
         assertEquals(KeyAction.PREV, KeyMap.map(KeyMap.KEYCODE_DPAD_LEFT, 0))
+        assertEquals(KeyAction.PREV, KeyMap.map(KeyMap.KEYCODE_DPAD_UP, 0))
         assertEquals(KeyAction.NONE, KeyMap.map(99, 0))
 
         // Learned key with keyCode == 0 matches by scanCode

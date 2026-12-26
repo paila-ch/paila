@@ -319,7 +319,7 @@ data class Page(val slices: List<Slice>, val anchor: Anchor)
 - After the final article, show one end page: „Das war «Der Bund»." with the Übersicht button.
 - Changing font size re-paginates and opens the page containing the previous anchor.
 - Cache pagination for the current article and its two neighbours only.
-- Font steps: 20, 24, 28 (default), 32, 38, 44 sp. The choice is persisted.
+- Font steps: 24, 28, 34 (default), 40, 48, 56 sp. The choice is persisted; sizes saved from the old steps (20, 32, 38, 44) map to the nearest new step.
 
 ### 7.5 Screens
 
@@ -327,11 +327,11 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 - **Home**
   - Header with today's date. If the edition is older: „Zeitung von Freitag", or „Zeitung vom 18. Dezember" from 7 days on. No banner if the device clock is behind the edition date.
-  - „Von PAILA" card when a handoff is waiting; one large tile per paper. If one paper is older than the edition, its tile shows its own date.
+  - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
-- **Overview:** 5 headlines per page, buttons and tap zones page the list, „← Startseite".
+- **Overview:** 4 headlines per page, buttons and tap zones page the list, „← Startseite".
 - **Reader**
-  - Top bar: „← Übersicht", „A-", „A+", „Vorlesen". Footer: „Seite X von Y".
+  - Top bar: „← Übersicht" on the left, „A-" and „A+" fixed on the right. Footer: „Seite X von Y", with a full-width „Vorlesen" button below it (hidden on the end page).
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
 - **Back key:** Reader → Overview → Home. Home consumes it.
 
@@ -341,8 +341,8 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 | Action | Keys |
 |---|---|
-| Next | `PAGE_DOWN`, `VOLUME_DOWN`, `DPAD_RIGHT`, right 65 % tap, swipe left |
-| Previous | `PAGE_UP`, `VOLUME_UP`, `DPAD_LEFT`, left 35 % tap, swipe right |
+| Next | `PAGE_DOWN`, `VOLUME_DOWN`, `DPAD_RIGHT`, `DPAD_DOWN`, right 65 % tap, swipe left |
+| Previous | `PAGE_UP`, `VOLUME_UP`, `DPAD_LEFT`, `DPAD_UP`, left 35 % tap, swipe right |
 
 - Handle keys in `dispatchKeyEvent`: act on `ACTION_DOWN` with `repeatCount == 0`, and also consume the matching `ACTION_UP`.
 - Ignore page turns less than 120 ms apart.

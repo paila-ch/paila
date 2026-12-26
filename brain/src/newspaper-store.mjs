@@ -296,35 +296,17 @@ export function extract20MinArticleText(html) {
     const data = JSON.parse(match[1]);
     const texts = [];
     const seen = new Set();
-    const pushClean = (raw) => {
+    const pushClean = (raw, minLength = 20) => {
       const strippedInline = String(raw || '').replace(/<\/?(?:a|strong|b|em|i|span|u|mark|sup|sub)\b[^>]*>/gi, '');
       const t = decodeXmlEntities(strippedInline)
         .replace(/\u00ad/g, '')
         .replace(/\s+/g, ' ')
         .trim();
-      if (t.length >= 20 && !seen.has(t)) {
+      if (t.length >= minLength && !seen.has(t)) {
         seen.add(t);
         texts.push(t);
       }
     };
-
-    const elements = data?.props?.pageProps?.data?.content?.article?.elements;
-    if (Array.isArray(elements)) {
-      for (const el of elements) {
-        if (!el || typeof el !== 'object') continue;
-        if ((el.type === 'lead' || el.type === 'crosshead') && typeof el.htmlText === 'string') {
-          pushClean(el.htmlText);
-        } else if (el.type === 'textBlockArray' && Array.isArray(el.items)) {
-          const joined = el.items
-            .map((it) => (typeof it?.htmlText === 'string' ? it.htmlText : (typeof it?.text === 'string' ? it.text : '')))
-            .join('');
-          pushClean(joined);
-        }
-      }
-      if (texts.length > 0) {
-        return texts.join('\n\n').trim();
-      }
-    }
 
     const visit = (node) => {
       if (!node || typeof node !== 'object') return;
@@ -348,6 +330,53 @@ export function extract20MinArticleText(html) {
       }
       for (const v of Object.values(node)) visit(v);
     };
+
+    const elements = data?.props?.pageProps?.data?.content?.article?.elements;
+    if (Array.isArray(elements)) {
+      const blockItemTypes = new Set(['paragraph', 'crosshead', 'lead', 'blockquote']);
+      for (const el of elements) {
+        if (!el || typeof el !== 'object') continue;
+        const elRawText = typeof el.htmlText === 'string'
+          ? el.htmlText
+          : (typeof el.text === 'string' ? el.text : null);
+        if ((el.type === 'lead' || el.type === 'crosshead') && elRawText !== null) {
+          pushClean(elRawText, el.type === 'crosshead' ? 3 : 20);
+        } else if (el.type === 'textBlockArray' && Array.isArray(el.items)) {
+          let buf = '';
+          const flushBuf = () => {
+            if (buf) {
+              pushClean(buf);
+              buf = '';
+            }
+          };
+          for (const it of el.items) {
+            if (!it || typeof it !== 'object') continue;
+            const part = typeof it.htmlText === 'string'
+              ? it.htmlText
+              : (typeof it.text === 'string' ? it.text : '');
+            if (!part) {
+              // Items without htmlText/text (e.g. `html` paragraphs) use the generic walk.
+              flushBuf();
+              visit(it);
+              continue;
+            }
+            if (blockItemTypes.has(it.type)) {
+              flushBuf();
+              pushClean(part, it.type === 'crosshead' ? 3 : 20);
+            } else {
+              buf += part;
+            }
+          }
+          flushBuf();
+        } else {
+          visit(el);
+        }
+      }
+      if (texts.length > 0) {
+        return texts.join('\n\n').trim();
+      }
+    }
+
     visit(data?.props?.pageProps?.data?.content || data?.props?.pageProps || data);
     return texts.join('\n\n').trim();
   } catch {
