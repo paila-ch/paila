@@ -14,6 +14,8 @@ data class KeyConfig(
 )
 
 object KeyMap {
+    const val KEYCODE_DPAD_UP = 19
+    const val KEYCODE_DPAD_DOWN = 20
     const val KEYCODE_DPAD_LEFT = 21
     const val KEYCODE_DPAD_RIGHT = 22
     const val KEYCODE_VOLUME_UP = 24
@@ -25,8 +27,8 @@ object KeyMap {
         if (matchesLearned(keyCode, scanCode, config.nextKey)) return KeyAction.NEXT
         if (matchesLearned(keyCode, scanCode, config.prevKey)) return KeyAction.PREV
         return when (keyCode) {
-            KEYCODE_PAGE_DOWN, KEYCODE_VOLUME_DOWN, KEYCODE_DPAD_RIGHT -> KeyAction.NEXT
-            KEYCODE_PAGE_UP, KEYCODE_VOLUME_UP, KEYCODE_DPAD_LEFT -> KeyAction.PREV
+            KEYCODE_PAGE_DOWN, KEYCODE_VOLUME_DOWN, KEYCODE_DPAD_RIGHT, KEYCODE_DPAD_DOWN -> KeyAction.NEXT
+            KEYCODE_PAGE_UP, KEYCODE_VOLUME_UP, KEYCODE_DPAD_LEFT, KEYCODE_DPAD_UP -> KeyAction.PREV
             else -> KeyAction.NONE
         }
     }
