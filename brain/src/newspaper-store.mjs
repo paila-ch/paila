@@ -296,6 +296,36 @@ export function extract20MinArticleText(html) {
     const data = JSON.parse(match[1]);
     const texts = [];
     const seen = new Set();
+    const pushClean = (raw) => {
+      const strippedInline = String(raw || '').replace(/<\/?(?:a|strong|b|em|i|span|u|mark|sup|sub)\b[^>]*>/gi, '');
+      const t = decodeXmlEntities(strippedInline)
+        .replace(/\u00ad/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (t.length >= 20 && !seen.has(t)) {
+        seen.add(t);
+        texts.push(t);
+      }
+    };
+
+    const elements = data?.props?.pageProps?.data?.content?.article?.elements;
+    if (Array.isArray(elements)) {
+      for (const el of elements) {
+        if (!el || typeof el !== 'object') continue;
+        if ((el.type === 'lead' || el.type === 'crosshead') && typeof el.htmlText === 'string') {
+          pushClean(el.htmlText);
+        } else if (el.type === 'textBlockArray' && Array.isArray(el.items)) {
+          const joined = el.items
+            .map((it) => (typeof it?.htmlText === 'string' ? it.htmlText : (typeof it?.text === 'string' ? it.text : '')))
+            .join('');
+          pushClean(joined);
+        }
+      }
+      if (texts.length > 0) {
+        return texts.join('\n\n').trim();
+      }
+    }
+
     const visit = (node) => {
       if (!node || typeof node !== 'object') return;
       if (Array.isArray(node)) {

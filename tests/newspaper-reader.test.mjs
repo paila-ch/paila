@@ -1170,3 +1170,39 @@ test('Der Bund subscriber refreshToken unlocks full HTML paragraphs, carries red
   await store.fetchArticleText('https://www.20min.ch/story-123');
   assert.equal(seenCookies[2].cookie, '');
 });
+
+test('extract20MinArticleText joins modern 20min textBlockArray elements cleanly without link fragmentation', async () => {
+  const { extract20MinArticleText } = await import('../brain/src/newspaper-store.mjs');
+  const html = `<script id="__NEXT_DATA__">${JSON.stringify({
+    props: {
+      pageProps: {
+        data: {
+          content: {
+            article: {
+              elements: [
+                { type: 'lead', htmlText: 'Acht von zehn Mitgliedern sprachen sich für das doppelte Mehr aus.' },
+                {
+                  type: 'textBlockArray',
+                  items: [
+                    { type: 'htmlTextItem', htmlText: 'Laut «' },
+                    { type: 'htmlTextItem', htmlText: '<a href="https://example.ch">24 Heures</a>' },
+                    { type: 'htmlTextItem', htmlText: '» herrscht Ärger in der Westschweiz bei den ' },
+                    { type: 'internalLink', htmlText: 'Beratungen zu den Bilateralen III' },
+                    { type: 'htmlTextItem', htmlText: '.' },
+                  ],
+                },
+                { type: 'crosshead', htmlText: 'Sechs Sektionen rügen die Parteispitze' },
+              ],
+            },
+          },
+        },
+      },
+    },
+  })}</script>`;
+  const text = extract20MinArticleText(html);
+  const paras = text.split('\n\n');
+  assert.equal(paras.length, 3);
+  assert.match(paras[0], /^Acht von zehn Mitgliedern/);
+  assert.equal(paras[1], 'Laut «24 Heures» herrscht Ärger in der Westschweiz bei den Beratungen zu den Bilateralen III.');
+  assert.equal(paras[2], 'Sechs Sektionen rügen die Parteispitze');
+});
