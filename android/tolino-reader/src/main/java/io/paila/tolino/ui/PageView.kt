@@ -73,8 +73,8 @@ class PageView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun paragraphGapPx(): Int = UiStyle.dp(context, 18)
-    fun titleGapPx(): Int = UiStyle.dp(context, 28)
+    fun paragraphGapPx(): Int = UiStyle.dp(context, 14)
+    fun titleGapPx(): Int = UiStyle.dp(context, 14)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -140,11 +140,12 @@ class PageView(context: Context) : View(context) {
             spSize,
             resources.displayMetrics
         )
+        val lineMult = if (block.isTitle) 1.08f else 1.22f
         return StaticLayout.Builder.obtain(text, 0, text.length, paint, widthPx.coerceAtLeast(1))
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setIncludePad(false)
             .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NORMAL)
-            .setLineSpacing(0f, 1.25f)
+            .setLineSpacing(0f, lineMult)
             .build()
     }
 }

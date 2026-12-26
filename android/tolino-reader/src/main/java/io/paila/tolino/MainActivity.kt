@@ -109,6 +109,14 @@ class MainActivity : Activity() {
             onOpenCaregiver = {
                 markUserInput()
                 showScreen(ScreenKind.CAREGIVER)
+            },
+            onFontSmaller = {
+                markUserInput()
+                changeFontSize(Paginator.prevFontSize(prefs.fontSizeSp))
+            },
+            onFontLarger = {
+                markUserInput()
+                changeFontSize(Paginator.nextFontSize(prefs.fontSizeSp))
             }
         )
         overviewScreen = OverviewScreen(
@@ -123,6 +131,14 @@ class MainActivity : Activity() {
             },
             onPageChanged = {
                 einkRefresher.recordPageTurn(overviewScreen)
+            },
+            onFontSmaller = {
+                markUserInput()
+                changeFontSize(Paginator.prevFontSize(prefs.fontSizeSp))
+            },
+            onFontLarger = {
+                markUserInput()
+                changeFontSize(Paginator.nextFontSize(prefs.fontSizeSp))
             }
         )
         readerScreen = ReaderScreen(
@@ -330,12 +346,12 @@ class MainActivity : Activity() {
     }
 
     private fun renderHome() {
-        homeScreen.render(currentEdition, pendingHandoffCard)
+        homeScreen.render(currentEdition, pendingHandoffCard, prefs.fontSizeSp)
     }
 
     private fun openOverview(paper: Paper) {
         selectedPaperId = paper.id
-        overviewScreen.showPaper(paper)
+        overviewScreen.showPaper(paper, prefs.fontSizeSp)
         showScreen(ScreenKind.OVERVIEW)
     }
 
@@ -343,7 +359,7 @@ class MainActivity : Activity() {
         val edition = currentEdition
         val paper = selectedPaperId?.let { edition?.findPaper(it) } ?: edition?.papers?.firstOrNull()
         if (paper != null) {
-            overviewScreen.showPaper(paper)
+            overviewScreen.showPaper(paper, prefs.fontSizeSp)
             showScreen(ScreenKind.OVERVIEW)
         } else {
             showScreen(ScreenKind.HOME)
@@ -404,10 +420,22 @@ class MainActivity : Activity() {
 
     private fun changeFontSize(newSizeSp: Int) {
         prefs.fontSizeSp = newSizeSp
-        val nav = navigator ?: return
-        nav.setFontSize(newSizeSp)
-        renderReader()
-        einkRefresher.fullRefresh(readerScreen.contentView)
+        navigator?.setFontSize(newSizeSp)
+        when (currentScreen) {
+            ScreenKind.HOME -> {
+                renderHome()
+                einkRefresher.fullRefresh(homeScreen)
+            }
+            ScreenKind.OVERVIEW -> {
+                overviewScreen.setFontSize(newSizeSp)
+                einkRefresher.fullRefresh(overviewScreen)
+            }
+            ScreenKind.READER -> {
+                renderReader()
+                einkRefresher.fullRefresh(readerScreen.contentView)
+            }
+            else -> Unit
+        }
     }
 
     private fun triggerReadAloud() {

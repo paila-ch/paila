@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import io.paila.tolino.core.Edition
 import io.paila.tolino.core.Handoff
+import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
 import io.paila.tolino.core.StaleBanner
 import java.time.LocalDate
@@ -24,7 +25,9 @@ class HomeScreen(
     context: Context,
     private val onPaperSelected: (Paper) -> Unit,
     private val onOpenHandoff: (Handoff) -> Unit,
-    private val onOpenCaregiver: () -> Unit
+    private val onOpenCaregiver: () -> Unit,
+    private val onFontSmaller: () -> Unit,
+    private val onFontLarger: () -> Unit
 ) : LinearLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -37,24 +40,38 @@ class HomeScreen(
     private val bannerView: TextView
     private val handoffCard: LinearLayout
     private val handoffTitle: TextView
+    private val handoffSubtitle: TextView
     private val tilesContainer: LinearLayout
     private val emptyView: TextView
 
     private var currentHandoff: Handoff? = null
+    private var fontSizeSp: Int = Paginator.DEFAULT_FONT_SP
 
     init {
         orientation = VERTICAL
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
-        val pad = UiStyle.dp(context, 24)
-        setPadding(pad, pad, pad, pad)
 
-        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 28f, bold = true).apply {
+        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
             setOnTouchListener { _, event -> handleHeaderTouch(event) }
         }
-        addView(dateHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        val topBar = UiStyle.topBarWithFontButtons(
+            context = context,
+            leftView = dateHeader,
+            leftFillWeight = true,
+            onFontSmaller = onFontSmaller,
+            onFontLarger = onFontLarger
+        )
+        addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        val body = LinearLayout(context).apply {
+            orientation = VERTICAL
+            val padH = UiStyle.dp(context, 24)
+            val padB = UiStyle.dp(context, 24)
+            setPadding(padH, UiStyle.dp(context, 8), padH, padB)
+        }
 
         bannerView = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
             background = UiStyle.borderedBox(context)
@@ -62,10 +79,10 @@ class HomeScreen(
             setPadding(bPad, bPad, bPad, bPad)
             visibility = View.GONE
         }
-        addView(
+        body.addView(
             bannerView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 12)
+                topMargin = UiStyle.dp(context, 8)
             }
         )
 
@@ -82,26 +99,27 @@ class HomeScreen(
         }
         handoffTitle = UiStyle.plainLabel(context, "Von PAILA", textSizeSp = 32f, bold = true)
         handoffCard.addView(handoffTitle, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        handoffSubtitle = UiStyle.plainLabel(context, "Tippen zum Lesen", textSizeSp = 22f)
         handoffCard.addView(
-            UiStyle.plainLabel(context, "Tippen zum Lesen", textSizeSp = 22f),
+            handoffSubtitle,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 topMargin = UiStyle.dp(context, 6)
             }
         )
-        addView(
+        body.addView(
             handoffCard,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 20)
+                topMargin = UiStyle.dp(context, 16)
             }
         )
 
         tilesContainer = LinearLayout(context).apply {
             orientation = VERTICAL
         }
-        addView(
+        body.addView(
             tilesContainer,
             LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = UiStyle.dp(context, 24)
+                topMargin = UiStyle.dp(context, 16)
             }
         )
 
@@ -109,10 +127,24 @@ class HomeScreen(
             gravity = Gravity.CENTER
             visibility = View.GONE
         }
-        addView(emptyView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        body.addView(emptyView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        addView(body, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
-    fun render(edition: Edition?, pendingHandoff: Handoff?, today: LocalDate = LocalDate.now()) {
+    fun render(
+        edition: Edition?,
+        pendingHandoff: Handoff?,
+        fontSizeSp: Int = this.fontSizeSp,
+        today: LocalDate = LocalDate.now()
+    ) {
+        this.fontSizeSp = fontSizeSp
+        val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.45f)
+        dateHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, (24f * scale).coerceIn(20f, 32f))
+        bannerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (24f * scale).coerceIn(20f, 34f))
+        handoffTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (32f * scale).coerceIn(24f, 44f))
+        handoffSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (22f * scale).coerceIn(18f, 32f))
+        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (30f * scale).coerceIn(24f, 44f))
+
         dateHeader.text = StaleBanner.todayHeader(today)
 
         currentHandoff = pendingHandoff
@@ -169,7 +201,12 @@ class HomeScreen(
         } else {
             "${paper.articles.size} Artikel"
         }
-        val subtitle = UiStyle.plainLabel(context, subtitleText, textSizeSp = 26f).apply {
+        val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.45f)
+        val subtitle = UiStyle.plainLabel(
+            context,
+            subtitleText,
+            textSizeSp = (26f * scale).coerceIn(20f, 40f)
+        ).apply {
             gravity = Gravity.CENTER
         }
         tile.addView(
@@ -182,12 +219,13 @@ class HomeScreen(
     }
 
     private fun buildPaperLogo(paper: Paper): View {
+        val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.30f)
         return when (paper.id) {
             "derbund" -> {
                 LinearLayout(context).apply {
                     orientation = VERTICAL
                     gravity = Gravity.CENTER_HORIZONTAL
-                    val ruleWidth = UiStyle.dp(context, 340)
+                    val ruleWidth = UiStyle.dp(context, (340 * scale).toInt().coerceAtMost(440))
                     addView(
                         View(context).apply { setBackgroundColor(Color.BLACK) },
                         LayoutParams(ruleWidth, UiStyle.dp(context, 4))
@@ -202,7 +240,7 @@ class HomeScreen(
                         TextView(context).apply {
                             text = "DER BUND"
                             setTextColor(Color.BLACK)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 48f)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, (48f * scale).coerceIn(36f, 62f))
                             setTypeface(Typeface.SERIF, Typeface.BOLD)
                             letterSpacing = 0.08f
                             gravity = Gravity.CENTER
@@ -227,11 +265,11 @@ class HomeScreen(
                 LinearLayout(context).apply {
                     orientation = HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    val badgeSize = UiStyle.dp(context, 84)
+                    val badgeSize = UiStyle.dp(context, (84 * scale).toInt().coerceIn(66, 108))
                     val badge = TextView(context).apply {
                         text = "20"
                         setTextColor(Color.WHITE)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 46f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, (46f * scale).coerceIn(34f, 58f))
                         setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
                         gravity = Gravity.CENTER
                         background = GradientDrawable().apply {
@@ -243,7 +281,7 @@ class HomeScreen(
                     val wordmark = TextView(context).apply {
                         text = "minuten"
                         setTextColor(Color.BLACK)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 46f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, (46f * scale).coerceIn(34f, 58f))
                         setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
                         gravity = Gravity.CENTER_VERTICAL
                     }
@@ -258,7 +296,7 @@ class HomeScreen(
             else -> TextView(context).apply {
                 text = paper.label
                 setTextColor(Color.BLACK)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, (44f * scale).coerceIn(32f, 56f))
                 setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                 gravity = Gravity.CENTER
             }

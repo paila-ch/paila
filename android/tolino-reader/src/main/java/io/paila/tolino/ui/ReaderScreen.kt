@@ -50,33 +50,15 @@ class ReaderScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val topBar = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val padH = UiStyle.dp(context, 12)
-            val padV = UiStyle.dp(context, 10)
-            setPadding(padH, padV, padH, padV)
-        }
-
         val overviewBtn = UiStyle.plainButton(context, "← Übersicht", textSizeSp = 24f).apply {
             setOnClickListener { onBackOverview() }
         }
-        val fontBtnWidth = UiStyle.dp(context, 92)
-        val smallerBtn = UiStyle.plainButton(context, "A-", textSizeSp = 26f).apply {
-            setOnClickListener { onFontSmaller() }
-        }
-        val largerBtn = UiStyle.plainButton(context, "A+", textSizeSp = 26f).apply {
-            setOnClickListener { onFontLarger() }
-        }
-
-        val gap = UiStyle.dp(context, 10)
-        // Pin A- and A+ to fixed right-aligned positions so they never shift.
-        topBar.addView(overviewBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        topBar.addView(View(context), LayoutParams(0, 1, 1f))
-        topBar.addView(smallerBtn, LayoutParams(fontBtnWidth, LayoutParams.WRAP_CONTENT))
-        topBar.addView(
-            largerBtn,
-            LayoutParams(fontBtnWidth, LayoutParams.WRAP_CONTENT).apply { marginStart = gap }
+        val topBar = UiStyle.topBarWithFontButtons(
+            context = context,
+            leftView = overviewBtn,
+            leftFillWeight = false,
+            onFontSmaller = onFontSmaller,
+            onFontLarger = onFontLarger
         )
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 

@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.LinearLayout
 import android.widget.TextView
 
 internal object UiStyle {
@@ -56,5 +57,62 @@ internal object UiStyle {
             if (bold) setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             overScrollMode = View.OVER_SCROLL_NEVER
         }
+    }
+
+    /**
+     * Shared top bar used by Home, Overview, and Reader so A- and A+ sit at the
+     * exact same top-right pixel coordinates on every screen.
+     */
+    fun topBarWithFontButtons(
+        context: Context,
+        leftView: View,
+        leftFillWeight: Boolean,
+        onFontSmaller: () -> Unit,
+        onFontLarger: () -> Unit
+    ): LinearLayout {
+        val topBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val padH = dp(context, 12)
+            val padV = dp(context, 10)
+            setPadding(padH, padV, padH, padV)
+        }
+        val fontBtnWidth = dp(context, 92)
+        val gap = dp(context, 10)
+        val smallerBtn = plainButton(context, "A-", textSizeSp = 26f).apply {
+            setOnClickListener { onFontSmaller() }
+        }
+        val largerBtn = plainButton(context, "A+", textSizeSp = 26f).apply {
+            setOnClickListener { onFontLarger() }
+        }
+
+        if (leftFillWeight) {
+            topBar.addView(
+                leftView,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = gap
+                }
+            )
+        } else {
+            topBar.addView(
+                leftView,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            topBar.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+        }
+        topBar.addView(
+            smallerBtn,
+            LinearLayout.LayoutParams(fontBtnWidth, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        topBar.addView(
+            largerBtn,
+            LinearLayout.LayoutParams(fontBtnWidth, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = gap
+            }
+        )
+        return topBar
     }
 }
