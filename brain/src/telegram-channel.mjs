@@ -898,6 +898,10 @@ export class TelegramChannel {
       'telegram.json',
       'llm.json',
       'paila.env',
+      'derbund-session.json',
+      'tolino-edition.json',
+      'tolino-edition.prev.json',
+      'tolino-handoff.json',
     ]);
     if (protectedFiles.has(path.basename(resolved))) {
       return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };

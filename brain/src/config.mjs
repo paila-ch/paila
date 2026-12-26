@@ -82,6 +82,15 @@ export const DEFAULT_CONFIG = Object.freeze({
     skipPermissions: process.platform === 'android',
     timeoutMs: 120_000,
   }),
+  tolino: Object.freeze({
+    enabled: false,
+    host: '0.0.0.0',
+    port: null,
+    readerToken: '',
+    editionTime: '06:15',
+    timezone: 'Europe/Zurich',
+    configError: '',
+  }),
 });
 
 function toPositiveInt(raw, fallback, { min = 1, max = 86_400_000 } = {}) {
@@ -177,6 +186,104 @@ function redactUrlCredentials(rawUrl) {
   } catch {
     return rawUrl;
   }
+}
+
+function isValidTimeZone(tz) {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
+  const rawPort = env.TOLINO_LAN_PORT ?? fileCfg.tolino?.port;
+  const rawToken = env.TOLINO_READER_TOKEN ?? fileCfg.tolino?.readerToken;
+  const rawEditionTime = env.TOLINO_EDITION_TIME ?? fileCfg.tolino?.editionTime;
+  const rawTimezone = env.TOLINO_TIMEZONE ?? fileCfg.tolino?.timezone;
+
+  const portStr = rawPort === undefined || rawPort === null ? '' : String(rawPort).trim();
+  const readerToken = rawToken === undefined || rawToken === null ? '' : String(rawToken).trim();
+  const editionTimeStr = rawEditionTime === undefined || rawEditionTime === null || String(rawEditionTime).trim() === ''
+    ? DEFAULT_CONFIG.tolino.editionTime
+    : String(rawEditionTime).trim();
+  const timezoneStr = rawTimezone === undefined || rawTimezone === null || String(rawTimezone).trim() === ''
+    ? DEFAULT_CONFIG.tolino.timezone
+    : String(rawTimezone).trim();
+
+  const base = {
+    enabled: false,
+    host: '0.0.0.0',
+    port: null,
+    readerToken: '',
+    editionTime: DEFAULT_CONFIG.tolino.editionTime,
+    timezone: DEFAULT_CONFIG.tolino.timezone,
+    configError: '',
+  };
+
+  if (!portStr && !readerToken) {
+    return base;
+  }
+
+  if (!portStr || !readerToken) {
+    return {
+      ...base,
+      configError: 'Both TOLINO_LAN_PORT and TOLINO_READER_TOKEN must be set to enable Tolino reader',
+    };
+  }
+
+  const portNum = Number(portStr);
+  if (!Number.isFinite(portNum) || !Number.isInteger(portNum) || portNum < 1024 || portNum > 65_535) {
+    return {
+      ...base,
+      configError: 'TOLINO_LAN_PORT must be an integer between 1024 and 65535',
+    };
+  }
+  const reservedPorts = new Set([8765, 8781, companionPort]);
+  if (reservedPorts.has(portNum)) {
+    return {
+      ...base,
+      configError: `TOLINO_LAN_PORT must not conflict with reserved port ${portNum}`,
+    };
+  }
+
+  if (readerToken.length < 32) {
+    return {
+      ...base,
+      configError: 'TOLINO_READER_TOKEN must be at least 32 characters',
+    };
+  }
+  if (bridgeToken && readerToken === bridgeToken) {
+    return {
+      ...base,
+      configError: 'TOLINO_READER_TOKEN must differ from PAILA_BRIDGE_TOKEN',
+    };
+  }
+
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(editionTimeStr)) {
+    return {
+      ...base,
+      configError: 'TOLINO_EDITION_TIME must use 24-hour HH:MM format',
+    };
+  }
+
+  if (!isValidTimeZone(timezoneStr)) {
+    return {
+      ...base,
+      configError: 'TOLINO_TIMEZONE must be a valid IANA timezone',
+    };
+  }
+
+  return {
+    enabled: true,
+    host: '0.0.0.0',
+    port: portNum,
+    readerToken,
+    editionTime: editionTimeStr,
+    timezone: timezoneStr,
+    configError: '',
+  };
 }
 
 /**
@@ -414,6 +521,13 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
     },
   };
 
+  cfg.tolino = parseTolinoConfig({
+    env,
+    fileCfg,
+    bridgeToken: cfg.bridgeToken,
+    companionPort: cfg.companionApi.port,
+  });
+
   return cfg;
 }
 
@@ -455,6 +569,10 @@ export function redactConfig(cfg) {
     google: {
       ...cfg.google,
       clientSecret: mask(cfg.google?.clientSecret),
+    },
+    tolino: {
+      ...cfg.tolino,
+      readerToken: mask(cfg.tolino?.readerToken),
     },
   };
 }

@@ -42,6 +42,7 @@ PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir
 - **API (Bearer token):** `GET /papers`, `POST /papers/ingest` (`{path, filename?, title?}`, max 50 MB), `POST /papers/refresh-news` (`{sources?, limit?}`), `POST /papers/ask` (`{prompt, language?}`), `GET /papers/<id>/section/<n>`, `POST /papers/reading-state` (`{paperId, articleIndex, chunkIndex}`), `DELETE /papers/<id>`.
 - **Isolation:** newspaper questions (orders and `/papers/ask`) are answered only by the tool-less HTTP LLM, never by `agy`; without a configured LLM the plain excerpt is returned. The replies are marked `untrusted` and left out of later `agy` prompts. Feeds older than 30 minutes are reloaded when asked about.
 - **Pill:** while a PDF is loaded, one pinned action reads e.g. `📰 NZZ bereit`. If all 3 slots are taken it temporarily replaces the last one, which is restored when the last PDF is deleted (unless the pinned actions were changed meanwhile).
+- **Tolino companion:** when Tolino is enabled, loopback `GET /tolino/status`, `POST /tolino/refresh`, and `POST /tolino/handoff` (`{prompt}` or `{articleId, paragraph?}`) manage editions and single-slot handoffs (IDs only, never headlines or text). "Zeig Artikel N auf dem Tolino" voice/app/Telegram requests are intercepted before privileged `agy` and return `untrusted`.
 
 ## Preferences (`paila_bridge_prefs`)
 | Key | Values | Default |

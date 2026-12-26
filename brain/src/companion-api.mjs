@@ -5,6 +5,8 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { isValidPaperId } from './newspaper-store.mjs';
 import { answerPaperQuestion } from './newspaper-reader.mjs';
+import { resolveHandoffTarget } from './tolino-handoff.mjs';
+import { ARTICLE_ID_RE } from './tolino-edition-builder.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
@@ -187,6 +189,10 @@ export class CompanionApiServer {
   #liveVoiceProxy;
   #uiProfileStore;
   #newspaperStore;
+  #tolinoConfig;
+  #tolinoEditionBuilder;
+  #tolinoHandoffStore;
+  #tolinoEditionServer;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -214,6 +220,10 @@ export class CompanionApiServer {
     liveVoiceProxy = null,
     uiProfileStore = null,
     newspaperStore = null,
+    tolinoConfig = null,
+    tolinoEditionBuilder = null,
+    tolinoHandoffStore = null,
+    tolinoEditionServer = null,
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -243,6 +253,10 @@ export class CompanionApiServer {
     this.#liveVoiceProxy = liveVoiceProxy;
     this.#uiProfileStore = uiProfileStore;
     this.#newspaperStore = newspaperStore;
+    this.#tolinoConfig = tolinoConfig;
+    this.#tolinoEditionBuilder = tolinoEditionBuilder;
+    this.#tolinoHandoffStore = tolinoHandoffStore;
+    this.#tolinoEditionServer = tolinoEditionServer;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -1211,6 +1225,77 @@ export class CompanionApiServer {
         }
         return sendJson(res, 400, { ok: false, error: err.message });
       }
+    }
+
+    if (method === 'GET' && pathname === '/tolino/status') {
+      if (!this.#tolinoConfig?.enabled || !this.#tolinoEditionBuilder) {
+        return sendJson(res, 501, {
+          ok: false,
+          code: 'TOLINO_DISABLED',
+          configError: this.#tolinoConfig?.configError || '',
+        });
+      }
+      const status = this.#tolinoEditionBuilder.getStatus();
+      return sendJson(res, 200, {
+        ok: true,
+        ...status,
+        serverRunning: Boolean(this.#tolinoEditionServer?.isRunning?.()),
+        port: this.#tolinoEditionServer?.getPort?.() ?? this.#tolinoConfig.port ?? null,
+        configError: this.#tolinoConfig.configError || '',
+        handoffPending: Boolean(this.#tolinoHandoffStore?.getPending?.()),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/tolino/refresh') {
+      if (!this.#tolinoConfig?.enabled || !this.#tolinoEditionBuilder) {
+        return sendJson(res, 501, { ok: false, code: 'TOLINO_DISABLED' });
+      }
+      const alreadyBuilding = Boolean(this.#tolinoEditionBuilder.getStatus().building);
+      if (alreadyBuilding) {
+        return sendJson(res, 202, { ok: true, started: false });
+      }
+      this.#tolinoEditionBuilder.build({ reason: 'manual' }).catch((err) => {
+        console.error(`[paila-tolino] manual refresh failed: ${err?.message || err}`);
+      });
+      return sendJson(res, 202, { ok: true, started: true });
+    }
+
+    if (method === 'POST' && pathname === '/tolino/handoff') {
+      if (!this.#tolinoConfig?.enabled || !this.#tolinoEditionBuilder || !this.#tolinoHandoffStore) {
+        return sendJson(res, 501, { ok: false, code: 'TOLINO_DISABLED' });
+      }
+      const body = await readJsonBody(req);
+      if (body.articleId !== undefined && typeof body.articleId !== 'string') {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      }
+      if (body.prompt !== undefined && typeof body.prompt !== 'string') {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      }
+      if (body.paragraph !== undefined && (typeof body.paragraph !== 'number' || !Number.isInteger(body.paragraph) || body.paragraph < 0)) {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      }
+      const articleId = typeof body.articleId === 'string' ? body.articleId.trim() : '';
+      if (articleId && !ARTICLE_ID_RE.test(articleId)) {
+        return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      }
+      const edition = this.#tolinoEditionBuilder.getEdition();
+      const target = resolveHandoffTarget({
+        prompt: typeof body.prompt === 'string' ? body.prompt : '',
+        articleId,
+        paragraph: body.paragraph,
+        edition,
+        newspaperStore: this.#newspaperStore,
+      });
+      if (!target) {
+        return sendJson(res, 404, { ok: false, code: 'NOT_IN_EDITION' });
+      }
+      const handoff = this.#tolinoHandoffStore.set({
+        editionId: target.editionId,
+        articleId: target.articleId,
+        paragraph: target.paragraph,
+      });
+      // Return IDs only — never titles or article text.
+      return sendJson(res, 200, { ok: true, handoff });
     }
 
     return sendJson(res, 404, { ok: false, error: 'Not found' });

@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 const MAX_BODY_BYTES = 16 * 1024;
 const DEFAULT_TTL_MS = 10 * 60 * 1000;
 
-function isPrivateIpv4(addr) {
+export function isPrivateIpv4(addr) {
   if (typeof addr !== 'string') return false;
   if (addr.startsWith('192.168.') || addr.startsWith('10.')) return true;
   const m = addr.match(/^172\.(\d+)\./);

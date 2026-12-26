@@ -38,13 +38,13 @@ jobs:
             printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paila-signing.jks"
             echo "PAILA_SIGNING_KEYSTORE=$RUNNER_TEMP/paila-signing.jks" >> "$GITHUB_ENV"
           fi
-      - name: Run bridge-core JVM tests and build paila-bridge debug APK
+      - name: Run JVM tests and build paila-bridge and tolino-reader debug APKs
         working-directory: android
         env:
           PAILA_SIGNING_PASSWORD: ${{ github.event_name == 'push' && secrets.PAILA_SIGNING_PASSWORD || '' }}
         run: |
           chmod +x gradlew
-          ./gradlew :bridge-core:test :app:assembleDebug --no-daemon
+          ./gradlew :bridge-core:test :tolino-reader:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug --no-daemon
       - name: Clean up PAILA signing keystore
         if: always() && github.event_name == 'push'
         run: rm -f "$RUNNER_TEMP/paila-signing.jks"
@@ -52,16 +52,22 @@ jobs:
         with:
           name: paila-bridge-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paila-tolino-reader-debug-apk
+          path: android/tolino-reader/build/outputs/apk/debug/tolino-reader-debug.apk
       - name: Publish latest APK release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          TOLINO_APK="android/tolino-reader/build/outputs/apk/debug/tolino-reader-debug.apk"
           test -f "$APK"
+          test -f "$TOLINO_APK"
           CHECKSUM_B64URL=$(openssl dgst -sha256 -binary "$APK" | base64 -w 0 | tr '+/' '-_' | tr -d '=')
           VERSION_CODE=$(git rev-list --count HEAD)
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest "$APK" --latest \
+          gh release create latest "$APK" "$TOLINO_APK" --latest \
             --title "PAILA 0.1.$VERSION_CODE" \
             --notes "Built from \`${{ github.sha }}\` (minSdk 26 / Android 8.0+).\n\nAndroid Enterprise QR SHA-256 (Base64URL): \`$CHECKSUM_B64URL\`"

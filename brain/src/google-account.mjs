@@ -549,6 +549,10 @@ export class GoogleAccountManager {
       'telegram.json',
       'llm.json',
       'paila.env',
+      'derbund-session.json',
+      'tolino-edition.json',
+      'tolino-edition.prev.json',
+      'tolino-handoff.json',
     ]);
 
     let rawMime;

@@ -130,7 +130,31 @@ function sliceChunk(text, chunkIndex) {
     }
     const hasMore = end < clean.length;
     if (index >= chunkIndex || !hasMore) {
-      return { chunk: clean.slice(start, end).trim(), hasMore, index };
+      return { chunk: clean.slice(start, end).trim(), hasMore, index, start };
+    }
+    start = end;
+  }
+}
+
+export function chunkStartOffset(text, chunkIndex) {
+  const idx = Math.max(0, Math.floor(Number(chunkIndex) || 0));
+  return sliceChunk(text, idx).start;
+}
+
+export function chunkIndexAtOffset(text, offset) {
+  const clean = String(text || '').trim();
+  if (!clean) return 0;
+  const target = Math.max(0, Math.min(clean.length, Math.floor(Number(offset) || 0)));
+  let start = 0;
+  for (let index = 0; ; index++) {
+    let end = Math.min(clean.length, start + CHUNK_CHARS);
+    if (end < clean.length) {
+      const breakAt = clean.lastIndexOf('\n', end);
+      if (breakAt > start + Math.floor(CHUNK_CHARS * 0.5)) end = breakAt;
+    }
+    const hasMore = end < clean.length;
+    if (target < end || !hasMore) {
+      return index;
     }
     start = end;
   }

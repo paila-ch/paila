@@ -29,6 +29,15 @@ import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 import { NewspaperStore } from './newspaper-store.mjs';
 import { isPaperReadingRequest, answerPaperQuestion } from './newspaper-reader.mjs';
+import { DerbundSessionStore } from './derbund-session-store.mjs';
+import { TolinoEditionBuilder } from './tolino-edition-builder.mjs';
+import { TolinoEditionServer } from './tolino-edition-server.mjs';
+import {
+  TolinoHandoffStore,
+  createReadAloudHandler,
+  isShowOnTolinoRequest,
+  handleShowOnTolino,
+} from './tolino-handoff.mjs';
 
 const USAGE = `PAILA Brain (Phase 2 — On-Phone Linux Runtime)
 Usage:
@@ -127,11 +136,34 @@ export function createBrainRuntime(
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
   const uiProfileStore = new UiProfileStore({ stateDir: cfg.stateDir }).load();
+  if (cfg.tolino?.configError) {
+    console.error(`[paila-tolino] disabled: ${cfg.tolino.configError}`);
+  }
+  const derbundSessionStore = new DerbundSessionStore({
+    stateDir: cfg.stateDir,
+    seedToken: process.env.DERBUND_REFRESH_TOKEN || '',
+  });
   const newspaperStore = new NewspaperStore({
     stateDir: cfg.stateDir,
     fetchFn,
-    derbundRefreshToken: process.env.DERBUND_REFRESH_TOKEN || '',
+    derbundRefreshToken: derbundSessionStore.load(),
+    onDerbundTokenRotated: (newToken) => derbundSessionStore.rotate(newToken),
   }).load();
+  const tolinoEnabled = Boolean(cfg.tolino?.enabled);
+  const tolinoHandoffStore = tolinoEnabled
+    ? new TolinoHandoffStore({ stateDir: cfg.stateDir }).load()
+    : null;
+  const tolinoEditionBuilder = tolinoEnabled
+    ? new TolinoEditionBuilder({
+        stateDir: cfg.stateDir,
+        newspaperStore,
+        timezone: cfg.tolino.timezone,
+        editionTime: cfg.tolino.editionTime,
+        onPublished: (edition) => {
+          tolinoHandoffStore?.remapToEdition?.(edition);
+        },
+      }).load()
+    : null;
   const deviceLocale = detectDeviceLocale();
   const proposalLang = deviceLocale.toLowerCase().startsWith('de') ? 'de' : 'en';
   const runner = agyRunner ?? new AgyRunner(cfg.agy);
@@ -283,10 +315,25 @@ export function createBrainRuntime(
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
-        // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
-        // untrusted newspaper text can never reach privileged `agy` or its local tools.
-        // Only exclude synthetic audio-clip placeholders whose text is not a transcript yet.
-        if (!isSyntheticVoicePromptText(promptText) && isPaperReadingRequest(promptText, newspaperStore)) {
+        const isTolinoSource = source === 'app' || source === 'voice' || source === 'telegram';
+        if (
+          tolinoEnabled
+          && isTolinoSource
+          && !isSyntheticVoicePromptText(promptText)
+          && isShowOnTolinoRequest(promptText)
+        ) {
+          isIsolatedPaper = true;
+          orderStore.addStep(orderId, { label: 'Sending article to Tolino', ok: true });
+          res = handleShowOnTolino({
+            prompt: promptText,
+            editionBuilder: tolinoEditionBuilder,
+            handoffStore: tolinoHandoffStore,
+            newspaperStore,
+          });
+        } else if (!isSyntheticVoicePromptText(promptText) && isPaperReadingRequest(promptText, newspaperStore)) {
+          // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
+          // untrusted newspaper text can never reach privileged `agy` or its local tools.
+          // Only exclude synthetic audio-clip placeholders whose text is not a transcript yet.
           isIsolatedPaper = true;
           orderStore.addStep(orderId, { label: 'Reading paper (isolated)', ok: true });
           if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
@@ -845,8 +892,29 @@ export function createBrainRuntime(
     bridgeToken: cfg.bridgeToken,
     uiProfileStore,
     newspaperStore,
+    tolinoEnabled,
     fetchFn,
   });
+
+  const isAnyBusy = () => isOrderBusy() || liveVoiceProxy.getStatus().activeSessions > 0;
+  const tolinoReadAloud = tolinoEnabled
+    ? createReadAloudHandler({
+        editionBuilder: tolinoEditionBuilder,
+        bridgeClient,
+        newspaperStore,
+        isBusy: isAnyBusy,
+      })
+    : null;
+  const tolinoEditionServer = tolinoEnabled
+    ? new TolinoEditionServer({
+        host: cfg.tolino.host || '0.0.0.0',
+        port: cfg.tolino.port,
+        readerToken: cfg.tolino.readerToken,
+        editionBuilder: tolinoEditionBuilder,
+        handoffStore: tolinoHandoffStore,
+        onReadAloud: tolinoReadAloud,
+      })
+    : null;
 
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
@@ -856,6 +924,10 @@ export function createBrainRuntime(
     proposalStore,
     uiProfileStore,
     newspaperStore,
+    tolinoConfig: cfg.tolino,
+    tolinoEditionBuilder,
+    tolinoHandoffStore,
+    tolinoEditionServer,
     agyRunner: runner,
     httpRunner: httpAgent,
     runnerBackend,
@@ -898,9 +970,13 @@ export function createBrainRuntime(
     googleAccount,
     liveVoiceProxy,
     companionApi,
+    derbundSessionStore,
+    tolinoEditionBuilder,
+    tolinoHandoffStore,
+    tolinoEditionServer,
     executeOrder,
     replyOrder,
-    isBusy: () => isOrderBusy() || liveVoiceProxy.getStatus().activeSessions > 0,
+    isBusy: isAnyBusy,
     abortInFlightOrder: () => (inFlightOrderId ? cancelOrder(inFlightOrderId) : false),
   };
 }
@@ -1010,6 +1086,8 @@ async function main() {
       await runtime.telegramChannel.stop();
       await runtime.gmailChannel.stop();
       await runtime.lanSetupServer.stop();
+      runtime.tolinoEditionBuilder?.stop();
+      await runtime.tolinoEditionServer?.stop();
       await runtime.companionApi.stop();
       process.exit(exitCode);
     };
@@ -1047,6 +1125,15 @@ async function main() {
     }
     const apiInfo = await runtime.companionApi.start();
     console.log(`[paila-brain] companion api listening on ${apiInfo.url}`);
+    if (runtime.tolinoEditionServer) {
+      try {
+        const tolinoInfo = await runtime.tolinoEditionServer.start();
+        console.log(`[paila-tolino] edition server listening on 0.0.0.0:${tolinoInfo.port}`);
+      } catch (err) {
+        console.error(`[paila-tolino] edition server failed to start: ${err?.message || err}`);
+      }
+      runtime.tolinoEditionBuilder?.start();
+    }
     runtime.devopsService.start();
     console.log('[paila-brain] self-devops service started');
     if (runtime.telegramChannel.getStatus().configured) {

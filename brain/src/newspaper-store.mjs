@@ -26,6 +26,10 @@ const PROTECTED_CREDENTIAL_FILES = new Set([
   'telegram.json',
   'llm.json',
   'paila.env',
+  'derbund-session.json',
+  'tolino-edition.json',
+  'tolino-edition.prev.json',
+  'tolino-handoff.json',
 ]);
 
 export function isValidPaperId(id) {
@@ -379,15 +383,26 @@ function parseSetCookieHeaders(res) {
   const raw = typeof res?.headers?.getSetCookie === 'function'
     ? res.headers.getSetCookie()
     : (res?.headers?.get?.('set-cookie') ? [res.headers.get('set-cookie')] : []);
-  const pairs = [];
+  const entries = [];
   for (const header of raw) {
-    const first = String(header || '').split(';')[0].trim();
+    const parts = String(header || '').split(';');
+    const first = parts[0].trim();
     const eq = first.indexOf('=');
-    if (eq > 0) {
-      pairs.push([first.slice(0, eq).trim(), first.slice(eq + 1).trim()]);
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    let maxAge = null;
+    for (let i = 1; i < parts.length; i++) {
+      const attr = parts[i].trim();
+      const attrEq = attr.indexOf('=');
+      if (attrEq > 0 && attr.slice(0, attrEq).trim().toLowerCase() === 'max-age') {
+        const parsed = Number(attr.slice(attrEq + 1).trim());
+        if (Number.isFinite(parsed)) maxAge = parsed;
+      }
     }
+    entries.push({ name, value, maxAge });
   }
-  return pairs;
+  return entries;
 }
 
 /**
@@ -405,10 +420,18 @@ export class NewspaperStore {
   #fetchFn;
   #derbundRefreshToken;
   #derbundEntitlementToken = '';
+  #onDerbundTokenRotated;
+  #derbundLock = Promise.resolve();
   #papers = new Map();
   #readingState = null;
 
-  constructor({ stateDir = '', extractPdfFn = defaultExtractPdfText, fetchFn = fetch, derbundRefreshToken = '' } = {}) {
+  constructor({
+    stateDir = '',
+    extractPdfFn = defaultExtractPdfText,
+    fetchFn = fetch,
+    derbundRefreshToken = '',
+    onDerbundTokenRotated = null,
+  } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
     this.#papersDir = path.join(stateDir, 'papers');
@@ -418,6 +441,33 @@ export class NewspaperStore {
     this.#extractPdfFn = extractPdfFn;
     this.#fetchFn = fetchFn;
     this.#derbundRefreshToken = String(derbundRefreshToken || '').trim();
+    this.#onDerbundTokenRotated = typeof onDerbundTokenRotated === 'function' ? onDerbundTokenRotated : null;
+  }
+
+  #runDerbundSerialized(fn) {
+    const run = this.#derbundLock.then(fn, fn);
+    this.#derbundLock = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  #absorbDerbundCookies(res, jar) {
+    for (const { name, value, maxAge } of parseSetCookieHeaders(res)) {
+      if (!value || value.toLowerCase() === 'deleted') continue;
+      if (maxAge !== null && maxAge <= 0) continue;
+      jar.set(name, value);
+      if (name === 'entitlementToken') {
+        this.#derbundEntitlementToken = value;
+      } else if (name === 'refreshToken' && this.#derbundRefreshToken && value !== this.#derbundRefreshToken) {
+        this.#derbundRefreshToken = value;
+        if (this.#onDerbundTokenRotated) {
+          try {
+            this.#onDerbundTokenRotated(value);
+          } catch {
+            console.error('[paila-newspaper] failed to persist rotated Der Bund session token');
+          }
+        }
+      }
+    }
   }
 
   get papersDir() {
@@ -581,72 +631,73 @@ export class NewspaperStore {
       return parsed;
     };
 
-    const maxRedirects = 5;
-    let current = validateArticleUrl(rawUrl);
-    const derbundCookies = new Map();
-    if (this.#derbundRefreshToken) {
-      derbundCookies.set('refreshToken', this.#derbundRefreshToken);
-    }
-    if (this.#derbundEntitlementToken) {
-      derbundCookies.set('entitlementToken', this.#derbundEntitlementToken);
-    }
+    const initialUrl = validateArticleUrl(rawUrl);
+    const runFetch = async () => {
+      const maxRedirects = 5;
+      let current = initialUrl;
+      const derbundCookies = new Map();
+      if (this.#derbundRefreshToken) {
+        derbundCookies.set('refreshToken', this.#derbundRefreshToken);
+      }
+      if (this.#derbundEntitlementToken) {
+        derbundCookies.set('entitlementToken', this.#derbundEntitlementToken);
+      }
 
-    let res = null;
-    for (let hop = 0; hop <= maxRedirects; hop++) {
-      const hopHost = current.hostname.toLowerCase();
-      const headers = {
-        Accept: 'text/html,application/xhtml+xml',
-        'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
-      };
-      if (DERBUND_HOSTS.has(hopHost) && derbundCookies.size > 0) {
-        headers.Cookie = [...derbundCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-      }
-      res = await this.#fetchFn(current.toString(), {
-        redirect: 'manual',
-        headers,
-        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
-      });
-      if (DERBUND_HOSTS.has(hopHost)) {
-        for (const [name, value] of parseSetCookieHeaders(res)) {
-          derbundCookies.set(name, value);
-          if (name === 'entitlementToken' && value) {
-            this.#derbundEntitlementToken = value;
-          } else if (name === 'refreshToken' && value && this.#derbundRefreshToken) {
-            this.#derbundRefreshToken = value;
+      let res = null;
+      for (let hop = 0; hop <= maxRedirects; hop++) {
+        const hopHost = current.hostname.toLowerCase();
+        const headers = {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': 'Mozilla/5.0 (compatible; PAILA-Reader/1.0)',
+        };
+        if (DERBUND_HOSTS.has(hopHost) && derbundCookies.size > 0) {
+          headers.Cookie = [...derbundCookies.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+        }
+        res = await this.#fetchFn(current.toString(), {
+          redirect: 'manual',
+          headers,
+          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+        });
+        if (DERBUND_HOSTS.has(hopHost)) {
+          this.#absorbDerbundCookies(res, derbundCookies);
+        }
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers?.get?.('location');
+          if (!location) {
+            throw new Error(`Article redirect (${res.status}) missing Location header`);
           }
+          if (hop === maxRedirects) {
+            throw new Error('Too many article redirects');
+          }
+          let nextUrl;
+          try {
+            nextUrl = new URL(location, current);
+          } catch {
+            throw new TypeError('Invalid article redirect URL');
+          }
+          current = validateArticleUrl(nextUrl.toString());
+          continue;
         }
+        break;
       }
-      if (res.status >= 300 && res.status < 400) {
-        const location = res.headers?.get?.('location');
-        if (!location) {
-          throw new Error(`Article redirect (${res.status}) missing Location header`);
-        }
-        if (hop === maxRedirects) {
-          throw new Error('Too many article redirects');
-        }
-        let nextUrl;
-        try {
-          nextUrl = new URL(location, current);
-        } catch {
-          throw new TypeError('Invalid article redirect URL');
-        }
-        current = validateArticleUrl(nextUrl.toString());
-        continue;
+      if (res?.url) {
+        current = validateArticleUrl(res.url);
       }
-      break;
+      if (!res?.ok) {
+        throw new Error(`Article HTTP ${res?.status}`);
+      }
+      const host = current.hostname.toLowerCase();
+      const html = (await res.text()).slice(0, maxBytes);
+      if (host.includes('20min.ch')) {
+        return { text: extract20MinArticleText(html), paywalled: false };
+      }
+      return extractDerBundArticleText(html);
+    };
+
+    if (DERBUND_HOSTS.has(initialUrl.hostname.toLowerCase())) {
+      return this.#runDerbundSerialized(runFetch);
     }
-    if (res?.url) {
-      current = validateArticleUrl(res.url);
-    }
-    if (!res?.ok) {
-      throw new Error(`Article HTTP ${res?.status}`);
-    }
-    const host = current.hostname.toLowerCase();
-    const html = (await res.text()).slice(0, maxBytes);
-    if (host.includes('20min.ch')) {
-      return { text: extract20MinArticleText(html), paywalled: false };
-    }
-    return extractDerBundArticleText(html);
+    return runFetch();
   }
 
   getPrimaryPdfPaper() {
@@ -750,47 +801,30 @@ export class NewspaperStore {
     return paper;
   }
 
-  async refreshNewsSources({ sources = ['20min', 'derbund'], limit = 10 } = {}) {
-    const results = {};
-    const wanted = new Set(sources.map((s) => String(s).toLowerCase()));
+  async fetchFeedItems(source, { limit = 10 } = {}) {
+    const cleanSource = String(source || '').trim().toLowerCase();
     const safeLimit = Math.max(1, Math.min(20, Math.floor(Number(limit) || 10)));
 
-    if (wanted.has('20min')) {
-      try {
-        const res = await this.#fetchFn(DEFAULT_20MIN_RSS_URL, {
-          headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
-          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const xml = await res.text();
-        const items = parseRssItems(xml, { source: '20min', limit: safeLimit });
-        const paper = {
-          id: '20min',
-          kind: 'feed',
-          label: '20 Minuten',
-          pillLabel: '📰 20 Min bereit',
-          date: new Date().toISOString().slice(0, 10),
-          ingestedAt: Date.now(),
-          articles: items,
-        };
-        atomicWrite(this.#resolvePaperFilePath('20min', '.json'), JSON.stringify(paper, null, 2));
-        this.#papers.set('20min', paper);
-        results['20min'] = { ok: true, count: items.length };
-      } catch (err) {
-        results['20min'] = { ok: false, error: err?.message || String(err) };
-      }
+    if (cleanSource === '20min') {
+      const res = await this.#fetchFn(DEFAULT_20MIN_RSS_URL, {
+        headers: { Accept: 'application/rss+xml, application/xml, text/xml' },
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const xml = await res.text();
+      return parseRssItems(xml, { source: '20min', limit: safeLimit });
     }
 
-    if (wanted.has('derbund')) {
-      try {
-        const res = await this.#fetchFn(DEFAULT_DERBUND_NEWS_XML_URL, {
-          headers: { Accept: 'application/xml, text/xml' },
-          signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const xml = await res.text();
-        const items = parseNewsSitemapItems(xml, { source: 'derbund', limit: safeLimit });
-        if (items.length < safeLimit) {
+    if (cleanSource === 'derbund') {
+      const res = await this.#fetchFn(DEFAULT_DERBUND_NEWS_XML_URL, {
+        headers: { Accept: 'application/xml, text/xml' },
+        signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const xml = await res.text();
+      const items = parseNewsSitemapItems(xml, { source: 'derbund', limit: safeLimit });
+      if (items.length < safeLimit) {
+        await this.#runDerbundSerialized(async () => {
           try {
             const homeJar = new Map();
             if (this.#derbundRefreshToken) homeJar.set('refreshToken', this.#derbundRefreshToken);
@@ -810,10 +844,7 @@ export class NewspaperStore {
                 headers,
                 signal: typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(12_000) : undefined,
               });
-              for (const [name, value] of parseSetCookieHeaders(homeRes)) {
-                homeJar.set(name, value);
-                if (name === 'entitlementToken' && value) this.#derbundEntitlementToken = value;
-              }
+              this.#absorbDerbundCookies(homeRes, homeJar);
               if (homeRes.status >= 300 && homeRes.status < 400) {
                 const loc = homeRes.headers?.get?.('location');
                 if (!loc) break;
@@ -838,7 +869,42 @@ export class NewspaperStore {
           } catch {
             // Keep sitemap items if homepage fallback fails.
           }
-        }
+        });
+      }
+      return items;
+    }
+
+    throw new TypeError(`Unknown news source: ${source}`);
+  }
+
+  async refreshNewsSources({ sources = ['20min', 'derbund'], limit = 10 } = {}) {
+    const results = {};
+    const wanted = new Set(sources.map((s) => String(s).toLowerCase()));
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(Number(limit) || 10)));
+
+    if (wanted.has('20min')) {
+      try {
+        const items = await this.fetchFeedItems('20min', { limit: safeLimit });
+        const paper = {
+          id: '20min',
+          kind: 'feed',
+          label: '20 Minuten',
+          pillLabel: '📰 20 Min bereit',
+          date: new Date().toISOString().slice(0, 10),
+          ingestedAt: Date.now(),
+          articles: items,
+        };
+        atomicWrite(this.#resolvePaperFilePath('20min', '.json'), JSON.stringify(paper, null, 2));
+        this.#papers.set('20min', paper);
+        results['20min'] = { ok: true, count: items.length };
+      } catch (err) {
+        results['20min'] = { ok: false, error: err?.message || String(err) };
+      }
+    }
+
+    if (wanted.has('derbund')) {
+      try {
+        const items = await this.fetchFeedItems('derbund', { limit: safeLimit });
         const paper = {
           id: 'derbund',
           kind: 'feed',

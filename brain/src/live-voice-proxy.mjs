@@ -259,6 +259,7 @@ export function buildLiveSystemInstruction({
   enableBrainHandoff = false,
   includeTaskControls = false,
   readingContext = '',
+  tolinoEnabled = false,
 } = {}) {
   const cleanProfile = String(uiProfile || 'standard').trim().toLowerCase() === 'simple' ? 'simple' : 'standard';
   const langMatch = String(language || '').trim().toLowerCase().match(/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*/);
@@ -298,6 +299,11 @@ export function buildLiveSystemInstruction({
         ? 'Für E-Mails, Kalender, Kontakte, Kamera/Gerätefunktionen, Dateien, Telegram oder mehrstufige Aufgaben rufe das Tool hand_off_to_brain auf; sage dem Nutzer davor kurz in einem Satz, dass du dich darum kümmerst. Alltägliche Gespräche und Fragen beantworte direkt.'
         : 'For mail, calendar, contacts, camera/hardware, files, Telegram, or multi-step actions, briefly tell the user in one short sentence that you are taking care of it right before calling hand_off_to_brain; handle everyday conversation and general questions directly.')
     : '';
+  const tolinoNote = tolinoEnabled && enableBrainHandoff
+    ? (isGerman
+        ? 'Für Bitten, einen Artikel auf dem Tolino zu zeigen, rufe hand_off_to_brain mit kind "other" auf und behalte das Wort "Tolino" sowie die Artikelnummer oder den Titel in request.'
+        : 'For "show on the Tolino" requests, call hand_off_to_brain with kind "other", and keep the word "Tolino" plus the article number or title in request.')
+    : '';
   const taskControlNote = includeTaskControls
     ? (isGerman
         ? 'Rufe cancel_task nur auf, wenn der Nutzer eine laufende Hintergrundaufgabe ausdrücklich abbrechen möchte, und steer_task, wenn er sie korrigieren oder umleiten möchte.'
@@ -335,6 +341,7 @@ export function buildLiveSystemInstruction({
         'Antworte in 2 bis 4 kurzen, warmen, gut verständlichen Sätzen (außer beim abschnittweisen Vorlesen eines Zeitungsartikels).',
         'Verwende keine technischen Fachbegriffe und sage niemals Wörter wie WLAN, Live 4, API, Sherpa oder Fehler.',
         handoffNote,
+        tolinoNote,
         taskControlNote,
         readingNote,
       ].filter(Boolean).join(' ');
@@ -346,6 +353,7 @@ export function buildLiveSystemInstruction({
       'Reply in 2 to 4 short, warm, easy-to-follow sentences (except when reading a newspaper article aloud in chunks).',
       'Avoid technical jargon and never mention Wi-Fi/WLAN, Live 4, API, Sherpa, or error codes.',
       handoffNote,
+      tolinoNote,
       taskControlNote,
       readingNote,
     ].filter(Boolean).join(' ');
@@ -354,7 +362,7 @@ export function buildLiveSystemInstruction({
   const base = isGerman
     ? 'Du bist PAILA, ein ruhiger, präziser persönlicher Sprachassistent. Antworte klar, natürlich und kompakt.'
     : 'You are PAILA, a calm, concise personal voice assistant. Reply clearly, naturally, and briefly.';
-  return [base, langGuard, timeContext, handoffNote, taskControlNote, readingNote].filter(Boolean).join(' ');
+  return [base, langGuard, timeContext, handoffNote, tolinoNote, taskControlNote, readingNote].filter(Boolean).join(' ');
 }
 
 export function buildGeminiBidiSetupMessage({
@@ -366,6 +374,7 @@ export function buildGeminiBidiSetupMessage({
   enableBrainHandoff = false,
   includeTaskControls = false,
   readingContext = '',
+  tolinoEnabled = false,
 } = {}) {
   const cleanMode = String(mode || 'voice').trim().toLowerCase() === 'transcribe' ? 'transcribe' : 'voice';
   const resolvedModel = resolveLiveModel({ mode: cleanMode, model });
@@ -380,6 +389,7 @@ export function buildGeminiBidiSetupMessage({
     enableBrainHandoff: handoffEnabled,
     includeTaskControls: taskControlsEnabled,
     readingContext: cleanMode === 'voice' ? readingContext : '',
+    tolinoEnabled,
   });
 
   const generationConfig = cleanMode === 'transcribe'
@@ -466,6 +476,7 @@ export class LiveVoiceProxy {
   #bridgeToken;
   #uiProfileStore;
   #newspaperStore;
+  #tolinoEnabled;
   #upstreamUrl;
   #constrainedWsUrl;
   #authTokenUrl;
@@ -479,6 +490,7 @@ export class LiveVoiceProxy {
     bridgeToken = '',
     uiProfileStore = null,
     newspaperStore = null,
+    tolinoEnabled = false,
     upstreamUrl = DEFAULT_GEMINI_LIVE_WS_URL,
     constrainedWsUrl = DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL,
     authTokenUrl = DEFAULT_GEMINI_AUTH_TOKEN_URL,
@@ -490,6 +502,7 @@ export class LiveVoiceProxy {
     this.#bridgeToken = String(bridgeToken || '');
     this.#uiProfileStore = uiProfileStore;
     this.#newspaperStore = newspaperStore;
+    this.#tolinoEnabled = Boolean(tolinoEnabled);
     this.#upstreamUrl = String(upstreamUrl || DEFAULT_GEMINI_LIVE_WS_URL).trim();
     this.#constrainedWsUrl = String(constrainedWsUrl || DEFAULT_GEMINI_LIVE_CONSTRAINED_WS_URL).trim();
     this.#authTokenUrl = String(authTokenUrl || DEFAULT_GEMINI_AUTH_TOKEN_URL).trim();
@@ -586,6 +599,7 @@ export class LiveVoiceProxy {
       enableBrainHandoff: true,
       includeTaskControls: taskControlsEnabled,
       readingContext,
+      tolinoEnabled: this.#tolinoEnabled,
     });
 
     const nowMs = Date.now();
@@ -773,6 +787,7 @@ export class LiveVoiceProxy {
       enableBrainHandoff,
       includeTaskControls,
       readingContext,
+      tolinoEnabled: this.#tolinoEnabled,
     });
 
     const session = {
