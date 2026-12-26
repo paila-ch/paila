@@ -62,6 +62,7 @@ class MainActivity : Activity() {
     private var isResumed = false
     private var idleAtResumeMs = 0L
     private var retryIndex = 0
+    private var pailaReachable = false
     private var pendingKeyUpCodes = HashSet<Int>()
 
     private var screenOnReceiver: BroadcastReceiver? = null
@@ -438,6 +439,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun unreachableReason(): String {
+        return if (prefs.baseUrl.isBlank() || prefs.token.isBlank()) {
+            "PAILA ist noch nicht verbunden"
+        } else {
+            "PAILA ist gerade nicht in der Nähe"
+        }
+    }
+
+    private fun updatePailaReachability(reachable: Boolean) {
+        pailaReachable = reachable
+        readerScreen.setReadAloudAvailable(reachable, if (reachable) null else unreachableReason())
+    }
+
     private fun triggerReadAloud() {
         val edition = currentEdition ?: return
         val nav = navigator ?: return
@@ -447,11 +461,19 @@ class MainActivity : Activity() {
         val baseUrl = prefs.baseUrl
         val token = prefs.token
 
+        if (baseUrl.isBlank() || token.isBlank()) {
+            updatePailaReachability(false)
+            return
+        }
+
+        readerScreen.showReadAloudPending()
         executor.execute {
             val ok = syncEngine.sendReadAloud(baseUrl, token, edition.editionId, article.id, paragraph)
+            val reachable = if (ok) true else syncEngine.pollHandoffWithStatus(baseUrl, token).reachable
             mainHandler.post {
                 if (!isDestroyed) {
-                    readerScreen.showReadAloudResult(ok)
+                    pailaReachable = reachable
+                    readerScreen.showReadAloudResult(ok, reachable, unreachableReason())
                 }
             }
         }
@@ -460,7 +482,10 @@ class MainActivity : Activity() {
     private fun triggerSync(force: Boolean, fromRetry: Boolean) {
         val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) return
+        if (baseUrl.isBlank() || token.isBlank()) {
+            updatePailaReachability(false)
+            return
+        }
 
         executor.execute {
             // Retries (2 s, 5 s) are shorter than the 10 s dedupe window and must bypass it.
@@ -469,6 +494,7 @@ class MainActivity : Activity() {
             prefs.lastSyncTimeMs = result.timestampMs
             mainHandler.post {
                 if (isDestroyed) return@post
+                updatePailaReachability(result.ok)
                 if (currentScreen == ScreenKind.CAREGIVER) {
                     caregiverScreen.updateSyncStatus(result.message)
                 }
@@ -488,11 +514,17 @@ class MainActivity : Activity() {
     private fun pollHandoffAsync() {
         val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) return
+        if (baseUrl.isBlank() || token.isBlank()) {
+            updatePailaReachability(false)
+            return
+        }
         executor.execute {
-            val handoff = syncEngine.pollHandoff(baseUrl, token)
+            val poll = syncEngine.pollHandoffWithStatus(baseUrl, token)
             mainHandler.post {
-                if (!isDestroyed) handleIncomingHandoff(handoff)
+                if (!isDestroyed) {
+                    updatePailaReachability(poll.reachable)
+                    handleIncomingHandoff(poll.handoff)
+                }
             }
         }
     }
@@ -612,7 +644,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val STOCK_TOLINO_PACKAGE = "de.telekom.epub"
-        private const val HANDOFF_POLL_INTERVAL_MS = 60_000L
+        private const val HANDOFF_POLL_INTERVAL_MS = 30_000L
         private val OFFLINE_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L)
     }
 }

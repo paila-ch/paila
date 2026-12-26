@@ -23,6 +23,11 @@ data class SyncResult(
     val timestampMs: Long
 )
 
+data class PollResult(
+    val reachable: Boolean,
+    val handoff: Handoff?
+)
+
 class SyncEngine(
     private val transport: HttpTransport,
     private val repository: EditionRepository,
@@ -103,10 +108,14 @@ class SyncEngine(
     }
 
     fun pollHandoff(baseUrl: String, token: String): Handoff? {
+        return pollHandoffWithStatus(baseUrl, token).handoff
+    }
+
+    fun pollHandoffWithStatus(baseUrl: String, token: String): PollResult {
         val validatedUrl = (ServerUrl.validate(baseUrl) as? ServerUrl.ValidationResult.Ok)?.normalized
-            ?: return null
-        if (token.isBlank()) return null
-        return pollHandoffInternal(validatedUrl, token)
+            ?: return PollResult(reachable = false, handoff = null)
+        if (token.isBlank()) return PollResult(reachable = false, handoff = null)
+        return pollHandoffInternalWithStatus(validatedUrl, token)
     }
 
     fun sendReadAloud(
@@ -133,16 +142,20 @@ class SyncEngine(
     }
 
     private fun pollHandoffInternal(normalizedUrl: String, token: String): Handoff? {
+        return pollHandoffInternalWithStatus(normalizedUrl, token).handoff
+    }
+
+    private fun pollHandoffInternalWithStatus(normalizedUrl: String, token: String): PollResult {
         return try {
             val resp = transport.get(
                 "$normalizedUrl/handoff/pending",
                 mapOf("Authorization" to "Bearer $token")
             )
-            if (resp.status != 200) return null
+            if (resp.status != 200) return PollResult(reachable = false, handoff = null)
             val text = String(resp.body, StandardCharsets.UTF_8)
-            EditionParser.parseHandoffResponse(text)
+            PollResult(reachable = true, handoff = EditionParser.parseHandoffResponse(text))
         } catch (_: Exception) {
-            null
+            PollResult(reachable = false, handoff = null)
         }
     }
 
