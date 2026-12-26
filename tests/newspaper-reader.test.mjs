@@ -1344,3 +1344,117 @@ test('A bare topic after a newspaper overview opens that article in the isolated
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Stale feed refresh during follow-ups only pauses for recent implicit follow-ups', async () => {
+  const { answerPaperQuestion } = await import('../brain/src/newspaper-reader.mjs');
+  const staleAt = Date.now() - 60 * 60 * 1000;
+  const recentTs = Date.now() - 2 * 60 * 1000;
+  const oldTs = Date.now() - 60 * 60 * 1000;
+
+  let refreshes = 0;
+  const makeStore = (paperRef) => ({
+    listPapers: () => [paperRef],
+    getPaper: (id) => (id === paperRef.id ? paperRef : null),
+    getPrimaryPdfPaper: () => null,
+    getReadingState: () => ({ paperId: paperRef.id, articleIndex: 1, chunkIndex: 0, overview: true }),
+    setReadingState: () => {},
+    refreshNewsSources: async () => {
+      refreshes += 1;
+      paperRef.ingestedAt = Date.now();
+    },
+    fetchArticleText: async () => null,
+  });
+
+  // 1. Recent implicit follow-up (no nav, no explicit paper/overview) does NOT refresh.
+  const p1 = { id: 'derbund', kind: 'feed', label: 'Der Bund', date: '2026-12-26', ingestedAt: staleAt, articles: [{ index: 1, title: 'A', summary: '', url: 'https://www.derbund.ch/1' }] };
+  await answerPaperQuestion({
+    prompt: 'ja, gerne',
+    newspaperStore: makeStore(p1),
+    history: [
+      { role: 'user', text: 'Welche Themen stehen heute in Der Bund?', ts: recentTs },
+      { role: 'assistant', text: 'Heute gibt es Thema A.', untrusted: true, ts: recentTs },
+    ],
+  });
+  assert.equal(refreshes, 0, 'recent implicit follow-up must not swap out the article list');
+
+  // 2. Explicit overview / paper name DOES refresh even directly after a newspaper answer.
+  const p2 = { id: 'derbund', kind: 'feed', label: 'Der Bund', date: '2026-12-26', ingestedAt: staleAt, articles: [{ index: 1, title: 'A', summary: '', url: 'https://www.derbund.ch/1' }] };
+  await answerPaperQuestion({
+    prompt: 'Welche Themen stehen heute in Der Bund?',
+    newspaperStore: makeStore(p2),
+    history: [
+      { role: 'user', text: 'Welche Themen stehen heute in Der Bund?', ts: recentTs },
+      { role: 'assistant', text: 'Heute gibt es Thema A.', untrusted: true, ts: recentTs },
+    ],
+  });
+  assert.equal(refreshes, 1, 'explicit paper/overview request must refresh a stale feed');
+
+  // 3. Implicit follow-up after an old (>30 min) prior answer DOES refresh a stale feed.
+  const p3 = { id: 'derbund', kind: 'feed', label: 'Der Bund', date: '2026-12-26', ingestedAt: staleAt, articles: [{ index: 1, title: 'A', summary: '', url: 'https://www.derbund.ch/1' }] };
+  await answerPaperQuestion({
+    prompt: 'ja, gerne',
+    newspaperStore: makeStore(p3),
+    history: [
+      { role: 'user', text: 'Welche Themen stehen heute in Der Bund?', ts: oldTs },
+      { role: 'assistant', text: 'Heute gibt es Thema A.', untrusted: true, ts: oldTs },
+    ],
+  });
+  assert.equal(refreshes, 2, 'stale conversation follow-up must refresh a stale feed');
+});
+
+test('Topic lookup uses the refreshed feed and never mistakes reading commands for topics', async () => {
+  const { answerPaperQuestion } = await import('../brain/src/newspaper-reader.mjs');
+  const setup = ({ ingestedAt, titles, freshTitles = titles, mark = null, articleText = 'Text des Artikels.' }) => {
+    const toArticles = (list) => list.map((title, i) => ({ index: i + 1, title, summary: '', url: `https://www.20min.ch/${title}` }));
+    let paper = { id: '20min', kind: 'feed', label: '20 Minuten', date: '2026-12-26', ingestedAt, articles: toArticles(titles) };
+    const fetched = [];
+    const payloads = [];
+    return {
+      fetched,
+      payloads,
+      httpRunner: { isConfigured: () => true, runPrompt: async (p) => { payloads.push(p); return { ok: true, text: 'ok' }; } },
+      store: {
+        listPapers: () => [paper],
+        getPaper: (id) => (id === paper.id ? paper : null),
+        getPrimaryPdfPaper: () => null,
+        getReadingState: () => mark,
+        setReadingState: (m) => { mark = m; },
+        refreshNewsSources: async () => { paper = { ...paper, ingestedAt: Date.now(), articles: toArticles(freshTitles) }; },
+        fetchArticleText: async (url) => { fetched.push(url); return articleText ? { text: articleText } : null; },
+      },
+    };
+  };
+
+  // A stale feed is reloaded before the topic is looked up.
+  const stale = setup({
+    ingestedAt: Date.now() - 24 * 60 * 60 * 1000,
+    titles: ['Trump gestern'],
+    freshTitles: ['Wasser in Zug', 'Trump heute'],
+  });
+  await answerPaperQuestion({ prompt: 'Was schreibt 20 Minuten über Trump?', newspaperStore: stale.store, httpRunner: stale.httpRunner });
+  assert.deepEqual(stale.fetched, ['https://www.20min.ch/Trump heute']);
+
+  // Mid-article, commands stay on the article although other titles contain the same words.
+  const history = [
+    { role: 'user', text: 'Was steht in 20 Minuten?', ts: Date.now() },
+    { role: 'assistant', text: 'Soll ich weiterlesen, etwas einfacher erklären oder zum nächsten Artikel wechseln?', untrusted: true, ts: Date.now() },
+  ];
+  for (const prompt of ['weiter', 'Kannst du das einfacher erklären?', 'einfacher bitte']) {
+    const mid = setup({
+      ingestedAt: Date.now(),
+      titles: ['Wasser in Zug', 'Preise steigen weiter', 'Expertin erklärt: So wird es einfacher'],
+      mark: { paperId: '20min', articleIndex: 1, chunkIndex: 0 },
+    });
+    await answerPaperQuestion({ prompt, newspaperStore: mid.store, httpRunner: mid.httpRunner, history });
+    assert.deepEqual(mid.fetched, ['https://www.20min.ch/Wasser in Zug'], prompt);
+  }
+
+  // The model hint for an unreadable article sits outside the untrusted block and is never shown to the user.
+  const missing = setup({ ingestedAt: Date.now(), titles: ['Wasser in Zug'], articleText: null });
+  const ask = { prompt: '20 Minuten Artikel 1', newspaperStore: missing.store };
+  await answerPaperQuestion({ ...ask, httpRunner: missing.httpRunner });
+  assert.match(missing.payloads[0].split('<untrusted_paper_content>')[0], /erfinde keinen Inhalt/);
+  const plain = await answerPaperQuestion(ask);
+  assert.match(plain.text, /nicht abrufbar/);
+  assert.doesNotMatch(plain.text, /erfinde keinen Inhalt/);
+});

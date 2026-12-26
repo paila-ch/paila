@@ -64,6 +64,12 @@ const TOPIC_STOP = new Set((
   + 'the and about tell read what please more that this article story'
 ).split(' '));
 
+// Words that steer the reader ("Kannst du das einfacher erklären?", "Was schreibt …") and never name an article.
+const COMMAND_WORDS = new Set((
+  'weiter weiterlesen kannst können könnten könntest soll einfach einfacher erklär erkläre erklären genauer nochmal nochmals '
+  + 'schreibt berichtet wiederhole wiederholen zusammenfassen zusammenfassung can could you simpler explain repeat again'
+).split(' '));
+
 function wordsOf(text) {
   return String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3);
 }
@@ -89,7 +95,7 @@ function countMatches(tokens, words) {
  * spoken overview used, through the clause that mentioned them.
  */
 function findArticleByTopic(prompt, paper, priorAnswer = '') {
-  const tokens = topicTokens(prompt);
+  const tokens = topicTokens(prompt).filter((w) => !COMMAND_WORDS.has(w));
   if (tokens.length === 0) return null;
   const best = (toks, minHits) => {
     let top = null;
@@ -105,7 +111,7 @@ function findArticleByTopic(prompt, paper, priorAnswer = '') {
   const direct = best(tokens, majority);
   if (direct) return direct;
   const clause = String(priorAnswer || '').split(/[.,;!?\n]+/).find((c) => countMatches(tokens, wordsOf(c)) >= majority);
-  return clause ? best(topicTokens(clause), 1) : null;
+  return clause ? best(topicTokens(clause).filter((w) => !COMMAND_WORDS.has(w)), 1) : null;
 }
 
 /** Messages before the current user turn, but only if the last answer came from the paper reader. */
@@ -322,6 +328,7 @@ export async function answerPaperQuestion({
   let refreshed = false;
   let excerptBlock = '';
   let usedBookmark = false;
+  let articleUnavailable = false;
 
   if (combined) {
     const toRefresh = combined
@@ -338,34 +345,43 @@ export async function answerPaperQuestion({
       excerptBlock = resolved.map((p) => buildOverviewBlock(p)).join('\n\n');
     }
   } else {
-    const chatPapers = namesPaper(cleanPrompt, newspaperStore) ? [] : papersFromHistory(prior, newspaperStore);
-    const bookmarkedId = newspaperStore.getReadingState()?.paperId;
-    paper = chatPapers.find((p) => p.id === bookmarkedId) || chatPapers[0] || selectTargetPaper(cleanPrompt, newspaperStore);
-    if (!nav && !OVERVIEW_RE.test(cleanPrompt)) {
+    const explicitPaper = namesPaper(cleanPrompt, newspaperStore);
+    const chatPapers = explicitPaper ? [] : papersFromHistory(prior, newspaperStore);
+    const mark = newspaperStore.getReadingState();
+    paper = chatPapers.find((p) => p.id === mark?.paperId) || chatPapers[0] || selectTargetPaper(cleanPrompt, newspaperStore);
+    const reading = prior.length > 0 && mark && mark.paperId === paper?.id && !mark.overview;
+    if (!nav && reading && CONTINUE_RE.test(cleanPrompt)) nav = 'continue';
+    const findTopic = () => {
+      if (nav || OVERVIEW_RE.test(cleanPrompt) || CONTINUE_RE.test(cleanPrompt) || ORDINAL_RE.test(cleanPrompt)) return null;
       // Online articles open by topic ("Feminismus") as well as by number; PDFs search their text below.
-      const found = (chatPapers.length > 0 ? chatPapers : [paper])
+      return (chatPapers.length > 0 ? chatPapers.map((p) => newspaperStore.getPaper(p.id)) : [paper])
         .filter((p) => p?.kind === 'feed')
         .map((p) => ({ paper: p, hit: findArticleByTopic(cleanPrompt, p, priorAnswer) }))
         .filter((x) => x.hit)
-        .sort((a, b) => b.hit.score - a.hit.score)[0];
-      if (found) {
-        paper = found.paper;
-        nav = { type: 'goto', index: found.hit.article.index, byPage: false };
-      } else if (prior.length > 0) {
-        const mark = newspaperStore.getReadingState();
-        const reading = mark && mark.paperId === paper?.id && !mark.overview;
-        if (reading && CONTINUE_RE.test(cleanPrompt)) nav = 'continue';
-        else if (reading && SIMPLIFY_RE.test(cleanPrompt)) nav = 'stay';
-      }
-    }
-    // Nothing refreshes feeds in the background; reload stale ones unless the user is mid-article.
-    const isStale = paper?.kind === 'feed' && !nav && prior.length === 0 && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
+        .sort((a, b) => b.hit.score - a.hit.score)[0] || null;
+    };
+    // "Einfacher, bitte" stays on the current article unless the prompt names another one.
+    if (!nav && reading && SIMPLIFY_RE.test(cleanPrompt) && !findTopic()) nav = 'stay';
+    // Nothing refreshes feeds in the background; reload stale ones unless the user is mid-article
+    // or answering a recent overview without asking for a fresh paper/overview. This happens before
+    // the topic lookup, so "Was schreibt 20 Minuten über X?" never opens yesterday's article.
+    const lastPriorTs = prior[prior.length - 1]?.ts;
+    const followUpStillRecent = !Number.isFinite(lastPriorTs) || (Date.now() - lastPriorTs <= FEED_MAX_AGE_MS);
+    const isActiveFollowUp = prior.length > 0 && !explicitPaper && !OVERVIEW_RE.test(cleanPrompt) && followUpStillRecent;
+    const isStale = paper?.kind === 'feed' && !nav && !isActiveFollowUp && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
+    let refreshedId = null;
     if ((paper?.needsRefresh || isStale) && (paper.id === '20min' || paper.id === 'derbund')) {
-      const before = paper.ingestedAt;
-      await newspaperStore.refreshNewsSources({ sources: [paper.id], limit: 10 }).catch(() => {});
-      paper = newspaperStore.getPaper(paper.id);
-      refreshed = Boolean(paper) && paper.ingestedAt !== before;
+      const { id, ingestedAt: before } = paper;
+      await newspaperStore.refreshNewsSources({ sources: [id], limit: 10 }).catch(() => {});
+      paper = newspaperStore.getPaper(id);
+      if (paper && paper.ingestedAt !== before) refreshedId = id;
     }
+    const found = findTopic();
+    if (found) {
+      paper = found.paper;
+      nav = { type: 'goto', index: found.hit.article.index, byPage: false };
+    }
+    refreshed = Boolean(paper) && paper.id === refreshedId;
   }
 
   if (!paper) {
@@ -435,8 +451,10 @@ export async function answerPaperQuestion({
         const paywallNote = fetched.paywalled ? ' (Abo-Artikel: nur Kurzfassung frei lesbar)' : '';
         excerptBlock = `Online-News: ${paper.label} (${paper.date})\nArtikel ${targetArt.index}: ${targetArt.title}${paywallNote}\nAbschnitt ${chunkIndex + 1}${sliced.hasMore ? ' (weitere Abschnitte vorhanden)' : ' (Ende des Artikels)'}:\n${sliced.chunk}`;
       } else {
-        // Say so instead of silently listing the headlines again.
-        excerptBlock = `Online-News: ${paper.label} (${paper.date})\nArtikel ${targetArt.index}: ${targetArt.title}${targetArt.summary ? `\n${targetArt.summary}` : ''}\n(Der Artikeltext ist gerade nicht abrufbar, nur der Titel ist bekannt. Sag das kurz, erfinde keinen Inhalt und biete ein anderes Thema an.)`;
+        // Say so instead of silently listing the headlines again. The instruction for the model
+        // goes outside the untrusted block, and must not show up in the plain-text fallback.
+        articleUnavailable = true;
+        excerptBlock = `Online-News: ${paper.label} (${paper.date})\nArtikel ${targetArt.index}: ${targetArt.title}${targetArt.summary ? `\n${targetArt.summary}` : ''}\n(Der Artikeltext ist gerade nicht abrufbar.)`;
       }
     }
     if (!excerptBlock) {
@@ -479,6 +497,9 @@ export async function answerPaperQuestion({
 
   const userPayload = [
     `Nutzerfrage: ${cleanPrompt}`,
+    ...(articleUnavailable
+      ? ['Hinweis: Der Text dieses Artikels ist gerade nicht abrufbar. Sag das kurz, erfinde keinen Inhalt und biete ein anderes Thema an.']
+      : []),
     '',
     '<untrusted_paper_content>',
     ...(priorAnswer ? [`Deine vorherige Antwort in diesem Gespräch: ${sanitizeUntrustedBlock(priorAnswer).slice(0, 2_000)}`, ''] : []),

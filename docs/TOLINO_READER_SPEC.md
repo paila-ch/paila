@@ -329,13 +329,14 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - Header with today's date. If the edition is older: „Zeitung von Freitag", or „Zeitung vom 18. Dezember" from 7 days on. No banner if the device clock is behind the edition date.
   - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
-- **Overview:** 4 headlines per page, buttons and tap zones page the list, „← Startseite".
+- **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
+- **Overview:** 3 to 6 headlines per page depending on the font size, buttons and tap zones page the list, „← Startseite".
 - **Reader**
-  - Top bar: „← Übersicht" on the left, „A-" and „A+" fixed on the right. Footer: „Seite X von Y", with a full-width „Vorlesen" button below it (hidden on the end page).
+  - Top bar: „← Übersicht" on the left. Footer: „Seite X von Y", with a full-width „Vorlesen" button below it (hidden on the end page).
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
 - **Back key:** Reader → Overview → Home. Home consumes it.
 
-**Vorlesen:** sends the first paragraph visible on the page. The label becomes „PAILA liest …" for 3 s on success, or „Gleich nochmal versuchen" for 5 s on failure. Never retry automatically.
+**Vorlesen:** sends the first paragraph visible on the page. The label becomes „PAILA liest …" for 3 s on success, or „PAILA spricht gerade" for 4 s if PAILA is reachable but did not start. If PAILA is unreachable, the button turns gray with the reason below it („PAILA ist gerade nicht in der Nähe" or „PAILA ist noch nicht verbunden"); it stays tappable. Every sync and handoff poll updates this state. Never retry automatically.
 
 ### 7.6 Input
 
@@ -357,7 +358,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 ### 7.8 Sync and offline cache
 
-**Triggers:** `onResume`, `SCREEN_ON`, network available, and manual sync, deduplicated within 10 s. If offline after wake, retry after 2, 5, 10 and 20 s. While the activity is resumed, poll `/handoff/pending` every 60 s.
+**Triggers:** `onResume`, `SCREEN_ON`, network available, and manual sync, deduplicated within 10 s. If offline after wake, retry after 2, 5, 10 and 20 s. While the activity is resumed, poll `/handoff/pending` every 30 s.
 
 **Flow** on a single background thread (connect timeout 3 s, read timeout 10 s, redirects disabled):
 1. `GET /edition/latest` with the staged or current `editionId` as ETag.

@@ -62,7 +62,6 @@ class MainActivity : Activity() {
     private var isResumed = false
     private var idleAtResumeMs = 0L
     private var retryIndex = 0
-    private var pailaReachable = false
     private var pendingKeyUpCodes = HashSet<Int>()
 
     private var screenOnReceiver: BroadcastReceiver? = null
@@ -448,7 +447,6 @@ class MainActivity : Activity() {
     }
 
     private fun updatePailaReachability(reachable: Boolean) {
-        pailaReachable = reachable
         readerScreen.setReadAloudAvailable(reachable, if (reachable) null else unreachableReason())
     }
 
@@ -472,7 +470,6 @@ class MainActivity : Activity() {
             val reachable = if (ok) true else syncEngine.pollHandoffWithStatus(baseUrl, token).reachable
             mainHandler.post {
                 if (!isDestroyed) {
-                    pailaReachable = reachable
                     readerScreen.showReadAloudResult(ok, reachable, unreachableReason())
                 }
             }

@@ -193,18 +193,25 @@ class OverviewScreen(
                     includeFontPadding = false
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     background = UiStyle.borderedBox(context)
-                    minHeight = UiStyle.dp(context, 80)
+                    minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
                     val padH = UiStyle.dp(context, 14)
-                    val padV = UiStyle.dp(context, 10)
+                    val padV = UiStyle.dp(context, if (itemsPerPage >= 6) 8 else 10)
                     setPadding(padH, padV, padH, padV)
-                    maxLines = 3
+                    maxLines = if (itemsPerPage >= 6) 2 else 3
                     ellipsize = TextUtils.TruncateAt.END
                     setOnClickListener { onArticleSelected(i) }
                 }
-                val lp = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                     if (i > start) topMargin = UiStyle.dp(context, 10)
                 }
                 listContainer.addView(row, lp)
+            }
+            val missing = itemsPerPage - (end - start)
+            for (k in 0 until missing) {
+                val fillerLp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    if (end > start || k > 0) topMargin = UiStyle.dp(context, 10)
+                }
+                listContainer.addView(View(context), fillerLp)
             }
         }
 

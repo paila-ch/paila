@@ -164,4 +164,26 @@ class EditionRepositoryAndSyncTest {
         assertEquals("derbund-9c1e44a07b2d", parsed["articleId"])
         assertEquals(4L, parsed["paragraph"])
     }
+
+    @Test
+    fun pollReportsReachabilitySeparatelyFromHandoff() {
+        val repo = EditionRepository(tempFolder.newFolder("poll"))
+        var respond: () -> HttpResponse = {
+            HttpResponse(200, """{"ok":true,"handoff":null}""".toByteArray(StandardCharsets.UTF_8))
+        }
+        val transport = object : HttpTransport {
+            override fun get(url: String, headers: Map<String, String>): HttpResponse = respond()
+            override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse =
+                HttpResponse(404, ByteArray(0))
+        }
+        val engine = SyncEngine(transport, repo)
+        val url = "http://192.168.1.10:8782"
+        val token = "t".repeat(32)
+        assertEquals(PollResult(reachable = true, handoff = null), engine.pollHandoffWithStatus(url, token))
+        assertFalse(engine.pollHandoffWithStatus(url, "").reachable)
+        respond = { HttpResponse(401, ByteArray(0)) }
+        assertFalse(engine.pollHandoffWithStatus(url, token).reachable)
+        respond = { throw java.io.IOException("offline") }
+        assertFalse(engine.pollHandoffWithStatus(url, token).reachable)
+    }
 }

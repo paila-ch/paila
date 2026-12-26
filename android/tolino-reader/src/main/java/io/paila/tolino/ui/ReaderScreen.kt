@@ -198,6 +198,7 @@ class ReaderScreen(
     fun showReadAloudPending() {
         cancelReadAloudReset()
         readAloudLabel.text = if (readAloudAvailable) "Wird gestartet …" else "Suche PAILA …"
+        readAloudReason.visibility = View.GONE
     }
 
     fun showReadAloudResult(success: Boolean, reachable: Boolean, unreachableReason: String? = null) {
