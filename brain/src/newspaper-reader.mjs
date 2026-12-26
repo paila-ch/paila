@@ -52,6 +52,101 @@ export function isPaperReadingRequest(prompt, newspaperStore = null) {
   return papers.some((p) => mentionsCustomLabel(text, p));
 }
 
+const CONTINUE_RE = /^(?:ja|jawohl|gerne?|ok(?:ay)?|bitte|weiter|mehr|erz[äa]hl(?:e|en sie)?(?: mir)?(?: bitte)? (?:mehr|weiter)|yes|sure|go on|more)(?:[\s,]+(?:ja|gerne?|bitte|weiter|mehr|davon|dazu|dar[üu]ber|please))*[.!]?$/i;
+const SIMPLIFY_RE = /\b(?:einfacher|einfach\s+erkl[äa]r\w*|genauer|nochmals?|noch\s+einmal|wiederhol\w*|zusammenfass\w*|simpler|explain|repeat|again)\b/i;
+const ORDINAL_RE = /^(?:(?:bitte|lies|lesen sie|mir|den|die|das|the)\s+)*(?:erste|zweite|dritte|vierte|f[üu]nfte|sechste|letzte|first|second|third|last)[nrs]?(?:\s+(?:thema|artikel|bitte|vor|one|topic))*[.!]?$/i;
+const PAPER_NAME_RE = /\b(?:der\s+bund|derbund|20\s*min(?:uten)?|nzz|neue\s+z[üu]rcher(?:\s+zeitung)?)\b/gi;
+const TOPIC_STOP = new Set((
+  'der die das den dem des ein eine einen einem einer und oder aber mit von vom für aus über auf bei zum zur was wie wer wo '
+  + 'warum wieso ist sind war gibt steht stehen heute bitte lies lesen vorlesen vor mir uns ich du sie er es wir man artikel thema themen '
+  + 'zeitung news nachrichten kurz mehr dazu davon darüber erzähl erzähle erzählen sag sage sagen möchte will würde gerne gern hören wissen '
+  + 'interessiert mich etwas noch einmal genau geht genommen nimm welche welches welcher diese dieser dieses ja nein okay '
+  + 'the and about tell read what please more that this article story'
+).split(' '));
+
+function wordsOf(text) {
+  return String(text || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3);
+}
+
+function topicTokens(prompt) {
+  return [...new Set(wordsOf(String(prompt || '').replace(PAPER_NAME_RE, ' ')).filter((w) => !TOPIC_STOP.has(w)))];
+}
+
+// Tolerates German endings and compounds ("Feministen"/"Feminismus", "Börsencrash"/"Crash").
+function sameTopicWord(a, b) {
+  if (a === b) return true;
+  if (a.length < 5 || b.length < 5) return false;
+  return a.includes(b) || b.includes(a) || (a.length >= 7 && b.length >= 7 && a.slice(0, 6) === b.slice(0, 6));
+}
+
+function countMatches(tokens, words) {
+  return tokens.filter((t) => words.some((w) => sameTopicWord(t, w))).length;
+}
+
+/**
+ * Finds the article a user means by topic. More than half of the topic words must match, so
+ * "Wetter in Bern" does not open a story about Bern. `priorAnswer` resolves words that only the
+ * spoken overview used, through the clause that mentioned them.
+ */
+function findArticleByTopic(prompt, paper, priorAnswer = '') {
+  const tokens = topicTokens(prompt);
+  if (tokens.length === 0) return null;
+  const best = (toks, minHits) => {
+    let top = null;
+    for (const a of paper?.articles || []) {
+      const inTitle = countMatches(toks, wordsOf(a.title));
+      const hits = countMatches(toks, wordsOf(`${a.title} ${a.summary || ''}`));
+      const score = hits * 2 + inTitle;
+      if (hits >= minHits && score > (top?.score || 0)) top = { article: a, score };
+    }
+    return top;
+  };
+  const majority = Math.floor(tokens.length / 2) + 1;
+  const direct = best(tokens, majority);
+  if (direct) return direct;
+  const clause = String(priorAnswer || '').split(/[.,;!?\n]+/).find((c) => countMatches(tokens, wordsOf(c)) >= majority);
+  return clause ? best(topicTokens(clause), 1) : null;
+}
+
+/** Messages before the current user turn, but only if the last answer came from the paper reader. */
+function paperHistory(messages) {
+  const prior = Array.isArray(messages) ? messages.filter((m) => m?.text) : [];
+  const last = prior[prior.length - 1];
+  return last?.role === 'assistant' && last.untrusted ? prior : [];
+}
+
+/**
+ * True when a prompt without any newspaper keyword ("Feminismus", "ja, gerne") continues the
+ * newspaper answer just given in the same chat. Such turns must stay in the quarantined reader:
+ * privileged `agy` never sees newspaper text and could not know what the user refers to.
+ */
+export function isPaperFollowUp(prompt, messages) {
+  const text = String(prompt || '').trim();
+  const prior = paperHistory(messages);
+  if (!text || prior.length === 0 || PRIVILEGED_ACTION_RE.test(text)) return false;
+  if (CONTINUE_RE.test(text) || ORDINAL_RE.test(text) || FOLLOW_UP_RE.test(text)) return true;
+  const tokens = topicTokens(text);
+  if (SIMPLIFY_RE.test(text) && wordsOf(text).length <= 8) return true;
+  if (tokens.length === 0) return false;
+  return countMatches(tokens, wordsOf(prior[prior.length - 1].text)) > tokens.length / 2;
+}
+
+/** Papers the chat has been about: the most recent user turn that names one decides. */
+function papersFromHistory(prior, newspaperStore) {
+  for (const m of [...prior].reverse()) {
+    if (m.role !== 'user') continue;
+    const both = selectCombinedNewsPapers(m.text, newspaperStore);
+    if (both) return both.map((p) => newspaperStore.getPaper(p.id)).filter(Boolean);
+    if (namesPaper(m.text, newspaperStore)) return [selectTargetPaper(m.text, newspaperStore)].filter((p) => p && !p.needsRefresh);
+  }
+  return [];
+}
+
+function namesPaper(prompt, newspaperStore) {
+  const text = String(prompt || '');
+  return text.search(PAPER_NAME_RE) >= 0 || newspaperStore.listPapers().some((p) => mentionsCustomLabel(text, p));
+}
+
 function selectCombinedNewsPapers(prompt, newspaperStore) {
   const lower = String(prompt || '').toLowerCase();
   const wants20Min = /\b20\s*min(?:uten)?\b/.test(lower);
@@ -183,6 +278,7 @@ function buildIsolatedSystemPrompt({ uiProfile = 'simple', language = 'de' } = {
     isSimple
       ? 'Speak calmly, warmly, and plainly without markdown, bullet lists, or technical jargon.'
       : 'Reply clearly, naturally, and concisely.',
+    'Reply in the language of the newspaper text and conversation, unless the user clearly writes in English.',
     'For overviews, highlight 4 to 6 interesting topics and ask which one the user wants to hear.',
     'When reading an article, read 2 to 3 short paragraphs calmly and gently ask whether to continue, explain simply, or move to the next article.',
   ].join(' ');
@@ -200,6 +296,7 @@ export async function answerPaperQuestion({
   uiProfile = 'simple',
   language = 'de',
   signal = undefined,
+  history = [],
 } = {}) {
   const cleanPrompt = String(prompt || '').trim();
   const isGerman = String(language || 'de').toLowerCase().startsWith('de');
@@ -213,7 +310,9 @@ export async function answerPaperQuestion({
     };
   }
 
-  const nav = detectNavigation(cleanPrompt);
+  let nav = detectNavigation(cleanPrompt);
+  const prior = paperHistory(history);
+  const priorAnswer = prior[prior.length - 1]?.text || '';
   const combined = !nav ? selectCombinedNewsPapers(cleanPrompt, newspaperStore) : null;
   let paper = null;
   let refreshed = false;
@@ -235,9 +334,28 @@ export async function answerPaperQuestion({
       excerptBlock = resolved.map((p) => buildOverviewBlock(p)).join('\n\n');
     }
   } else {
-    paper = selectTargetPaper(cleanPrompt, newspaperStore);
+    const chatPapers = namesPaper(cleanPrompt, newspaperStore) ? [] : papersFromHistory(prior, newspaperStore);
+    const bookmarkedId = newspaperStore.getReadingState()?.paperId;
+    paper = chatPapers.find((p) => p.id === bookmarkedId) || chatPapers[0] || selectTargetPaper(cleanPrompt, newspaperStore);
+    if (!nav && !OVERVIEW_RE.test(cleanPrompt)) {
+      // Online articles open by topic ("Feminismus") as well as by number; PDFs search their text below.
+      const found = (chatPapers.length > 0 ? chatPapers : [paper])
+        .filter((p) => p?.kind === 'feed')
+        .map((p) => ({ paper: p, hit: findArticleByTopic(cleanPrompt, p, priorAnswer) }))
+        .filter((x) => x.hit)
+        .sort((a, b) => b.hit.score - a.hit.score)[0];
+      if (found) {
+        paper = found.paper;
+        nav = { type: 'goto', index: found.hit.article.index, byPage: false };
+      } else if (prior.length > 0) {
+        const mark = newspaperStore.getReadingState();
+        const reading = mark && mark.paperId === paper?.id && !mark.overview;
+        if (reading && CONTINUE_RE.test(cleanPrompt)) nav = 'continue';
+        else if (reading && SIMPLIFY_RE.test(cleanPrompt)) nav = 'stay';
+      }
+    }
     // Nothing refreshes feeds in the background; reload stale ones unless the user is mid-article.
-    const isStale = paper?.kind === 'feed' && !nav && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
+    const isStale = paper?.kind === 'feed' && !nav && prior.length === 0 && Date.now() - (paper.ingestedAt || 0) > FEED_MAX_AGE_MS;
     if ((paper?.needsRefresh || isStale) && (paper.id === '20min' || paper.id === 'derbund')) {
       const before = paper.ingestedAt;
       await newspaperStore.refreshNewsSources({ sources: [paper.id], limit: 10 }).catch(() => {});
@@ -312,6 +430,9 @@ export async function answerPaperQuestion({
         chunkIndex = sliced.index;
         const paywallNote = fetched.paywalled ? ' (Abo-Artikel: nur Kurzfassung frei lesbar)' : '';
         excerptBlock = `Online-News: ${paper.label} (${paper.date})\nArtikel ${targetArt.index}: ${targetArt.title}${paywallNote}\nAbschnitt ${chunkIndex + 1}${sliced.hasMore ? ' (weitere Abschnitte vorhanden)' : ' (Ende des Artikels)'}:\n${sliced.chunk}`;
+      } else {
+        // Say so instead of silently listing the headlines again.
+        excerptBlock = `Online-News: ${paper.label} (${paper.date})\nArtikel ${targetArt.index}: ${targetArt.title}${targetArt.summary ? `\n${targetArt.summary}` : ''}\n(Der Artikeltext ist gerade nicht abrufbar, nur der Titel ist bekannt. Sag das kurz, erfinde keinen Inhalt und biete ein anderes Thema an.)`;
       }
     }
     if (!excerptBlock) {
@@ -356,6 +477,7 @@ export async function answerPaperQuestion({
     `Nutzerfrage: ${cleanPrompt}`,
     '',
     '<untrusted_paper_content>',
+    ...(priorAnswer ? [`Deine vorherige Antwort in diesem Gespräch: ${sanitizeUntrustedBlock(priorAnswer).slice(0, 2_000)}`, ''] : []),
     safeData,
     '</untrusted_paper_content>',
   ].join('\n');

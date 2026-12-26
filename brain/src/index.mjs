@@ -28,7 +28,7 @@ import { VoiceAdvisor } from './voice-advisor.mjs';
 import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 import { NewspaperStore } from './newspaper-store.mjs';
-import { isPaperReadingRequest, answerPaperQuestion } from './newspaper-reader.mjs';
+import { isPaperReadingRequest, isPaperFollowUp, answerPaperQuestion } from './newspaper-reader.mjs';
 import { DerbundSessionStore } from './derbund-session-store.mjs';
 import { TolinoEditionBuilder } from './tolino-edition-builder.mjs';
 import { TolinoEditionServer } from './tolino-edition-server.mjs';
@@ -315,6 +315,7 @@ export function createBrainRuntime(
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
 
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
+        const priorMessages = Array.isArray(current.messages) ? current.messages.slice(0, -1) : [];
         const isTolinoSource = source === 'app' || source === 'voice' || source === 'telegram';
         if (
           tolinoEnabled
@@ -330,7 +331,10 @@ export function createBrainRuntime(
             handoffStore: tolinoHandoffStore,
             newspaperStore,
           });
-        } else if (!isSyntheticVoicePromptText(promptText) && isPaperReadingRequest(promptText, newspaperStore)) {
+        } else if (
+          !isSyntheticVoicePromptText(promptText)
+          && (isPaperReadingRequest(promptText, newspaperStore) || isPaperFollowUp(promptText, priorMessages))
+        ) {
           // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
           // untrusted newspaper text can never reach privileged `agy` or its local tools.
           // Only exclude synthetic audio-clip placeholders whose text is not a transcript yet.
@@ -346,6 +350,7 @@ export function createBrainRuntime(
             uiProfile: activeUiProfile,
             language: proposalLang,
             signal: abortController.signal,
+            history: priorMessages,
           });
         } else {
         let effectivePrompt = promptText;

@@ -1246,3 +1246,98 @@ test('extract20MinArticleText keeps short crossheads, separates block items, and
     'Und noch ein Absatz im paragraph-Elementformat.',
   ]);
 });
+
+test('A bare topic after a newspaper overview opens that article in the isolated reader', async () => {
+  const { createBrainRuntime } = await import('../brain/src/index.mjs');
+  const { answerPaperQuestion, isPaperFollowUp } = await import('../brain/src/newspaper-reader.mjs');
+  const overview = 'Der Gemeinderat lehnt eine Beschattung ab, sowie eine Einschätzung zum Gegenwind für den Feminismus. '
+    + 'Ausserdem wird über einen Immobiliendeal von Donald Trump berichtet. Welches Thema möchten Sie hören?';
+  const messages = [
+    { role: 'user', text: 'Welche Themen stehen heute in Der Bund?' },
+    { role: 'assistant', text: overview, untrusted: true },
+  ];
+
+  for (const p of ['feminismus', 'Feminismus bitte', 'Erzähl mir mehr über Trump', 'ja, gerne', 'das zweite', 'Kannst du das einfacher erklären?']) {
+    assert.equal(isPaperFollowUp(p, messages), true, p);
+  }
+  for (const p of ['Wie wird das Wetter in Bern?', 'Wie spät ist es?', 'Schicke Maria eine Nachricht über Feminismus', 'Was kommt heute im Fernsehen?']) {
+    assert.equal(isPaperFollowUp(p, messages), false, p);
+  }
+  // Only directly after an isolated answer.
+  assert.equal(isPaperFollowUp('feminismus', [...messages, { role: 'user', text: 'x' }, { role: 'assistant', text: 'Feminismus bedeutet' }]), false);
+  assert.equal(isPaperFollowUp('feminismus', []), false);
+
+  const stateDir = makeTmpDir();
+  try {
+    fs.mkdirSync(path.join(stateDir, 'papers'), { recursive: true });
+    const titles = ['Gemeinderat lehnt Beschattung ab', 'Trump kauft Hauptquartier des Roten Kreuzes', '«Der Backlash ist ein Kompliment an den Feminismus»'];
+    const writeFeed = (id, label, list) => fs.writeFileSync(path.join(stateDir, 'papers', `${id}.json`), JSON.stringify({
+      id, kind: 'feed', label, pillLabel: label, date: '2026-12-26', ingestedAt: Date.now(),
+      articles: list.map((title, i) => ({ index: i + 1, title, summary: '', url: `https://www.derbund.ch/${id}-${i + 1}` })),
+    }));
+    writeFeed('derbund', 'Der Bund', titles);
+    writeFeed('20min', '20 Minuten', ['Wasser in Zug']);
+
+    const fetched = [];
+    const para = 'Die Soziologin ordnet den Gegenwind ausführlich ein und erklärt die lange Geschichte dahinter.';
+    const nextData = { props: { pageProps: { article: { content: { elements: [] } } } } };
+    const fetchFn = async (url) => {
+      fetched.push(String(url));
+      const html = String(url).endsWith('-1')
+        ? '<html><body></body></html>'
+        : `<html><head><script type="application/ld+json">${JSON.stringify({ '@type': 'NewsArticle', articleBody: `${para} ${para}` })}</script><script id="__NEXT_DATA__">${JSON.stringify(nextData)}</script></head><body><article><p>${para}</p><p>${para}</p></article></body></html>`;
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+    };
+    const payloads = [];
+    const agyPrompts = [];
+    const runtime = createBrainRuntime(
+      {
+        stateDir, bridgeUrl: 'http://127.0.0.1:18765', bridgeToken: 'tok-follow',
+        companionApi: { host: '127.0.0.1', port: 0 }, gmail: { enabled: false }, runner: { backend: 'agy' },
+      },
+      {
+        fetchFn,
+        agyRunner: {
+          checkAvailable: async () => ({ installed: true, loggedIn: true }),
+          runPrompt: async (p) => { agyPrompts.push(p); return { ok: true, text: 'agy', summary: 'agy' }; },
+        },
+        httpRunner: {
+          isConfigured: () => true,
+          getStatus: () => ({ configured: true }),
+          runPrompt: async (p) => { payloads.push(p); return { ok: true, text: overview, summary: overview }; },
+        },
+      },
+    );
+    const bookmark = () => new NewspaperStore({ stateDir }).load().getReadingState();
+    const say = async (order, text) => {
+      runtime.orderStore.appendMessage(order.id, { role: 'user', text });
+      return runtime.replyOrder(runtime.orderStore.getOrder(order.id), text);
+    };
+
+    const order = runtime.orderStore.createOrder({ prompt: messages[0].text, source: 'app' });
+    await runtime.executeOrder(order);
+    assert.equal(fetched.length, 0, 'the overview itself opens no article');
+    // Another chat moved the global bookmark meanwhile; this chat is still about Der Bund.
+    await runtime.executeOrder(runtime.orderStore.createOrder({ prompt: 'Welche News gibt es bei 20 Minuten?', source: 'app' }));
+    assert.equal(bookmark().paperId, '20min');
+    await say(order, 'feminismus');
+    assert.deepEqual(fetched, ['https://www.derbund.ch/derbund-3']);
+    assert.match(payloads[2], /Artikel 3: .*Feminismus/);
+    assert.match(payloads[2], /vorherige Antwort/);
+    assert.equal(bookmark().paperId, 'derbund');
+    assert.equal(bookmark().articleIndex, 3);
+    // "Immobiliendeal" appears only in the spoken overview and resolves through its clause.
+    await say(order, 'Immobiliendeal');
+    assert.equal(fetched.at(-1), 'https://www.derbund.ch/derbund-2');
+    // An article without readable text is reported, not replaced by the headline list.
+    await say(order, 'Beschattung');
+    assert.match(payloads[4], /Artikel 1: Gemeinderat lehnt Beschattung ab\n\(Der Artikeltext ist gerade nicht abrufbar/);
+    assert.equal(agyPrompts.length, 0, 'newspaper follow-ups never reach agy');
+    // An unrelated question in the same chat leaves the reader, without newspaper text.
+    await say(order, 'Wie spät ist es?');
+    assert.equal(agyPrompts.length, 1);
+    assert.doesNotMatch(agyPrompts[0], /Immobiliendeal von Donald/);
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
