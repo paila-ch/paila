@@ -35,6 +35,13 @@ The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-
 - **Telegram (owner chat only):** `/mode standard | simple` and `/theme auto | paper | night | warm_day | amber_night`; without an argument they show the current value.
 - **Sync:** the app polls on the Face and in Settings and applies newer `updatedAt` values. Choices made in the app are posted back (and re-sent on the next poll if the Brain was unreachable), and the merged response is applied. While the Brain has no stored profile, the app seeds it with the phone's own choices.
 
+## Newspaper reader
+PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir>/papers/`; `<stateDir>/reading-context.md` holds the digest given to Live voice as untrusted data.
+- **Requirement:** PDF text extraction needs `pdftotext` (Termux: `pkg install poppler`, Debian/Ubuntu: `apt-get install poppler-utils`). The bootstrap script does not install it.
+- **Telegram (owner chat only):** send a PDF (max 20 MB); a caption is used as its title.
+- **API (Bearer token):** `GET /papers`, `POST /papers/ingest` (`{path, filename?, title?}`, max 50 MB), `POST /papers/refresh-news` (`{sources?, limit?}`), `POST /papers/reading-state` (`{paperId, articleIndex, chunkIndex}`), `DELETE /papers/<id>`.
+- **Pill:** while a PDF is loaded, one pinned action reads e.g. `📰 NZZ bereit`. If all 3 slots are taken it temporarily replaces the last one, which is restored when the last PDF is deleted (unless the pinned actions were changed meanwhile).
+
 ## Preferences (`paila_bridge_prefs`)
 | Key | Values | Default |
 | --- | --- | --- |

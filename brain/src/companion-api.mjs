@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { isValidPaperId } from './newspaper-store.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
@@ -561,9 +562,9 @@ export class CompanionApiServer {
       if (!this.#newspaperStore) {
         return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
       }
-      const body = await readJsonBody(req).catch(() => ({}));
+      const body = await readJsonBody(req);
       const sources = Array.isArray(body?.sources) ? body.sources : ['20min', 'derbund'];
-      const limit = Math.max(1, Math.min(20, Number(body?.limit) || 10));
+      const limit = Math.max(1, Math.min(20, Math.floor(Number(body?.limit) || 10)));
       const results = await this.#newspaperStore.refreshNewsSources({ sources, limit });
       return sendJson(res, 200, {
         ok: true,
@@ -594,7 +595,10 @@ export class CompanionApiServer {
       if (!this.#newspaperStore) {
         return sendJson(res, 501, { ok: false, error: 'Newspaper store is not enabled' });
       }
-      const id = decodeURIComponent(deletePaperMatch[1]);
+      const id = this.#decodeParam(deletePaperMatch[1]);
+      if (!isValidPaperId(id)) {
+        return sendJson(res, 400, { ok: false, error: 'Invalid paper id' });
+      }
       const removed = this.#newspaperStore.clearPaper(id);
       const uiProfile = this.#uiProfileStore
         ? this.#newspaperStore.syncPaperPill(this.#uiProfileStore)

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile as execFileCb } from 'node:child_process';
 import { promisify } from 'node:util';
 import { MAX_PINNED_ACTIONS } from './ui-profile-store.mjs';
@@ -7,17 +8,52 @@ import { MAX_PINNED_ACTIONS } from './ui-profile-store.mjs';
 const execFile = promisify(execFileCb);
 
 export const MAX_LIVE_DIGEST_CHARS = 3600;
+export const MAX_PDF_FILE_BYTES = 50 * 1024 * 1024;
+export const PAPER_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const DEFAULT_20MIN_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten';
 export const DEFAULT_20MIN_SCHWEIZ_RSS_URL = 'https://partner-feeds.20min.ch/rss/20minuten/schweiz';
 export const DEFAULT_DERBUND_NEWS_XML_URL = 'https://www.derbund.ch/news.xml';
 
-const PAPER_PILL_RE = /^📰\s+/;
+const PAPER_PILL_RE = /^📰\s.*\bbereit$/;
+const FEED_IDS = new Set(['20min', 'derbund']);
+const PROTECTED_CREDENTIAL_FILES = new Set([
+  'google-account.json',
+  'google-oauth-client.json',
+  'telegram.json',
+  'llm.json',
+  'paila.env',
+]);
+
+export function isValidPaperId(id) {
+  const clean = String(id || '').trim().toLowerCase();
+  return PAPER_ID_RE.test(clean);
+}
+
+function stripControlChars(raw) {
+  return String(raw || '').replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function hasPdfMagicHeader(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const header = Buffer.alloc(5);
+    const bytesRead = fs.readSync(fd, header, 0, 5, 0);
+    return bytesRead === 5 && header.toString('ascii') === '%PDF-';
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 function atomicWrite(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, content, { mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, content, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function cleanText(raw) {
@@ -37,8 +73,14 @@ function decodeXmlEntities(str) {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;|&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, n) => {
+      const cp = Number(n);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => {
+      const cp = parseInt(h, 16);
+      return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -49,8 +91,8 @@ function decodeXmlEntities(str) {
  * from a filename or explicit title.
  */
 export function detectPaperMeta(filename = '', explicitTitle = '') {
-  const base = path.basename(String(filename || ''));
-  const combined = `${explicitTitle} ${base}`.toLowerCase();
+  const base = path.basename(String(filename || '')).normalize('NFC');
+  const combined = `${explicitTitle} ${base}`.normalize('NFC').toLowerCase();
   const dateMatch = combined.match(/(?:^|[^0-9])(20\d{2}-\d{2}-\d{2})(?:[^0-9]|$)/);
   const date = dateMatch ? dateMatch[1] : new Date().toISOString().slice(0, 10);
 
@@ -58,18 +100,19 @@ export function detectPaperMeta(filename = '', explicitTitle = '') {
     return { id: 'nzz', label: 'NZZ', pillLabel: '📰 NZZ bereit', date };
   }
   if (/(?:^|[^a-z])der[_\s-]*bund(?:[^a-z]|$)|derbund/.test(combined)) {
-    return { id: 'derbund', label: 'Der Bund', pillLabel: '📰 Bund bereit', date };
+    return { id: 'derbund-pdf', label: 'Der Bund', pillLabel: '📰 Bund bereit', date };
   }
   if (/(?:^|[^0-9])20[_\s-]*min(?:uten)?(?:[^a-z]|$)/.test(combined)) {
-    return { id: '20min', label: '20 Minuten', pillLabel: '📰 20 Min bereit', date };
+    return { id: '20min-pdf', label: '20 Minuten', pillLabel: '📰 20 Min bereit', date };
   }
-  const cleanTitle = String(explicitTitle || base.replace(/\.pdf$/i, ''))
+  const cleanTitle = stripControlChars(explicitTitle || base.replace(/\.pdf$/i, ''))
     .replace(/[_-]+/g, ' ')
     .replace(/\b20\d{2}\s*\d{2}\s*\d{2}\b/g, '')
     .replace(/\s+/g, ' ')
     .trim();
   const shortLabel = cleanTitle ? cleanTitle.slice(0, 18).trim() : 'Zeitung';
-  const id = shortLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'paper';
+  const rawId = shortLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'paper';
+  const id = FEED_IDS.has(rawId) ? `${rawId}-pdf` : rawId;
   return {
     id,
     label: shortLabel,
@@ -131,7 +174,7 @@ export function extractSectionsFromPdfText(rawText, { maxSections = 40 } = {}) {
  */
 export async function defaultExtractPdfText(pdfPath, { timeoutMs = 45_000 } = {}) {
   try {
-    const { stdout } = await execFile('pdftotext', ['-enc', 'UTF-8', pdfPath, '-'], {
+    const { stdout } = await execFile('pdftotext', ['-enc', 'UTF-8', '--', pdfPath, '-'], {
       timeout: timeoutMs,
       maxBuffer: 32 * 1024 * 1024,
     });
@@ -276,6 +319,7 @@ export class NewspaperStore {
   #papersDir;
   #readingStatePath;
   #digestPath;
+  #displacedPillPath;
   #extractPdfFn;
   #fetchFn;
   #papers = new Map();
@@ -287,6 +331,7 @@ export class NewspaperStore {
     this.#papersDir = path.join(stateDir, 'papers');
     this.#readingStatePath = path.join(stateDir, 'reading-state.json');
     this.#digestPath = path.join(stateDir, 'reading-context.md');
+    this.#displacedPillPath = path.join(stateDir, 'paper-displaced-pill.json');
     this.#extractPdfFn = extractPdfFn;
     this.#fetchFn = fetchFn;
   }
@@ -299,6 +344,15 @@ export class NewspaperStore {
     return this.#digestPath;
   }
 
+  #resolvePaperFilePath(id, ext) {
+    const cleanId = String(id || '').trim().toLowerCase();
+    if (!PAPER_ID_RE.test(cleanId)) return null;
+    const baseDir = path.resolve(this.#papersDir);
+    const candidate = path.resolve(baseDir, `${cleanId}${ext}`);
+    if (!candidate.startsWith(baseDir + path.sep)) return null;
+    return candidate;
+  }
+
   load() {
     this.#papers.clear();
     if (fs.existsSync(this.#papersDir)) {
@@ -306,8 +360,9 @@ export class NewspaperStore {
         if (!entry.endsWith('.json')) continue;
         try {
           const parsed = JSON.parse(fs.readFileSync(path.join(this.#papersDir, entry), 'utf8'));
-          if (parsed && typeof parsed.id === 'string' && parsed.id) {
-            this.#papers.set(parsed.id, parsed);
+          const id = typeof parsed?.id === 'string' ? parsed.id.trim().toLowerCase() : '';
+          if (parsed && isValidPaperId(id)) {
+            this.#papers.set(id, { ...parsed, id });
           }
         } catch {
           // ignore corrupt paper metadata
@@ -316,7 +371,15 @@ export class NewspaperStore {
     }
     if (fs.existsSync(this.#readingStatePath)) {
       try {
-        this.#readingState = JSON.parse(fs.readFileSync(this.#readingStatePath, 'utf8'));
+        const parsed = JSON.parse(fs.readFileSync(this.#readingStatePath, 'utf8'));
+        if (parsed && isValidPaperId(parsed.paperId)) {
+          this.#readingState = {
+            ...parsed,
+            paperId: String(parsed.paperId).trim().toLowerCase(),
+          };
+        } else {
+          this.#readingState = null;
+        }
       } catch {
         this.#readingState = null;
       }
@@ -356,9 +419,11 @@ export class NewspaperStore {
   }
 
   setReadingState({ paperId, articleIndex = 1, chunkIndex = 0 } = {}) {
-    if (!paperId) throw new TypeError('paperId is required');
+    const cleanId = String(paperId || '').trim().toLowerCase();
+    if (!cleanId) throw new TypeError('paperId is required');
+    if (!PAPER_ID_RE.test(cleanId)) throw new TypeError('Invalid paperId');
     this.#readingState = {
-      paperId: String(paperId),
+      paperId: cleanId,
       articleIndex: Math.max(1, Number(articleIndex) || 1),
       chunkIndex: Math.max(0, Number(chunkIndex) || 0),
       updatedAt: Date.now(),
@@ -369,29 +434,58 @@ export class NewspaperStore {
   }
 
   async ingestPdf({ filePath, filename = '', title = '' } = {}) {
-    if (!filePath || !fs.existsSync(filePath)) {
-      throw new Error(`PDF file not found: ${filePath || '(empty)'}`);
+    const rawPath = String(filePath || '').trim();
+    if (!rawPath || !fs.existsSync(rawPath)) {
+      throw new Error(`PDF file not found: ${rawPath || '(empty)'}`);
     }
-    const meta = detectPaperMeta(filename || filePath, title);
-    const rawText = await this.#extractPdfFn(filePath);
+    let resolvedPath;
+    try {
+      resolvedPath = fs.realpathSync(rawPath);
+    } catch {
+      throw new Error(`PDF file not accessible: ${rawPath}`);
+    }
+    if (PROTECTED_CREDENTIAL_FILES.has(path.basename(resolvedPath))) {
+      throw new Error(`Refusing to ingest protected file: ${path.basename(resolvedPath)}`);
+    }
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile()) {
+      throw new Error(`Not a regular file: ${path.basename(resolvedPath)}`);
+    }
+    if (stat.size === 0) {
+      throw new Error(`PDF file is empty: ${path.basename(resolvedPath)}`);
+    }
+    if (stat.size > MAX_PDF_FILE_BYTES) {
+      throw new Error(`PDF exceeds ${Math.round(MAX_PDF_FILE_BYTES / (1024 * 1024))} MB size limit`);
+    }
+    if (!hasPdfMagicHeader(resolvedPath)) {
+      throw new Error(`File is not a valid PDF (missing %PDF- header): ${path.basename(resolvedPath)}`);
+    }
+
+    const meta = detectPaperMeta(filename || resolvedPath, title);
+    const paperId = FEED_IDS.has(meta.id) ? `${meta.id}-pdf` : meta.id;
+    const textPath = this.#resolvePaperFilePath(paperId, '.txt');
+    const metaPath = this.#resolvePaperFilePath(paperId, '.json');
+    if (!textPath || !metaPath) {
+      throw new Error(`Invalid paper id derived from filename: ${paperId}`);
+    }
+
+    const rawText = await this.#extractPdfFn(resolvedPath);
     const cleaned = cleanText(rawText);
     if (!cleaned) {
-      throw new Error(`No readable text extracted from ${path.basename(filePath)}`);
+      throw new Error(`No readable text extracted from ${path.basename(resolvedPath)}`);
     }
 
     const sections = extractSectionsFromPdfText(rawText);
     fs.mkdirSync(this.#papersDir, { recursive: true, mode: 0o700 });
-    const textPath = path.join(this.#papersDir, `${meta.id}.txt`);
-    const metaPath = path.join(this.#papersDir, `${meta.id}.json`);
     atomicWrite(textPath, cleaned);
 
     const paper = {
-      id: meta.id,
+      id: paperId,
       kind: 'pdf',
       label: meta.label,
       pillLabel: meta.pillLabel,
       date: meta.date,
-      sourcePath: filePath,
+      sourcePath: resolvedPath,
       textPath,
       ingestedAt: Date.now(),
       totalChars: cleaned.length,
@@ -403,7 +497,12 @@ export class NewspaperStore {
       })),
     };
     atomicWrite(metaPath, JSON.stringify(paper, null, 2));
+    const previous = this.#papers.get(paper.id);
     this.#papers.set(paper.id, paper);
+    // A bookmark into yesterday's issue must not point into today's.
+    if (previous && previous.date !== paper.date && this.#readingState?.paperId === paper.id) {
+      this.#clearReadingState();
+    }
     this.#writeDigest();
     return paper;
   }
@@ -411,6 +510,7 @@ export class NewspaperStore {
   async refreshNewsSources({ sources = ['20min', 'derbund'], limit = 10 } = {}) {
     const results = {};
     const wanted = new Set(sources.map((s) => String(s).toLowerCase()));
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(Number(limit) || 10)));
 
     if (wanted.has('20min')) {
       try {
@@ -420,7 +520,7 @@ export class NewspaperStore {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const xml = await res.text();
-        const items = parseRssItems(xml, { source: '20min', limit });
+        const items = parseRssItems(xml, { source: '20min', limit: safeLimit });
         const paper = {
           id: '20min',
           kind: 'feed',
@@ -430,7 +530,7 @@ export class NewspaperStore {
           ingestedAt: Date.now(),
           articles: items,
         };
-        atomicWrite(path.join(this.#papersDir, '20min.json'), JSON.stringify(paper, null, 2));
+        atomicWrite(this.#resolvePaperFilePath('20min', '.json'), JSON.stringify(paper, null, 2));
         this.#papers.set('20min', paper);
         results['20min'] = { ok: true, count: items.length };
       } catch (err) {
@@ -446,7 +546,7 @@ export class NewspaperStore {
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const xml = await res.text();
-        const items = parseNewsSitemapItems(xml, { source: 'derbund', limit });
+        const items = parseNewsSitemapItems(xml, { source: 'derbund', limit: safeLimit });
         const paper = {
           id: 'derbund',
           kind: 'feed',
@@ -456,7 +556,7 @@ export class NewspaperStore {
           ingestedAt: Date.now(),
           articles: items,
         };
-        atomicWrite(path.join(this.#papersDir, 'derbund.json'), JSON.stringify(paper, null, 2));
+        atomicWrite(this.#resolvePaperFilePath('derbund', '.json'), JSON.stringify(paper, null, 2));
         this.#papers.set('derbund', paper);
         results.derbund = { ok: true, count: items.length };
       } catch (err) {
@@ -470,9 +570,16 @@ export class NewspaperStore {
 
   clearPaper(id) {
     const cleanId = String(id || '').trim().toLowerCase();
+    if (!PAPER_ID_RE.test(cleanId)) {
+      return false;
+    }
     const removed = this.#papers.delete(cleanId);
+    if (!removed) {
+      return false;
+    }
     for (const ext of ['.json', '.txt']) {
-      const p = path.join(this.#papersDir, `${cleanId}${ext}`);
+      const p = this.#resolvePaperFilePath(cleanId, ext);
+      if (!p) continue;
       try {
         if (fs.existsSync(p)) fs.unlinkSync(p);
       } catch {
@@ -480,15 +587,19 @@ export class NewspaperStore {
       }
     }
     if (this.#readingState?.paperId === cleanId) {
-      this.#readingState = null;
-      try {
-        if (fs.existsSync(this.#readingStatePath)) fs.unlinkSync(this.#readingStatePath);
-      } catch {
-        // ignore
-      }
+      this.#clearReadingState();
     }
     this.#writeDigest();
-    return removed;
+    return true;
+  }
+
+  #clearReadingState() {
+    this.#readingState = null;
+    try {
+      fs.rmSync(this.#readingStatePath, { force: true });
+    } catch {
+      // ignore
+    }
   }
 
   /**
@@ -504,25 +615,29 @@ export class NewspaperStore {
     });
 
     for (const paper of ordered) {
+      const safeLabel = stripControlChars(paper.label);
+      const safeDate = stripControlChars(paper.date);
+      const safeTextPath = stripControlChars(paper.textPath);
       const header = paper.kind === 'pdf'
-        ? `Bereitliegende Zeitung: ${paper.label} vom ${paper.date} (Volltext: ${paper.textPath})`
-        : `Aktuelle Online-News: ${paper.label} (${paper.date})`;
+        ? `Bereitliegende Zeitung: ${safeLabel} vom ${safeDate} (Volltext: ${safeTextPath})`
+        : `Aktuelle Online-News: ${safeLabel} (${safeDate})`;
       lines.push(header);
       const maxItems = paper.kind === 'pdf' ? 12 : 6;
       for (const art of (paper.articles || []).slice(0, maxItems)) {
-        const snippet = art.summary ? ` — ${art.summary.slice(0, 110)}` : '';
-        lines.push(`- [${art.index}] ${art.title}${snippet}`);
+        const safeTitle = stripControlChars(art.title);
+        const safeSummary = stripControlChars(art.summary).slice(0, 110);
+        const snippet = safeSummary ? ` — ${safeSummary}` : '';
+        lines.push(`- [${art.index}] ${safeTitle}${snippet}`);
       }
       lines.push('');
     }
 
-    if (this.#readingState?.paperId) {
-      lines.push(
-        `Lesezeichen: ${this.#readingState.paperId}, Artikel ${this.#readingState.articleIndex}, Abschnitt ${this.#readingState.chunkIndex + 1}.`
-      );
-    }
-
-    return lines.join('\n').trim().slice(0, maxChars).trim();
+    // Reserve room for the bookmark so a long headline list never truncates it away.
+    const bookmark = this.#readingState?.paperId && isValidPaperId(this.#readingState.paperId)
+      ? `\n\nLesezeichen: ${this.#readingState.paperId}, Artikel ${this.#readingState.articleIndex}, Abschnitt ${this.#readingState.chunkIndex + 1}.`
+      : '';
+    const body = lines.join('\n').trim().slice(0, Math.max(0, maxChars - bookmark.length)).trim();
+    return `${body}${bookmark}`.slice(0, maxChars).trim();
   }
 
   #writeDigest() {
@@ -540,24 +655,50 @@ export class NewspaperStore {
 
   /**
    * Quietly updates the Simple-Face pinned actions so a paper pill (e.g. "📰 NZZ bereit")
-   * is shown ONLY when a PDF paper is ready, preserving existing caregiver pills.
+   * is shown ONLY when a PDF paper is ready, preserving existing caregiver pills. When all
+   * slots are taken, the displaced caregiver pill is remembered and restored afterwards.
    */
   syncPaperPill(uiProfileStore, { nowMs = Date.now() } = {}) {
     if (!uiProfileStore?.getProfile || !uiProfileStore?.update) return null;
     const current = uiProfileStore.getProfile();
     const baseActions = (current.pinnedActions || []).filter((a) => !PAPER_PILL_RE.test(a.label));
     const primary = this.getPrimaryPdfPaper();
+    const kept = baseActions.slice(0, MAX_PINNED_ACTIONS - 1);
+    if (primary && baseActions.length > kept.length) {
+      atomicWrite(this.#displacedPillPath, JSON.stringify({ kept, displaced: baseActions[kept.length] }, null, 2));
+    }
 
     const nextActions = primary
       ? [
-          ...baseActions.slice(0, MAX_PINNED_ACTIONS - 1),
+          ...kept,
           {
             label: primary.pillLabel,
             prompt: `Die ${primary.label} vom ${primary.date} liegt bereit. Gib mir einen kurzen, ruhigen Überblick über die wichtigsten Themen und frag mich, welchen Artikel ich hören möchte.`,
           },
         ]
-      : baseActions;
+      : this.#restoreDisplacedPill(baseActions);
 
-    return uiProfileStore.update({ pinnedActions: nextActions }, { nowMs });
+    const updated = uiProfileStore.update({ pinnedActions: nextActions }, { nowMs });
+    if (!primary) {
+      try {
+        fs.rmSync(this.#displacedPillPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+    return updated;
+  }
+
+  #restoreDisplacedPill(baseActions) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.#displacedPillPath, 'utf8'));
+      // Only restore while the caregiver has not changed the pills in the meantime.
+      if (saved?.displaced && JSON.stringify(saved.kept) === JSON.stringify(baseActions)) {
+        return [...baseActions, saved.displaced];
+      }
+    } catch {
+      // nothing displaced
+    }
+    return baseActions;
   }
 }

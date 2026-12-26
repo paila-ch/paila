@@ -4,6 +4,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const POLL_REQUEST_TIMEOUT_MS = 35_000;
+const DOCUMENT_DOWNLOAD_TIMEOUT_MS = 30_000;
+const MAX_TELEGRAM_PDF_BYTES = 20 * 1024 * 1024;
 const TRANSIENT_POLL_LOG_THRESHOLD = 3;
 const TRANSIENT_POLL_CODES = new Set([
   'ECONNRESET',
@@ -88,6 +90,46 @@ function normalizeHelpers(raw) {
     out.push({ chatId, name });
   }
   return out;
+}
+
+function scrubToken(message, token) {
+  const text = String(message ?? '');
+  if (!token) return text;
+  return text.split(token).join('[REDACTED]');
+}
+
+async function readResponseBytesWithLimit(res, maxBytes) {
+  const declaredLen = Number(res.headers?.get?.('content-length') ?? 0);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    try { await res.body?.cancel?.(); } catch { /* ignore */ }
+    throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+  }
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = Buffer.from(value);
+        total += chunk.length;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > maxBytes) {
+    throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+  }
+  return buf;
 }
 
 /**
@@ -283,36 +325,45 @@ export class TelegramChannel {
       await this.sendMessage(chatId, 'Currently only PDF documents are supported for reading.');
       return { accepted: false, reason: 'unsupported_document_type' };
     }
-    const maxBytes = 20 * 1024 * 1024;
-    if (Number(doc.file_size || 0) > maxBytes) {
+    if (Number(doc.file_size || 0) > MAX_TELEGRAM_PDF_BYTES) {
       await this.sendMessage(chatId, 'PDF exceeds the 20 MB Telegram download limit.');
       return { accepted: false, reason: 'document_too_large' };
     }
+    let downloadedPath = '';
+    let res;
     try {
-      const filePath = await this.#downloadDocumentFile(doc.file_id, rawName);
-      const res = await this.#onDocument({
-        filePath,
+      downloadedPath = await this.#downloadDocumentFile(doc.file_id, rawName);
+      res = await this.#onDocument({
+        filePath: downloadedPath,
         filename: rawName,
         mimeType: mimeType || 'application/pdf',
         caption: String(msg.caption || '').trim(),
         chatId,
       });
-      const reply = String(res?.reply || (res?.ok === false ? (res?.error || 'Could not process PDF.') : 'PDF ready.')).trim();
-      await this.sendMessage(chatId, reply);
-      return { accepted: Boolean(res?.ok !== false), paperId: res?.paper?.id || null, filePath };
+      if (res?.ok === false) {
+        try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
+      }
     } catch (err) {
-      const errMsg = err?.message || String(err);
+      if (downloadedPath) {
+        try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
+      }
+      const errMsg = scrubToken(err?.message || String(err), this.#botToken);
       await this.sendMessage(chatId, `Could not process PDF: ${errMsg}`);
       return { accepted: false, reason: 'document_error', error: errMsg };
     }
+    // Outside the try: a failed reply must not delete an already ingested PDF.
+    const reply = String(res?.reply || (res?.ok === false ? (res?.error || 'Could not process PDF.') : 'PDF ready.')).trim();
+    await this.sendMessage(chatId, reply);
+    return { accepted: Boolean(res?.ok !== false), paperId: res?.paper?.id || null, filePath: downloadedPath };
   }
 
   async #downloadDocumentFile(fileId, rawName) {
     if (!this.#botToken) throw new Error('Telegram bot token not configured');
+    const timeoutSignal = AbortSignal.timeout(DOCUMENT_DOWNLOAD_TIMEOUT_MS);
     const getFileUrl = `https://api.telegram.org/bot${this.#botToken}/getFile?file_id=${encodeURIComponent(fileId)}`;
     const metaRes = this.#fetchFn === fetch
-      ? await ipv4GetJson(getFileUrl)
-      : await this.#fetchFn(getFileUrl, { method: 'GET' });
+      ? await ipv4GetJson(getFileUrl, { signal: timeoutSignal, timeoutMs: DOCUMENT_DOWNLOAD_TIMEOUT_MS })
+      : await this.#fetchFn(getFileUrl, { method: 'GET', signal: timeoutSignal });
     if (!metaRes.ok) {
       throw new Error(`Telegram getFile HTTP ${metaRes.status}`);
     }
@@ -321,20 +372,55 @@ export class TelegramChannel {
     if (!meta?.ok || !remotePath) {
       throw new Error(`Telegram getFile failed: ${meta?.description || 'missing file_path'}`);
     }
+    if (
+      remotePath.startsWith('/') ||
+      remotePath.includes('..') ||
+      /[?#\\\s]/.test(remotePath)
+    ) {
+      throw new Error('Telegram getFile returned an invalid file_path');
+    }
     const fileUrl = `https://api.telegram.org/file/bot${this.#botToken}/${remotePath}`;
-    const fileRes = await this.#fetchFn(fileUrl, { method: 'GET' });
+    const fileRes = await this.#fetchFn(fileUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(DOCUMENT_DOWNLOAD_TIMEOUT_MS),
+    });
     if (!fileRes.ok) {
       throw new Error(`Telegram file download HTTP ${fileRes.status}`);
     }
-    const buf = Buffer.from(await fileRes.arrayBuffer());
+    const buf = await readResponseBytesWithLimit(fileRes, MAX_TELEGRAM_PDF_BYTES);
     if (buf.length === 0) {
       throw new Error('Downloaded PDF is empty');
     }
+    if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('Downloaded file is not a valid PDF (missing %PDF- header)');
+    }
     const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'document.pdf';
-    const uploadsDir = path.join(path.dirname(path.dirname(this.#filePath)), 'uploads');
-    fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
-    const outPath = path.join(uploadsDir, `${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`);
-    fs.writeFileSync(outPath, buf, { mode: 0o600 });
+    const baseDir = path.resolve(path.dirname(path.dirname(this.#filePath)));
+    const uploadsDir = path.resolve(baseDir, 'uploads');
+    if (!uploadsDir.startsWith(baseDir + path.sep)) {
+      throw new Error('Invalid uploads directory');
+    }
+    if (fs.existsSync(uploadsDir)) {
+      const dirStat = fs.lstatSync(uploadsDir);
+      if (!dirStat.isDirectory()) {
+        throw new Error('Uploads path is not a regular directory');
+      }
+    } else {
+      fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+    }
+    const fileName = `${Date.now()}-${crypto.randomBytes(6).toString('hex')}-${safeName}`;
+    const outPath = path.resolve(uploadsDir, fileName);
+    if (!outPath.startsWith(uploadsDir + path.sep)) {
+      throw new Error('Resolved upload path escaped uploads directory');
+    }
+    const tmpPath = `${outPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, buf, { mode: 0o600, flag: 'wx' });
+      fs.renameSync(tmpPath, outPath);
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw err;
+    }
     return outPath;
   }
 
