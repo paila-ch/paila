@@ -296,6 +296,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.match(envContent, /PAILA_TELEGRAM_BOT_TOKEN='111:tg-secret'/);
     assert.match(envContent, /PAILA_GEMINI_API_KEY='AIza-test-key'/);
     assert.match(envContent, /PAILA_RUNNER='http'/);
+    assert.match(envContent, /^PAILA_CHARGE_CAP_ALERT_PCT=90$/m);
 
     const mcpRaw = fs.readFileSync(mcpConfigPath, 'utf8');
     assert.equal(mcpRaw.includes('tok-abc-123'), false);

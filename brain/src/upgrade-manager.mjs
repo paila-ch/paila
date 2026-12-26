@@ -223,16 +223,20 @@ export class PailaUpgradeManager {
   markCurrentVerified(commitSha) {
     const state = readJsonSafe(this.#stateFile) || {};
     const runningInstalledCode = this.#processStartedAtMs > Number(state.installedAtMs || 0);
-    if (state.pendingVerification && runningInstalledCode) {
-      if (commitSha && !state.lastInstalledCommit?.startsWith(commitSha)) {
-        // HEAD moved past the recorded commit (e.g. manual git pull); adopt and verify it
-        // instead of leaving pendingVerification wedged forever.
-        state.lastInstalledCommit = commitSha;
-      }
-      state.pendingVerification = false;
-      state.verifiedAt = new Date(this.#nowFn()).toISOString();
-      writeJsonAtomic(this.#stateFile, state);
+    if (!state.pendingVerification || !runningInstalledCode) return;
+    const cleanSha = typeof commitSha === 'string' ? commitSha.trim() : '';
+    const matchesInstalled = !cleanSha || Boolean(state.lastInstalledCommit?.startsWith(cleanSha));
+    if (!matchesInstalled) {
+      if (!/^[0-9a-f]{7,40}$/i.test(cleanSha)) return;
+      // HEAD moved past the recorded commit (e.g. manual git pull); keep lastInstalledCommit
+      // intact for auditability and record verifiedCommit instead of leaving pendingVerification wedged.
+      state.verifiedCommit = cleanSha;
+    } else if (state.lastInstalledCommit) {
+      state.verifiedCommit = state.lastInstalledCommit;
     }
+    state.pendingVerification = false;
+    state.verifiedAt = new Date(this.#nowFn()).toISOString();
+    writeJsonAtomic(this.#stateFile, state);
   }
 
   /**
@@ -443,6 +447,7 @@ export class PailaUpgradeManager {
         pendingVerification: true,
         startupRolledBack: false,
         verifiedAt: null,
+        verifiedCommit: null,
         installedAtMs: this.#nowFn(),
       });
 

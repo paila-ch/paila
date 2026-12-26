@@ -249,7 +249,7 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
       batteryHighMv: toPositiveInt(
         env.PAILA_BATTERY_HIGH_MV ?? fileCfg.mode?.batteryHighMv,
         DEFAULT_CONFIG.mode.batteryHighMv,
-        { min: 4000, max: 4450 }
+        { min: 4000, max: 4550 }
       ),
       batteryOverMaxMv: toPositiveInt(
         env.PAILA_BATTERY_OVER_MAX_MV ?? fileCfg.mode?.batteryOverMaxMv,

@@ -97,6 +97,9 @@ test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approv
   git(devDir, ['push', 'origin', 'main']);
   const nextSha = git(devDir, ['rev-parse', '--short', 'HEAD']);
 
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(stateDir, 'upgrade-state.json'), JSON.stringify({ verifiedCommit: initialSha }));
+
   const tg = makeFakeTelegram();
   let seenPrompt = '';
   const agyRunner = {
@@ -142,6 +145,7 @@ test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approv
   assert.match(tg.sent[0].text, /PAILA Upgraded/);
   assert.match(tg.sent[0].text, /1 commit\(s\)/);
   assert.equal(mgr.getState().pendingVerification, true);
+  assert.equal(mgr.getState().verifiedCommit, null, 'a new install must reset the prior verification');
   // The process that installed the upgrade still runs the old code: it must not self-verify.
   mgr.markCurrentVerified(nextSha);
   assert.equal(mgr.getState().pendingVerification, true);
@@ -156,6 +160,7 @@ test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approv
   restarted.markCurrentVerified(nextSha);
   assert.equal(restarted.getState().pendingVerification, false);
   assert.ok(restarted.getState().verifiedAt);
+  assert.equal(restarted.getState().verifiedCommit, git(liveDir, ['rev-parse', 'HEAD']));
 });
 
 test('PailaUpgradeManager rejects upgrade when shadow-worktree tests fail without touching live repo', async (t) => {
@@ -728,9 +733,15 @@ test('markCurrentVerified adopts a newer HEAD commit instead of leaving pendingV
     nowFn: () => 1_700_000_120_000,
   });
 
+  // Invalid non-hex commit string must not clear pendingVerification or mutate state
+  mgr.markCurrentVerified('not-a-sha');
+  assert.equal(mgr.getState().pendingVerification, true);
+  assert.equal(mgr.getState().lastInstalledCommit, '0ac04fc79977b64c76ec6c595482c28a9038c62b');
+
   mgr.markCurrentVerified('e805312');
   const st = mgr.getState();
   assert.equal(st.pendingVerification, false);
-  assert.equal(st.lastInstalledCommit, 'e805312');
+  assert.equal(st.lastInstalledCommit, '0ac04fc79977b64c76ec6c595482c28a9038c62b');
+  assert.equal(st.verifiedCommit, 'e805312');
   assert.ok(st.verifiedAt);
 });

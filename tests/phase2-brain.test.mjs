@@ -236,8 +236,19 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
     assert.equal(bmsCfg.mode.batteryTempLowPowerC, 37);
     assert.equal(bmsCfg.mode.batteryTempAlertC, 42);
     assert.throws(() => loadConfig({ env: { PAILA_BATTERY_LOW_MV: '2500' } }), RangeError);
+    assert.throws(() => loadConfig({ env: { PAILA_BATTERY_HIGH_MV: '4600' } }), RangeError);
     assert.throws(() => loadConfig({ env: { PAILA_BATTERY_OVER_MAX_MV: '5000' } }), RangeError);
     assert.throws(() => loadConfig({ env: { PAILA_BATTERY_TEMP_ALERT_C: '25' } }), RangeError);
+    const defaultEchoCfg = loadConfig({
+      env: {
+        PAILA_CHARGE_CAP_ALERT_PCT: String(DEFAULT_CONFIG.mode.chargeCapAlertPct),
+        PAILA_BATTERY_HIGH_MV: String(DEFAULT_CONFIG.mode.batteryHighMv),
+        PAILA_BATTERY_OVER_MAX_MV: String(DEFAULT_CONFIG.mode.batteryOverMaxMv),
+      },
+    });
+    assert.equal(defaultEchoCfg.mode.chargeCapAlertPct, 90);
+    assert.equal(defaultEchoCfg.mode.batteryHighMv, 4480);
+    assert.equal(defaultEchoCfg.mode.batteryOverMaxMv, 4550);
   });
 
   it('persists local memory, skips corrupt JSONL lines, and recalls lexically + semantically', () => {
@@ -706,6 +717,11 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
       ['brain/scripts/install-termux.sh'],
       { cwd: path.resolve('.'), env: { ...process.env, PAILA_HOME: pailaHome } }
     );
-    assert.equal(fs.existsSync(path.join(pailaHome, 'paila.env')), true);
+    const installedEnv = fs.readFileSync(path.join(pailaHome, 'paila.env'), 'utf8');
+    // The generated env must not pin a stale value that overrides the built-in default.
+    assert.equal(
+      installedEnv.match(/^PAILA_CHARGE_CAP_ALERT_PCT=(\d+)$/m)?.[1],
+      String(DEFAULT_CONFIG.mode.chargeCapAlertPct)
+    );
   });
 });
