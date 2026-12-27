@@ -1,7 +1,10 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
 import { isPrivateIpv4 } from './lan-setup-server.mjs';
 import { ARTICLE_ID_RE, EDITION_ID_RE } from './tolino-edition-builder.mjs';
+import { AUDIO_KEY_PATTERN } from './tolino-audio.mjs';
 
 const MAX_BODY_BYTES = 1024;
 const MAX_AUTH_FAILURES_PER_MIN = 10;
@@ -9,6 +12,8 @@ const AUTH_FAILURE_WINDOW_MS = 60_000;
 const MAX_TRACKED_IPS = 256;
 const READ_ALOUD_COOLDOWN_MS = 3_000;
 const ALLOWED_READ_ALOUD_KEYS = new Set(['editionId', 'articleId', 'paragraph']);
+
+const AUDIO_ROUTE_RE = new RegExp(`^/audio/(${AUDIO_KEY_PATTERN})(\\?now=1)?$`);
 
 function normalizeRemoteIp(rawAddr) {
   const addr = String(rawAddr || '').trim();
@@ -78,7 +83,7 @@ function etagMatches(headerValue, editionId) {
 
 /**
  * Read-only LAN HTTP server for the Tolino Vision 6 reader.
- * Strictly isolated from CompanionApiServer: exposes exactly three routes,
+ * Strictly isolated from CompanionApiServer: exposes exactly four routes,
  * all authenticated with the dedicated TOLINO_READER_TOKEN.
  */
 export class TolinoEditionServer {
@@ -88,6 +93,7 @@ export class TolinoEditionServer {
   #editionBuilder;
   #handoffStore;
   #onReadAloud;
+  #audio;
   #now;
   #server = null;
   #authFailures = new Map();
@@ -101,6 +107,7 @@ export class TolinoEditionServer {
     editionBuilder = null,
     handoffStore = null,
     onReadAloud = null,
+    audio = null,
     now = () => Date.now(),
   } = {}) {
     this.#host = String(host || '0.0.0.0').trim();
@@ -109,6 +116,7 @@ export class TolinoEditionServer {
     this.#editionBuilder = editionBuilder;
     this.#handoffStore = handoffStore;
     this.#onReadAloud = typeof onReadAloud === 'function' ? onReadAloud : null;
+    this.#audio = audio;
     this.#now = typeof now === 'function' ? now : () => Date.now();
   }
 
@@ -240,6 +248,29 @@ export class TolinoEditionServer {
       return sendJson(res, 200, { ok: true, handoff });
     }
 
+    const audioMatch = method === 'GET' ? AUDIO_ROUTE_RE.exec(rawUrl) : null;
+    if (audioMatch) {
+      const found = this.#audio?.request?.(audioMatch[1], { urgent: Boolean(audioMatch[2]) })
+        || { status: 'missing' };
+      if (found.status === 'pending') return sendJson(res, 202, { ok: true, status: 'pending' });
+      if (found.status !== 'ready') return sendJson(res, 404, { ok: false, code: 'NO_AUDIO' });
+      const file = await fs.promises.open(found.path, 'r');
+      try {
+        const { size } = await file.stat();
+        res.writeHead(200, {
+          'Content-Type': 'audio/aac',
+          'Content-Length': size,
+          'Cache-Control': 'private, no-cache',
+          'X-Paila-Offsets': found.offsets.join(','),
+        });
+        await pipeline(file.createReadStream({ autoClose: false }), res);
+      } finally {
+        await file.close();
+      }
+      return;
+    }
+
+    // Kept for reader versions that still ask PAILA to speak; current ones play saved audio themselves.
     if (method === 'POST' && rawUrl === '/handoff/read-aloud') {
       const ct = String(req.headers['content-type'] || '').toLowerCase();
       if (!ct.includes('application/json')) {

@@ -318,7 +318,7 @@ class PailaHumanFormatterTest {
             "phone.device_status", "phone.notifications_list", "phone.notify_reply", "phone.sms_list",
             "phone.sms_send", "phone.call_status", "phone.call_place", "phone.location_get",
             "phone.ble_scan", "phone.nfc_last", "phone.ui_dump", "phone.ui_act", "phone.media_status",
-            "phone.camera_snap", "phone.audio_speak", "phone.audio_record", "phone.audio_level",
+            "phone.camera_snap", "phone.audio_speak", "phone.audio_synthesize", "phone.audio_record", "phone.audio_level",
             "phone.audio_play", "phone.audio_control", "phone.torch_set", "phone.vibrate",
             "phone.display_control", "phone.screen_capture", "phone.clipboard", "phone.sensors_read",
             "phone.network_info", "phone.app_list", "phone.app_launch", "phone.media_list",

@@ -52,7 +52,7 @@ class HomeScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
+        dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
             setOnTouchListener { _, event -> handleHeaderTouch(event) }
@@ -139,11 +139,11 @@ class HomeScreen(
     ) {
         this.fontSizeSp = fontSizeSp
         val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.45f)
-        dateHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, (24f * scale).coerceIn(20f, 32f))
-        bannerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (24f * scale).coerceIn(20f, 34f))
-        handoffTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (32f * scale).coerceIn(24f, 44f))
-        handoffSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (22f * scale).coerceIn(18f, 32f))
-        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (30f * scale).coerceIn(24f, 44f))
+        dateHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, (30f * scale).coerceIn(24f, 36f))
+        bannerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (30f * scale).coerceIn(24f, 40f))
+        handoffTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (38f * scale).coerceIn(28f, 50f))
+        handoffSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (28f * scale).coerceIn(22f, 38f))
+        emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (36f * scale).coerceIn(28f, 50f))
 
         dateHeader.text = StaleBanner.todayHeader(today)
 
@@ -205,7 +205,7 @@ class HomeScreen(
         val subtitle = UiStyle.plainLabel(
             context,
             subtitleText,
-            textSizeSp = (26f * scale).coerceIn(20f, 40f)
+            textSizeSp = (32f * scale).coerceIn(24f, 46f)
         ).apply {
             gravity = Gravity.CENTER
         }

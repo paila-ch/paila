@@ -19,7 +19,9 @@ class CaregiverScreen(
     private val onSyncNow: () -> Unit,
     private val onEinkModeChanged: (String) -> Unit,
     private val onOpenStockTolino: () -> Unit,
-    private val onOpenAndroidSettings: () -> Unit
+    private val onOpenAndroidSettings: () -> Unit,
+    private val onOpenBluetooth: () -> Unit,
+    private val savedAudioCount: () -> Int
 ) : LinearLayout(context) {
 
     enum class LearnTarget { NONE, NEXT, PREV }
@@ -47,7 +49,7 @@ class CaregiverScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val backBtn = UiStyle.plainButton(context, "← Zurück", textSizeSp = 18f).apply {
+        val backBtn = UiStyle.plainButton(context, "← Zurück", textSizeSp = 24f).apply {
             setOnClickListener {
                 learnTarget = LearnTarget.NONE
                 onBack()
@@ -224,10 +226,19 @@ class CaregiverScreen(
         val stockBtn = UiStyle.plainButton(context, "Tolino App", textSizeSp = 16f).apply {
             setOnClickListener { onOpenStockTolino() }
         }
-        val settingsBtn = UiStyle.plainButton(context, "Android Einstellungen", textSizeSp = 16f).apply {
+        val settingsBtn = UiStyle.plainButton(context, "Android", textSizeSp = 16f).apply {
             setOnClickListener { onOpenAndroidSettings() }
         }
+        val bluetoothBtn = UiStyle.plainButton(context, "Bluetooth", textSizeSp = 16f).apply {
+            setOnClickListener { onOpenBluetooth() }
+        }
         appsRow.addView(stockBtn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        appsRow.addView(
+            bluetoothBtn,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = UiStyle.dp(context, 8)
+            }
+        )
         appsRow.addView(
             settingsBtn,
             LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -247,12 +258,12 @@ class CaregiverScreen(
         tokenInput.setText("")
         val tokenState = if (prefs.hasToken()) "Token gesetzt" else "Kein Token"
         statusLabel.text = tokenState
-        syncStatusLabel.text = "Sync: ${prefs.lastSyncStatus}"
+        updateSyncStatus(prefs.lastSyncStatus)
         einkBtn.text = "E-Ink Modus: ${prefs.einkMode}"
     }
 
     fun updateSyncStatus(message: String) {
-        syncStatusLabel.text = "Sync: $message"
+        syncStatusLabel.text = "Sync: $message · ${savedAudioCount()} Artikel mit Ton gespeichert"
     }
 
     fun recordKey(keyCode: Int, scanCode: Int): Boolean {

@@ -59,6 +59,25 @@ internal object UiStyle {
         }
     }
 
+    /** Button with a large drawn arrow, and optionally a label after it. */
+    fun arrowButton(
+        context: Context,
+        pointsRight: Boolean,
+        arrowDp: Int,
+        label: String = "",
+        textSizeSp: Float = 30f
+    ): TextView = plainButton(context, label, textSizeSp).apply {
+        val arrow = ArrowDrawable(pointsRight, dp(context, arrowDp))
+        if (label.isEmpty()) {
+            foreground = arrow
+            foregroundGravity = Gravity.CENTER
+            contentDescription = if (pointsRight) "Weiter" else "Zurück"
+        } else {
+            setCompoundDrawablesWithIntrinsicBounds(arrow, null, null, null)
+            compoundDrawablePadding = dp(context, 12)
+        }
+    }
+
     /**
      * Shared top bar used by Home, Overview, and Reader so A- and A+ sit at the
      * exact same top-right pixel coordinates on every screen.
@@ -74,15 +93,15 @@ internal object UiStyle {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             val padH = dp(context, 12)
-            val padV = dp(context, 10)
+            val padV = dp(context, 8)
             setPadding(padH, padV, padH, padV)
         }
         val fontBtnWidth = dp(context, 104)
         val gap = dp(context, 10)
-        val smallerBtn = plainButton(context, "A-", textSizeSp = 32f).apply {
+        val smallerBtn = plainButton(context, "A−", textSizeSp = 34f).apply {
             setOnClickListener { onFontSmaller() }
         }
-        val largerBtn = plainButton(context, "A+", textSizeSp = 32f).apply {
+        val largerBtn = plainButton(context, "A+", textSizeSp = 40f).apply {
             setOnClickListener { onFontLarger() }
         }
 

@@ -14,6 +14,7 @@ import io.paila.tolino.core.BlockStyle
 import io.paila.tolino.core.Line
 import io.paila.tolino.core.LineBreaker
 import io.paila.tolino.core.Page
+import io.paila.tolino.core.PageTail
 import io.paila.tolino.core.Paginator
 import java.util.Locale
 
@@ -35,6 +36,7 @@ class PageView(context: Context) : View(context) {
 
     private var article: Article? = null
     private var page: Page? = null
+    private var tail: PageTail? = null
     private var fontSizeSp: Int = Paginator.DEFAULT_FONT_SP
     private var endMessage: String? = null
 
@@ -58,10 +60,11 @@ class PageView(context: Context) : View(context) {
         overScrollMode = OVER_SCROLL_NEVER
     }
 
-    fun showPage(article: Article, page: Page, fontSizeSp: Int) {
+    fun showPage(article: Article, page: Page, fontSizeSp: Int, tail: PageTail? = null) {
         this.endMessage = null
         this.article = article
         this.page = page
+        this.tail = tail
         this.fontSizeSp = fontSizeSp
         invalidate()
     }
@@ -69,12 +72,16 @@ class PageView(context: Context) : View(context) {
     fun showEndMessage(message: String) {
         this.article = null
         this.page = null
+        this.tail = null
         this.endMessage = message
         invalidate()
     }
 
     fun paragraphGapPx(): Int = UiStyle.dp(context, 14)
     fun titleGapPx(): Int = UiStyle.dp(context, 14)
+
+    /** Space between the end of one article and the headline of the next, with a rule in the middle. */
+    fun flowGapPx(): Int = UiStyle.dp(context, 44)
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -94,10 +101,42 @@ class PageView(context: Context) : View(context) {
 
         val currentArticle = article ?: return
         val currentPage = page ?: return
+        val endY = drawSlices(canvas, currentArticle, currentPage, paddingTop.toFloat(), contentWidth)
+
+        val below = tail ?: return
+        val ruleY = endY + flowGapPx() / 2f
+        canvas.drawRect(
+            paddingLeft.toFloat(),
+            ruleY,
+            (paddingLeft + contentWidth).toFloat(),
+            ruleY + UiStyle.dp(context, 3),
+            titlePaint
+        )
+        val tailY = endY + flowGapPx()
+        val nextArticle = below.article
+        val nextPage = below.page
+        if (nextArticle != null && nextPage != null) {
+            drawSlices(canvas, nextArticle, nextPage, tailY, contentWidth)
+        } else if (below.caption != null) {
+            canvas.save()
+            canvas.translate(paddingLeft.toFloat(), tailY)
+            buildStaticLayout(below.caption, BlockStyle(isTitle = true, fontSizeSp = fontSizeSp), contentWidth).draw(canvas)
+            canvas.restore()
+        }
+    }
+
+    /** Draws one page of [currentArticle] from [startY] and returns the y position below it. */
+    private fun drawSlices(
+        canvas: Canvas,
+        currentArticle: Article,
+        currentPage: Page,
+        startY: Float,
+        contentWidth: Int
+    ): Float {
         val pGap = paragraphGapPx()
         val tGap = titleGapPx()
 
-        var y = paddingTop.toFloat()
+        var y = startY
         for (idx in currentPage.slices.indices) {
             val slice = currentPage.slices[idx]
             if (idx > 0) {
@@ -130,6 +169,7 @@ class PageView(context: Context) : View(context) {
 
             y += sliceHeight.toFloat()
         }
+        return y
     }
 
     private fun buildStaticLayout(text: String, block: BlockStyle, widthPx: Int): StaticLayout {

@@ -22,7 +22,9 @@ data class ArticlePagination(
     val heightPx: Int,
     val titleLines: List<Line>,
     val paragraphLines: List<List<Line>>,
-    val pages: List<Page>
+    val pages: List<Page>,
+    /** Height available to the first page; smaller than [heightPx] when it continues below another article. */
+    val firstPageHeightPx: Int = heightPx
 ) {
     fun linesForBlock(block: Int): List<Line> =
         if (block < 0) titleLines else paragraphLines[block]
@@ -36,22 +38,31 @@ class Paginator(private val lineBreaker: LineBreaker) {
         widthPx: Int,
         heightPx: Int,
         paragraphGapPx: Int,
-        titleGapPx: Int
+        titleGapPx: Int,
+        firstPageHeightPx: Int = heightPx,
+        reuseLines: ArticlePagination? = null
     ): ArticlePagination {
         val safeWidth = widthPx.coerceAtLeast(1)
-        val safeHeight = heightPx.coerceAtLeast(1)
+        val fullHeight = heightPx.coerceAtLeast(1)
+        val firstHeight = firstPageHeightPx.coerceIn(1, fullHeight)
 
         val titleStyle = BlockStyle(isTitle = true, fontSizeSp = fontSizeSp)
         val bodyStyle = BlockStyle(isTitle = false, fontSizeSp = fontSizeSp)
 
-        val titleLines = lineBreaker.breakLines(article.title, titleStyle, safeWidth)
-        val paragraphLines = article.paragraphs.map { text ->
+        // Line breaking is the expensive part and does not depend on the page height.
+        val reusable = reuseLines?.takeIf {
+            it.articleId == article.id && it.fontSizeSp == fontSizeSp && it.widthPx == safeWidth
+        }
+        val titleLines = reusable?.titleLines
+            ?: lineBreaker.breakLines(article.title, titleStyle, safeWidth)
+        val paragraphLines = reusable?.paragraphLines ?: article.paragraphs.map { text ->
             lineBreaker.breakLines(text, bodyStyle, safeWidth)
         }
 
         val pages = ArrayList<Page>()
         var currentSlices = ArrayList<Slice>()
         var usedHeight = 0
+        var safeHeight = firstHeight
 
         fun flushPage() {
             if (currentSlices.isEmpty()) return
@@ -66,6 +77,7 @@ class Paginator(private val lineBreaker: LineBreaker) {
             pages.add(Page(currentSlices, anchor))
             currentSlices = ArrayList()
             usedHeight = 0
+            safeHeight = fullHeight
         }
 
         fun placeBlock(blockIndex: Int, lines: List<Line>, gapBeforePx: Int) {
@@ -118,12 +130,28 @@ class Paginator(private val lineBreaker: LineBreaker) {
             articleId = article.id,
             fontSizeSp = fontSizeSp,
             widthPx = safeWidth,
-            heightPx = safeHeight,
+            heightPx = fullHeight,
             titleLines = titleLines,
             paragraphLines = paragraphLines,
-            pages = pages
+            pages = pages,
+            firstPageHeightPx = firstHeight
         )
     }
+
+    /** Pixel height of the text on [page], including the gaps between its blocks. */
+    fun usedHeightPx(pagination: ArticlePagination, page: Page, paragraphGapPx: Int, titleGapPx: Int): Int {
+        var used = 0
+        for ((i, slice) in page.slices.withIndex()) {
+            if (i > 0) used += if (page.slices[i - 1].block < 0) titleGapPx else paragraphGapPx
+            val lines = pagination.linesForBlock(slice.block)
+            for (l in slice.firstLine until slice.lastLineExclusive) used += lines[l].heightPx
+        }
+        return used
+    }
+
+    fun measureTitle(text: String, fontSizeSp: Int, widthPx: Int): Int =
+        lineBreaker.breakLines(text, BlockStyle(isTitle = true, fontSizeSp = fontSizeSp), widthPx.coerceAtLeast(1))
+            .sumOf { it.heightPx }
 
     fun pageIndexForAnchor(pagination: ArticlePagination, anchor: Anchor): Int {
         if (pagination.pages.isEmpty()) return 0
@@ -165,13 +193,16 @@ class Paginator(private val lineBreaker: LineBreaker) {
     }
 
     companion object {
-        val FONT_STEPS_SP = listOf(24, 28, 34, 40, 48, 56)
-        const val DEFAULT_FONT_SP = 34
+        val FONT_STEPS_SP = listOf(28, 34, 40, 46, 54, 66, 80)
+        const val DEFAULT_FONT_SP = 46
         private val LEGACY_FONT_STEPS = mapOf(
-            20 to 24,
+            20 to 28,
+            24 to 28,
             32 to 34,
             38 to 40,
-            44 to 48
+            44 to 46,
+            48 to 46,
+            56 to 54
         )
 
         fun normalizeFontSize(fontSizeSp: Int): Int {

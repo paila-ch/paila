@@ -32,6 +32,7 @@ import { isPaperReadingRequest, isPaperFollowUp, answerPaperQuestion } from './n
 import { DerbundSessionStore } from './derbund-session-store.mjs';
 import { TolinoEditionBuilder } from './tolino-edition-builder.mjs';
 import { TolinoEditionServer } from './tolino-edition-server.mjs';
+import { TolinoAudio } from './tolino-audio.mjs';
 import {
   TolinoHandoffStore,
   createReadAloudHandler,
@@ -153,6 +154,7 @@ export function createBrainRuntime(
   const tolinoHandoffStore = tolinoEnabled
     ? new TolinoHandoffStore({ stateDir: cfg.stateDir }).load()
     : null;
+  let tolinoAudio = null;
   const tolinoEditionBuilder = tolinoEnabled
     ? new TolinoEditionBuilder({
         stateDir: cfg.stateDir,
@@ -161,6 +163,7 @@ export function createBrainRuntime(
         editionTime: cfg.tolino.editionTime,
         onPublished: (edition) => {
           tolinoHandoffStore?.remapToEdition?.(edition);
+          tolinoAudio?.refresh();
         },
       }).load()
     : null;
@@ -910,6 +913,19 @@ export function createBrainRuntime(
         isBusy: isAnyBusy,
       })
     : null;
+  tolinoAudio = tolinoEnabled
+    ? new TolinoAudio({
+        stateDir: cfg.stateDir,
+        editionBuilder: tolinoEditionBuilder,
+        // Recording a paragraph takes far longer than ordinary bridge calls.
+        bridgeClient: new PailaMcpClient({
+          baseUrl: cfg.bridgeUrl,
+          bridgeToken: cfg.bridgeToken,
+          timeoutMs: 180_000,
+        }),
+        isBusy: isAnyBusy,
+      })
+    : null;
   const tolinoEditionServer = tolinoEnabled
     ? new TolinoEditionServer({
         host: cfg.tolino.host || '0.0.0.0',
@@ -918,6 +934,7 @@ export function createBrainRuntime(
         editionBuilder: tolinoEditionBuilder,
         handoffStore: tolinoHandoffStore,
         onReadAloud: tolinoReadAloud,
+        audio: tolinoAudio,
       })
     : null;
 
@@ -979,6 +996,7 @@ export function createBrainRuntime(
     tolinoEditionBuilder,
     tolinoHandoffStore,
     tolinoEditionServer,
+    tolinoAudio,
     executeOrder,
     replyOrder,
     isBusy: isAnyBusy,
@@ -1092,6 +1110,7 @@ async function main() {
       await runtime.gmailChannel.stop();
       await runtime.lanSetupServer.stop();
       runtime.tolinoEditionBuilder?.stop();
+      runtime.tolinoAudio?.stop();
       await runtime.tolinoEditionServer?.stop();
       await runtime.companionApi.stop();
       process.exit(exitCode);
@@ -1138,6 +1157,7 @@ async function main() {
         console.error(`[paila-tolino] edition server failed to start: ${err?.message || err}`);
       }
       runtime.tolinoEditionBuilder?.start();
+      runtime.tolinoAudio?.start();
     }
     runtime.devopsService.start();
     console.log('[paila-brain] self-devops service started');

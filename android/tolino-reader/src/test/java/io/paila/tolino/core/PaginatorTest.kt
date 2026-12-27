@@ -223,12 +223,14 @@ class PaginatorTest {
         for (step in Paginator.FONT_STEPS_SP) {
             assertEquals(step, Paginator.normalizeFontSize(step))
         }
-        assertEquals(24, Paginator.normalizeFontSize(20))
-        assertEquals(24, Paginator.normalizeFontSize(24))
+        assertEquals(28, Paginator.normalizeFontSize(20))
+        assertEquals(28, Paginator.normalizeFontSize(24))
         assertEquals(28, Paginator.normalizeFontSize(28))
         assertEquals(34, Paginator.normalizeFontSize(32))
         assertEquals(40, Paginator.normalizeFontSize(38))
-        assertEquals(48, Paginator.normalizeFontSize(44))
+        assertEquals(46, Paginator.normalizeFontSize(44))
+        assertEquals(46, Paginator.normalizeFontSize(48))
+        assertEquals(54, Paginator.normalizeFontSize(56))
         assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(0))
         assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(-1))
         assertEquals(Paginator.DEFAULT_FONT_SP, Paginator.normalizeFontSize(100))

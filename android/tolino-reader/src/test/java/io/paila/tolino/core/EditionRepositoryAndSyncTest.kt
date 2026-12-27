@@ -108,10 +108,6 @@ class EditionRepositoryAndSyncTest {
                     else -> HttpResponse(404, ByteArray(0))
                 }
             }
-
-            override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse {
-                return HttpResponse(200, """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
-            }
         }
 
         val engine = SyncEngine(transport, repo, clock = { now })
@@ -138,34 +134,6 @@ class EditionRepositoryAndSyncTest {
     }
 
     @Test
-    fun readAloudSendsExactlyThreeKeys() {
-        val repo = EditionRepository(tempFolder.newFolder("readaloud"))
-        var capturedBody = ""
-        val transport = object : HttpTransport {
-            override fun get(url: String, headers: Map<String, String>): HttpResponse = HttpResponse(404, ByteArray(0))
-            override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse {
-                capturedBody = body
-                return HttpResponse(200, """{"ok":true}""".toByteArray(StandardCharsets.UTF_8))
-            }
-        }
-        val engine = SyncEngine(transport, repo)
-        assertTrue(
-            engine.sendReadAloud(
-                "http://192.168.1.10:8782",
-                "t".repeat(32),
-                "2026-12-26-3fa91c02be77",
-                "derbund-9c1e44a07b2d",
-                4
-            )
-        )
-        val parsed = StrictJson.parse(capturedBody) as Map<*, *>
-        assertEquals(setOf("editionId", "articleId", "paragraph"), parsed.keys)
-        assertEquals("2026-12-26-3fa91c02be77", parsed["editionId"])
-        assertEquals("derbund-9c1e44a07b2d", parsed["articleId"])
-        assertEquals(4L, parsed["paragraph"])
-    }
-
-    @Test
     fun pollReportsReachabilitySeparatelyFromHandoff() {
         val repo = EditionRepository(tempFolder.newFolder("poll"))
         var respond: () -> HttpResponse = {
@@ -173,8 +141,6 @@ class EditionRepositoryAndSyncTest {
         }
         val transport = object : HttpTransport {
             override fun get(url: String, headers: Map<String, String>): HttpResponse = respond()
-            override fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse =
-                HttpResponse(404, ByteArray(0))
         }
         val engine = SyncEngine(transport, repo)
         val url = "http://192.168.1.10:8782"

@@ -14,7 +14,13 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import io.paila.tolino.core.AudioFetch
+import io.paila.tolino.core.AudioKey
+import io.paila.tolino.core.AudioStore
+import io.paila.tolino.core.AudioSync
 import io.paila.tolino.core.Edition
 import io.paila.tolino.core.EditionRepository
 import io.paila.tolino.core.Handoff
@@ -31,11 +37,14 @@ import io.paila.tolino.core.SyncEngine
 import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.UrlConnectionTransport
 import io.paila.tolino.ui.CaregiverScreen
+import io.paila.tolino.ui.DeviceBar
 import io.paila.tolino.ui.HomeScreen
 import io.paila.tolino.ui.OverviewScreen
+import io.paila.tolino.ui.ReadAloudState
 import io.paila.tolino.ui.ReaderScreen
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity() {
 
@@ -45,9 +54,17 @@ class MainActivity : Activity() {
     private lateinit var einkRefresher: EinkRefresher
     private val debounce = PageTurnDebounce(120L)
     private val executor = Executors.newSingleThreadExecutor()
+    // Audio downloads take longer than syncs and must not hold them up.
+    private val audioExecutor = Executors.newSingleThreadExecutor()
+    private val audioPrefetchQueued = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private lateinit var rootContainer: FrameLayout
+    private lateinit var audioStore: AudioStore
+    private lateinit var audioSync: AudioSync
+    private lateinit var player: ArticlePlayer
+    private lateinit var deviceStatus: DeviceStatus
+
+    private lateinit var rootContainer: LinearLayout
     private lateinit var homeScreen: HomeScreen
     private lateinit var overviewScreen: OverviewScreen
     private lateinit var readerScreen: ReaderScreen
@@ -58,6 +75,8 @@ class MainActivity : Activity() {
     private var selectedPaperId: String? = null
     private var pendingHandoffCard: Handoff? = null
     private var currentScreen: ScreenKind = ScreenKind.HOME
+    private var audioArticleId: String? = null
+    private var audioUnavailableKey: String? = null
     private var hadInputSinceResume = false
     private var isResumed = false
     private var idleAtResumeMs = 0L
@@ -70,7 +89,9 @@ class MainActivity : Activity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isResumed) return
+            deviceStatus.refreshWifi()
             pollHandoffAsync()
+            requestAudio()
             mainHandler.postDelayed(this, HANDOFF_POLL_INTERVAL_MS)
         }
     }
@@ -86,7 +107,11 @@ class MainActivity : Activity() {
 
         prefs = Prefs(this)
         repository = EditionRepository(File(filesDir, "editions"))
-        syncEngine = SyncEngine(UrlConnectionTransport(), repository)
+        val transport = UrlConnectionTransport()
+        syncEngine = SyncEngine(transport, repository)
+        audioStore = AudioStore(File(filesDir, "audio"))
+        audioSync = AudioSync(transport, audioStore)
+        player = ArticlePlayer { onPlayerChanged() }
         einkRefresher = EinkRefresher(prefs.einkMode)
 
         // Cold start: promote any staged edition before loading.
@@ -95,7 +120,6 @@ class MainActivity : Activity() {
         }
         currentEdition = repository.loadCurrent()
 
-        rootContainer = FrameLayout(this)
         homeScreen = HomeScreen(
             context = this,
             onPaperSelected = { paper ->
@@ -157,7 +181,7 @@ class MainActivity : Activity() {
             },
             onReadAloud = {
                 markUserInput()
-                triggerReadAloud()
+                toggleReadAloud()
             },
             onPagePrev = {
                 markUserInput()
@@ -167,10 +191,10 @@ class MainActivity : Activity() {
                 markUserInput()
                 turnReaderPage(next = true)
             },
-            onLayoutReady = { w, h, pGap, tGap ->
+            onLayoutReady = { w, h, pGap, tGap, flowGap ->
                 val nav = navigator
                 if (nav != null) {
-                    nav.setLayout(w, h, pGap, tGap)
+                    nav.setLayout(w, h, pGap, tGap, flowGap)
                     renderReader()
                 }
             }
@@ -194,13 +218,29 @@ class MainActivity : Activity() {
             },
             onOpenAndroidSettings = {
                 startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
+            },
+            onOpenBluetooth = {
+                startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+            },
+            savedAudioCount = { audioStore.savedCount() }
         )
 
-        rootContainer.addView(homeScreen)
-        rootContainer.addView(overviewScreen)
-        rootContainer.addView(readerScreen)
-        rootContainer.addView(caregiverScreen)
+        val deviceBar = DeviceBar(this) { step ->
+            markUserInput()
+            deviceStatus.stepLight(step)
+        }
+        deviceStatus = DeviceStatus(this, deviceBar)
+        val screens = FrameLayout(this).apply {
+            addView(homeScreen)
+            addView(overviewScreen)
+            addView(readerScreen)
+            addView(caregiverScreen)
+        }
+        rootContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(deviceBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(screens, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
         setContentView(rootContainer)
 
         applyImmersiveMode()
@@ -213,6 +253,7 @@ class MainActivity : Activity() {
         isResumed = true
         hadInputSinceResume = false
         applyImmersiveMode()
+        deviceStatus.start()
 
         val now = System.currentTimeMillis()
         val lastInput = prefs.lastInputTimeMs
@@ -229,6 +270,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         isResumed = false
+        player.stop()
+        deviceStatus.stop()
         mainHandler.removeCallbacks(pollRunnable)
         mainHandler.removeCallbacks(retrySyncRunnable)
         super.onPause()
@@ -238,6 +281,7 @@ class MainActivity : Activity() {
         unregisterSystemListeners()
         mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
+        audioExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -309,6 +353,7 @@ class MainActivity : Activity() {
     }
 
     private fun showScreen(kind: ScreenKind) {
+        player.stop()
         currentScreen = kind
         homeScreen.visibility = if (kind == ScreenKind.HOME) View.VISIBLE else View.GONE
         overviewScreen.visibility = if (kind == ScreenKind.OVERVIEW) View.VISIBLE else View.GONE
@@ -399,14 +444,28 @@ class MainActivity : Activity() {
     private fun renderReader() {
         val nav = navigator ?: return
         if (nav.isEndPage) {
+            player.stop()
             readerScreen.showEndPage(nav.endPageText())
             return
         }
         val article = nav.currentArticle ?: return
         val page = nav.currentPage() ?: return
         val total = nav.totalPagesInArticle.coerceAtLeast(1)
-        readerScreen.showPage(article, page, nav.fontSizeSp, nav.pageIndex + 1, total)
+        readerScreen.showPage(
+            article,
+            page,
+            nav.fontSizeSp,
+            nav.pageIndex + 1,
+            total,
+            nav.currentTail(),
+            canGoBack = nav.articleIndex > 0 || nav.pageIndex > 0
+        )
         nav.warmNeighbours()
+        if (article.id != audioArticleId) {
+            audioArticleId = article.id
+            requestAudio()
+        }
+        updateReadAloudState()
     }
 
     private fun turnReaderPage(next: Boolean) {
@@ -438,40 +497,72 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun unreachableReason(): String {
-        return if (prefs.baseUrl.isBlank() || prefs.token.isBlank()) {
-            "PAILA nicht verbunden"
-        } else {
-            "PAILA nicht in der Nähe"
-        }
-    }
+    private fun currentAudioKey(): String? = navigator?.takeUnless { it.isEndPage }?.currentArticle?.let(AudioKey::of)
 
-    private fun updatePailaReachability(reachable: Boolean) {
-        readerScreen.setReadAloudAvailable(reachable, if (reachable) null else unreachableReason())
-    }
-
-    private fun triggerReadAloud() {
-        val edition = currentEdition ?: return
-        val nav = navigator ?: return
-        val article = nav.currentArticle ?: return
-        val page = nav.currentPage() ?: return
-        val paragraph = page.firstVisibleParagraph().coerceIn(0, (article.paragraphs.size - 1).coerceAtLeast(0))
-        val baseUrl = prefs.baseUrl
-        val token = prefs.token
-
-        if (baseUrl.isBlank() || token.isBlank()) {
-            updatePailaReachability(false)
+    private fun toggleReadAloud() {
+        if (player.isActive) {
+            player.stop()
             return
         }
+        val key = currentAudioKey() ?: return
+        val page = navigator?.currentPage() ?: return
+        if (!audioStore.has(key)) {
+            requestAudio()
+            return
+        }
+        // A page showing the headline starts with the headline.
+        val paragraph = if (page.anchor.paragraph < 0) 0 else page.firstVisibleParagraph()
+        if (!player.play(audioStore.audioFile(key), audioStore.startMs(key, paragraph))) updateReadAloudState()
+    }
 
-        readerScreen.showReadAloudPending()
-        executor.execute {
-            val ok = syncEngine.sendReadAloud(baseUrl, token, edition.editionId, article.id, paragraph)
-            val reachable = if (ok) true else syncEngine.pollHandoffWithStatus(baseUrl, token).reachable
-            mainHandler.post {
-                if (!isDestroyed) {
-                    readerScreen.showReadAloudResult(ok, reachable, unreachableReason())
+    private fun onPlayerChanged() {
+        // Sleeping would cut the sound off, so the device stays awake while it reads aloud.
+        if (player.isActive) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        updateReadAloudState()
+    }
+
+    private fun updateReadAloudState() {
+        val key = currentAudioKey()
+        readerScreen.setReadAloudState(
+            when {
+                player.isActive -> ReadAloudState.PLAYING
+                key != null && audioStore.has(key) -> ReadAloudState.READY
+                key == null || key == audioUnavailableKey -> ReadAloudState.UNAVAILABLE
+                else -> ReadAloudState.WAITING
+            }
+        )
+    }
+
+    /** Fetches the open article's audio first, then the first articles of each paper. */
+    private fun requestAudio() {
+        val baseUrl = prefs.baseUrl
+        val token = prefs.token
+        val edition = currentEdition
+        if (baseUrl.isBlank() || token.isBlank() || edition == null) return
+        val openKey = if (currentScreen == ScreenKind.READER) currentAudioKey() else null
+        if (openKey != null && !audioStore.has(openKey)) {
+            audioExecutor.execute {
+                val fetched = audioSync.fetch(baseUrl, token, openKey, urgent = true)
+                mainHandler.post {
+                    if (isDestroyed) return@post
+                    val gone = fetched == AudioFetch.MISSING || fetched == AudioFetch.UNREACHABLE
+                    audioUnavailableKey = if (gone) openKey else null
+                    updateReadAloudState()
                 }
+            }
+        }
+        if (!audioPrefetchQueued.compareAndSet(false, true)) return
+        audioExecutor.execute {
+            try {
+                val editions = listOfNotNull(edition, repository.loadStaged())
+                audioStore.prune(editions.flatMap { it.papers }.flatMap { it.articles }.map(AudioKey::of).toSet())
+                audioSync.prefetch(baseUrl, token, editions.last())
+            } finally {
+                audioPrefetchQueued.set(false)
             }
         }
     }
@@ -479,10 +570,7 @@ class MainActivity : Activity() {
     private fun triggerSync(force: Boolean, fromRetry: Boolean) {
         val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) {
-            updatePailaReachability(false)
-            return
-        }
+        if (baseUrl.isBlank() || token.isBlank()) return
 
         executor.execute {
             // Retries (2 s, 5 s) are shorter than the 10 s dedupe window and must bypass it.
@@ -491,7 +579,7 @@ class MainActivity : Activity() {
             prefs.lastSyncTimeMs = result.timestampMs
             mainHandler.post {
                 if (isDestroyed) return@post
-                updatePailaReachability(result.ok)
+                requestAudio()
                 if (currentScreen == ScreenKind.CAREGIVER) {
                     caregiverScreen.updateSyncStatus(result.message)
                 }
@@ -511,17 +599,11 @@ class MainActivity : Activity() {
     private fun pollHandoffAsync() {
         val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) {
-            updatePailaReachability(false)
-            return
-        }
+        if (baseUrl.isBlank() || token.isBlank()) return
         executor.execute {
             val poll = syncEngine.pollHandoffWithStatus(baseUrl, token)
             mainHandler.post {
-                if (!isDestroyed) {
-                    updatePailaReachability(poll.reachable)
-                    handleIncomingHandoff(poll.handoff)
-                }
+                if (!isDestroyed) handleIncomingHandoff(poll.handoff)
             }
         }
     }
@@ -613,8 +695,14 @@ class MainActivity : Activity() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     mainHandler.post {
-                        if (isResumed) triggerSync(force = false, fromRetry = false)
+                        if (!isResumed) return@post
+                        deviceStatus.refreshWifi()
+                        triggerSync(force = false, fromRetry = false)
                     }
+                }
+
+                override fun onLost(network: Network) {
+                    mainHandler.post { if (isResumed) deviceStatus.refreshWifi() }
                 }
             }
             networkCallback = cb

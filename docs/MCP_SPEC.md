@@ -43,3 +43,4 @@ Enforced in native Kotlin code, never in prompts:
 18. `phone.kiosk_mode` (T2) — Enable/disable Live-Face Lock-Task mode on a Device-Owner provisioned phone (requires explicit owner approval).
 19. `phone.device_owner_clear` (T2) — Release Android Device Owner and clear managed policies without a factory reset (requires explicit owner approval).
 20. `phone.audio_stop` (T1) — Stop active and queued on-device TTS playback; returns `stopped`.
+21. `phone.audio_synthesize` (T1) — Records up to 2000 characters as speech and returns base64 AAC (`audioBase64`, `sampleRate`) without playing it; answers `busy` while PAILA speaks.

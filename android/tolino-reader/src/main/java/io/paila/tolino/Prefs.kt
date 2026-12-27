@@ -11,6 +11,15 @@ class Prefs(context: Context) {
     private val sp: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        // The default text grew; readers still on a smaller size move up to it once.
+        if (sp.getInt(KEY_FONT_SCALE_VERSION, 1) < FONT_SCALE_VERSION) {
+            val edit = sp.edit().putInt(KEY_FONT_SCALE_VERSION, FONT_SCALE_VERSION)
+            if (fontSizeSp < Paginator.DEFAULT_FONT_SP) edit.remove(KEY_FONT_SIZE_SP)
+            edit.apply()
+        }
+    }
+
     var baseUrl: String
         get() = sp.getString(KEY_BASE_URL, "").orEmpty()
         set(value) { sp.edit().putString(KEY_BASE_URL, value).apply() }
@@ -78,6 +87,8 @@ class Prefs(context: Context) {
         private const val KEY_BASE_URL = "base_url"
         private const val KEY_TOKEN = "token"
         private const val KEY_FONT_SIZE_SP = "font_size_sp"
+        private const val KEY_FONT_SCALE_VERSION = "font_scale_version"
+        private const val FONT_SCALE_VERSION = 2
         private const val KEY_LAST_HANDOFF_ID = "last_handoff_id"
         private const val KEY_EINK_MODE = "eink_mode"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"

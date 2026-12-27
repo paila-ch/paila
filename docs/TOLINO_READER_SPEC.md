@@ -8,11 +8,11 @@ Based on a read of the Brain and Android sources. Nothing was built, run or test
 | # | Decision | Reason |
 |---|---|---|
 | D1 | Rotated Der Bund token goes in `<stateDir>/derbund-session.json`, never back into `paila.env` | `run-brain.sh` loads `paila.env` once, before its restart loop. A rewritten env file would not reach a restarted child. |
-| D2 | "Vorlesen" is verbatim TTS: no LLM, no order, no memory entry | Exact paragraph sync, and article text never reaches a model |
+| D2 | "Vorlesen" plays a saved recording on the Tolino itself (speaker or headphones), never on PAILA; no LLM, no order, no memory entry | Sound comes from the device in hand, works away from PAILA, and article text never reaches a model |
 | D3 | Handoffs have no ack endpoint. The server expires them; the Tolino remembers the last handled ID | Keeps the LAN API at exactly three endpoints |
 | D4 | One handoff slot, latest wins | Matches the single "Von PAILA" card |
 | D5 | Home tile opens a paginated headline list per paper; "← Übersicht" returns to it | Lets Lucia choose an article without scrolling |
-| D6 | "Seite X von Y" counts pages within the current article | Only nearby articles need paginating, which saves RAM |
+| D6 | A progress bar shows the position within the current article | Only nearby articles need paginating, which saves RAM |
 | D7 | Edition uses only the `derbund` and `20min` feeds, not ingested PDFs | PDF sections are not clean articles |
 | D8 | Brain tests stay on `node --test` | This is the repo's existing runner |
 
@@ -185,7 +185,18 @@ Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 ```
 `handoff` is `null` when nothing is pending. This call never changes state.
 
+### `GET /audio/<key>`
+
+`<key>` is `<articleId>-<first 12 hex of sha256(title and paragraphs joined by blank lines)>`, so a recording never belongs to older text. `?now=1` moves the article to the front of the queue.
+
+- `200`: AAC (ADTS, mono) with `X-Paila-Offsets`, the start of each paragraph in ms.
+- `202`: not recorded yet. `404`: unknown article, or recording failed three times.
+
+`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. It prepares the first 10 articles of each paper while the tablet charges or has at least 50 % battery (15 % for an article opened on the reader), pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
+
 ### `POST /handoff/read-aloud`
+
+Only for reader versions before local playback; the current app never calls it.
 ```json
 { "editionId": "2026-12-26-3fa91c02be77", "articleId": "derbund-9c1e44a07b2d", "paragraph": 4 }
 ```
@@ -320,7 +331,8 @@ data class Page(val slices: List<Slice>, val anchor: Anchor)
 - After the final article, show one end page: „Das war «Der Bund»." with the Übersicht button.
 - Changing font size re-paginates and opens the page containing the previous anchor.
 - Cache pagination for the current article and its two neighbours only.
-- Font steps: 24, 28, 34 (default), 40, 48, 56 sp. The choice is persisted; sizes saved from the old steps (20, 32, 38, 44) map to the nearest new step.
+- Font steps: 28, 34, 40, 46 (default), 54, 66, 80 sp. The choice is persisted; sizes saved from older steps map to the nearest new step, and a size below the new default moves up to it once.
+- Articles flow: when the next headline and two lines of text fit below the end of an article, the next article starts there after a rule. Reading on continues on its second page; going back returns to the shared page. After the last article the free space shows „Das war «…»." instead.
 
 ### 7.5 Screens
 
@@ -331,13 +343,16 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
-- **Overview:** 3 to 6 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, buttons and tap zones page the list, „← Startseite".
+- **Device bar (every screen):** light − / + with an 11-step level, Wi-Fi strength, battery percentage. The light uses the system brightness (0–100 on the Tolino); without the `WRITE_SETTINGS` grant it only lasts while the app is open.
+- **Overview:** 2 to 5 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, large arrow buttons, tap zones and a progress bar, back button „Startseite".
 - **Reader**
-  - Top bar: „← Übersicht" on the left. Footer: „Seite X von Y", with a full-width „Vorlesen" button below it (hidden on the end page).
+  - Top bar: arrow and „Übersicht" on the left. Footer: progress bar, below it large ← and → buttons with „Vorlesen" between them (hidden on the end page).
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
 - **Back key:** Reader → Overview → Home. Home consumes it.
 
-**Vorlesen:** sends the first paragraph visible on the page. The label becomes „PAILA liest …" for 3 s on success, or „PAILA spricht gerade" for 4 s if PAILA is reachable but did not start. If PAILA is unreachable, the button turns gray with the reason below it („PAILA ist gerade nicht in der Nähe" or „PAILA ist noch nicht verbunden"); it stays tappable. Every sync and handoff poll updates this state. Never retry automatically.
+**Vorlesen:** plays the saved recording from the first paragraph visible on the page, through whatever output Android has active (speaker, wired, USB or Bluetooth headphones), and never on PAILA. While it plays the label is „Stopp" and the screen stays awake; leaving the article or the app stops it. Without a saved recording the button is gray: „Ton wird geladen" while PAILA prepares it, „Noch kein Ton" if there is none or PAILA cannot be reached. Bluetooth headphones are paired from the caregiver screen.
+
+**Saved audio:** `files/audio/<key>.aac` plus `.idx` (paragraph start times). The open article is fetched first, then the first 10 of each paper, at every sync and handoff poll. Recordings of articles no longer in the active or staged edition are deleted.
 
 ### 7.6 Input
 
@@ -408,7 +423,7 @@ Either extra may be sent alone. The receiver replies `OK`, `INVALID_URL` or `INV
 ## 9. Security invariants
 
 1. `CompanionApiServer` stays loopback-only; its host check is unchanged.
-2. The LAN server exposes exactly three routes, all requiring the reader token. The bridge token is rejected there, and the reader token is rejected on 8780.
+2. The LAN server exposes exactly four routes, all requiring the reader token. The bridge token is rejected there, and the reader token is rejected on 8780.
 3. The LAN server has no reference to orders, Gmail, Telegram, setup, devops, skills or any runner.
 4. The Tolino sends IDs only. Spoken text always comes from Brain-side files.
 5. `DERBUND_REFRESH_TOKEN`, the entitlement token, cookies and article URLs never appear in LAN responses, status output or logs.

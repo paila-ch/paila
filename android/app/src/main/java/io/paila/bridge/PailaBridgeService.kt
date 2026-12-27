@@ -363,6 +363,20 @@ class PailaBridgeService : Service() {
         )
         registry.register(
             ToolDefinition(
+                name = "phone.audio_synthesize",
+                description = "Record text (max 2000 characters) as speech and return it as base64 AAC without playing it. Fails with 'busy' while PAILA is speaking.",
+                tier = CapabilityTier.TIER_1_BOUNDED,
+                inputSchema = schemaOf("text" to "string", "locale" to "string", required = listOf("text")),
+                handler = { args ->
+                    media.synthesizeSpeech(
+                        text = args.optNonNullString("text", ""),
+                        locale = java.util.Locale.forLanguageTag(args.optNonNullString("locale", "de-CH"))
+                    )
+                }
+            )
+        )
+        registry.register(
+            ToolDefinition(
                 name = "phone.audio_stop",
                 description = "Immediately stop any active or queued on-device TTS playback.",
                 tier = CapabilityTier.TIER_1_BOUNDED,

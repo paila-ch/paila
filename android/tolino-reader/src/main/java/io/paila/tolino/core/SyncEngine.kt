@@ -11,7 +11,11 @@ data class HttpResponse(
 
 interface HttpTransport {
     fun get(url: String, headers: Map<String, String>): HttpResponse
-    fun postJson(url: String, headers: Map<String, String>, body: String): HttpResponse
+}
+
+fun interface FileTransport {
+    /** Streams a 200 response body to [dest]; other statuses leave [dest] untouched. */
+    fun download(url: String, headers: Map<String, String>, dest: java.io.File, maxBytes: Long): HttpResponse
 }
 
 data class SyncResult(
@@ -118,29 +122,6 @@ class SyncEngine(
         return pollHandoffInternalWithStatus(validatedUrl, token)
     }
 
-    fun sendReadAloud(
-        baseUrl: String,
-        token: String,
-        editionId: String,
-        articleId: String,
-        paragraph: Int
-    ): Boolean {
-        val validatedUrl = (ServerUrl.validate(baseUrl) as? ServerUrl.ValidationResult.Ok)?.normalized
-            ?: return false
-        if (token.isBlank() || paragraph < 0) return false
-        val body = buildReadAloudJson(editionId, articleId, paragraph)
-        val headers = mapOf(
-            "Authorization" to "Bearer $token",
-            "Content-Type" to "application/json"
-        )
-        return try {
-            val resp = transport.postJson("$validatedUrl/handoff/read-aloud", headers, body)
-            resp.status == 200
-        } catch (_: Exception) {
-            false
-        }
-    }
-
     private fun pollHandoffInternal(normalizedUrl: String, token: String): Handoff? {
         return pollHandoffInternalWithStatus(normalizedUrl, token).handoff
     }
@@ -161,24 +142,5 @@ class SyncEngine(
 
     companion object {
         const val MIN_SYNC_INTERVAL_MS = 10_000L
-
-        internal fun buildReadAloudJson(editionId: String, articleId: String, paragraph: Int): String {
-            return "{\"editionId\":\"${escapeJson(editionId)}\",\"articleId\":\"${escapeJson(articleId)}\",\"paragraph\":$paragraph}"
-        }
-
-        private fun escapeJson(s: String): String {
-            val sb = StringBuilder(s.length)
-            for (c in s) {
-                when (c) {
-                    '"' -> sb.append("\\\"")
-                    '\\' -> sb.append("\\\\")
-                    '\n' -> sb.append("\\n")
-                    '\r' -> sb.append("\\r")
-                    '\t' -> sb.append("\\t")
-                    else -> sb.append(c)
-                }
-            }
-            return sb.toString()
-        }
     }
 }

@@ -73,3 +73,4 @@ PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
     -n io.paila.tolino/.ProvisionReceiver -a io.paila.tolino.PROVISION \
     --es base_url 'http://<PAILA_LAN_IP>:8782' --es token '<TOLINO_READER_TOKEN>'
   ```
+- Let the light buttons change the system brightness: `adb -s <TOLINO> shell appops set io.paila.tolino WRITE_SETTINGS allow`.

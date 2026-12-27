@@ -31,7 +31,7 @@ class OverviewScreen(
 
     private val titleView: TextView
     private val listContainer: LinearLayout
-    private val footerLabel: TextView
+    private val progressBar: ProgressBarView
     private val prevBtn: TextView
     private val nextBtn: TextView
 
@@ -40,7 +40,7 @@ class OverviewScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val backBtn = UiStyle.plainButton(context, "← Startseite", textSizeSp = 30f).apply {
+        val backBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 46, label = "Startseite").apply {
             setOnClickListener { onBackHome() }
         }
         val topBar = UiStyle.topBarWithFontButtons(
@@ -85,20 +85,24 @@ class OverviewScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        prevBtn = UiStyle.plainButton(context, "←", textSizeSp = 34f).apply {
-            minWidth = UiStyle.dp(context, 104)
+        prevBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 68).apply {
             setOnClickListener { prevPage() }
         }
-        footerLabel = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
-            gravity = Gravity.CENTER
-        }
-        nextBtn = UiStyle.plainButton(context, "→", textSizeSp = 34f).apply {
-            minWidth = UiStyle.dp(context, 104)
+        progressBar = ProgressBarView(context)
+        nextBtn = UiStyle.arrowButton(context, pointsRight = true, arrowDp = 68).apply {
             setOnClickListener { nextPage() }
         }
-        footerBar.addView(prevBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        footerBar.addView(footerLabel, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        footerBar.addView(nextBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        val arrowWidth = UiStyle.dp(context, 160)
+        val arrowHeight = UiStyle.dp(context, 92)
+        footerBar.addView(prevBtn, LayoutParams(arrowWidth, arrowHeight))
+        footerBar.addView(
+            progressBar,
+            LayoutParams(0, UiStyle.dp(context, 24), 1f).apply {
+                marginStart = UiStyle.dp(context, 16)
+                marginEnd = UiStyle.dp(context, 16)
+            }
+        )
+        footerBar.addView(nextBtn, LayoutParams(arrowWidth, arrowHeight))
         body.addView(footerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(body, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
@@ -167,8 +171,8 @@ class OverviewScreen(
     private fun render() {
         val p = paper ?: return
         val itemsPerPage = itemsPerPageFor(fontSizeSp)
-        val headlineSp = (fontSizeSp * 0.82f).coerceIn(20f, 44f)
-        val titleSp = (fontSizeSp * 0.90f).coerceIn(24f, 44f)
+        val headlineSp = (fontSizeSp * 0.82f).coerceIn(22f, 58f)
+        val titleSp = (fontSizeSp * 0.80f).coerceIn(28f, 44f)
         titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, titleSp)
         titleView.text = p.label
         listContainer.removeAllViews()
@@ -192,12 +196,12 @@ class OverviewScreen(
                     background = UiStyle.borderedBox(context)
                     minimumHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
                     val padH = UiStyle.dp(context, 14)
-                    val padV = UiStyle.dp(context, if (itemsPerPage >= 6) 6 else 8)
+                    val padV = UiStyle.dp(context, if (itemsPerPage >= 4) 4 else 8)
                     setPadding(padH, padV, padH, padV)
                     setOnClickListener { onArticleSelected(i) }
                 }
                 if (dateLabel != null) {
-                    val dateSp = (headlineSp * 0.65f).coerceIn(15f, 24f)
+                    val dateSp = (headlineSp * 0.62f).coerceIn(18f, 28f)
                     val dateView = TextView(context).apply {
                         text = dateLabel
                         setTextColor(Color.DKGRAY)
@@ -222,7 +226,7 @@ class OverviewScreen(
                     setLineSpacing(0f, 1.05f)
                     includeFontPadding = false
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    maxLines = if (itemsPerPage >= 6 || (itemsPerPage == 5 && dateLabel != null)) 2 else 3
+                    maxLines = if (fontSizeSp <= 28 || (itemsPerPage == 2 && fontSizeSp < 80)) 3 else 2
                     ellipsize = TextUtils.TruncateAt.END
                 }
                 row.addView(headlineView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -240,7 +244,7 @@ class OverviewScreen(
             }
         }
 
-        footerLabel.text = "Seite ${listPage + 1} von $totalPages"
+        progressBar.setProgress(listPage + 1, totalPages)
         prevBtn.alpha = if (listPage > 0) 1f else 0.3f
         nextBtn.alpha = if (listPage + 1 < totalPages) 1f else 0.3f
     }
@@ -253,10 +257,10 @@ class OverviewScreen(
 
     companion object {
         fun itemsPerPageFor(fontSizeSp: Int): Int = when {
-            fontSizeSp <= 28 -> 6
-            fontSizeSp <= 34 -> 5
+            fontSizeSp <= 28 -> 5
             fontSizeSp <= 40 -> 4
-            else -> 3
+            fontSizeSp <= 54 -> 3
+            else -> 2
         }
     }
 }

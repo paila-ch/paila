@@ -124,6 +124,7 @@ object PailaHumanFormatter {
         "phone.media_status" to ActivityCopy("Kamera & Mikrofon geprüft", "Kamera & Mikrofon prüfen", "Checked camera & mic", "check camera & mic"),
         "phone.camera_snap" to ActivityCopy("Foto aufgenommen", "Foto aufnehmen", "Took a photo", "take a photo"),
         "phone.audio_speak" to ActivityCopy("Etwas laut gesagt", "Etwas laut sagen", "Said something out loud", "say something out loud"),
+        "phone.audio_synthesize" to ActivityCopy("Artikel vertont", "Artikel vertonen", "Recorded an article", "record an article"),
         "phone.audio_stop" to ActivityCopy("Sprachausgabe gestoppt", "Sprachausgabe stoppen", "Stopped speaking", "stop speaking"),
         "phone.audio_record" to ActivityCopy("Audio aufgenommen", "Audio aufnehmen", "Recorded audio", "record audio"),
         "phone.audio_level" to ActivityCopy("Lautstärke gemessen", "Lautstärke messen", "Measured room noise", "measure room noise"),
@@ -357,7 +358,9 @@ object PailaHumanFormatter {
         "phone.notifications_list",
         "phone.sms_list",
         "phone.nfc_last",
-        "phone.call_status"
+        "phone.call_status",
+        // One call per paragraph while articles are prepared for the Tolino.
+        "phone.audio_synthesize"
     )
     private val MD_LINK_RE = Regex("""\[([^\]]+)\]\([^)]+\)""")
     private val MD_HEADING_RE = Regex("(?m)^#{1,6}\\s+")

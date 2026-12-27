@@ -182,6 +182,11 @@ class MediaProvider(private val context: Context) {
     private var activeLastUtteranceId: String? = null
     @Volatile private var speakingChangedListener: ((Boolean, String?) -> Unit)? = null
 
+    private val speechFiles = SpeechFileSynthesizer(context, ::isSpeaking)
+
+    /** Records [text] as AAC without playing it. */
+    fun synthesizeSpeech(text: String, locale: Locale): JSONObject = speechFiles.synthesize(text, locale)
+
     fun setOnSpeakingChangedListener(listener: ((Boolean, String?) -> Unit)?) {
         speakingChangedListener = listener
     }
@@ -339,6 +344,7 @@ class MediaProvider(private val context: Context) {
 
     fun shutdown() {
         stopInteractiveRecording()
+        speechFiles.shutdown()
         val wasSpeaking: Boolean
         synchronized(ttsLock) {
             wasSpeaking = speakingNow
@@ -557,6 +563,7 @@ class MediaProvider(private val context: Context) {
         if (chunks.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "No speakable text")
         }
+        speechFiles.cancel()
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         if (audio != null) {
             if (volumePct != null) {
