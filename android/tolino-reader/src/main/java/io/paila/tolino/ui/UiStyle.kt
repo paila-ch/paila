@@ -71,7 +71,7 @@ internal object UiStyle {
         if (label.isEmpty()) {
             foreground = arrow
             foregroundGravity = Gravity.CENTER
-            contentDescription = if (pointsRight) "Weiter" else "Zurück"
+            contentDescription = if (pointsRight) "Nächste Seite" else "Vorherige Seite"
         } else {
             setCompoundDrawablesWithIntrinsicBounds(arrow, null, null, null)
             compoundDrawablePadding = dp(context, 12)

@@ -49,7 +49,7 @@ class CaregiverScreen(
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val backBtn = UiStyle.plainButton(context, "← Zurück", textSizeSp = 24f).apply {
+        val backBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 36, label = "Zurück", textSizeSp = 24f).apply {
             setOnClickListener {
                 learnTarget = LearnTarget.NONE
                 onBack()

@@ -59,7 +59,7 @@ class ReaderScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val overviewBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 46, label = "Übersicht").apply {
+        val overviewBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 46, label = "Zurück").apply {
             setOnClickListener { onBackOverview() }
         }
         val topBar = UiStyle.topBarWithFontButtons(
@@ -85,7 +85,7 @@ class ReaderScreen(
         }
         addView(pageView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        endOverviewBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 60, label = "Übersicht", textSizeSp = 40f).apply {
+        endOverviewBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 60, label = "Zurück", textSizeSp = 40f).apply {
             visibility = View.GONE
             setOnClickListener { onBackOverview() }
         }

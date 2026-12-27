@@ -40,7 +40,7 @@ class OverviewScreen(
         setBackgroundColor(Color.WHITE)
         overScrollMode = View.OVER_SCROLL_NEVER
 
-        val backBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 46, label = "Startseite").apply {
+        val backBtn = UiStyle.arrowButton(context, pointsRight = false, arrowDp = 46, label = "Zurück").apply {
             setOnClickListener { onBackHome() }
         }
         val topBar = UiStyle.topBarWithFontButtons(
