@@ -15,8 +15,8 @@ import io.paila.tolino.R
 import io.paila.tolino.core.Article
 import io.paila.tolino.core.LineBreaker
 import io.paila.tolino.core.Page
+import io.paila.tolino.core.PageGesture
 import io.paila.tolino.core.PageTail
-import kotlin.math.abs
 
 enum class ReadAloudState(val label: String) {
     READY("Vorlesen"),
@@ -47,6 +47,7 @@ class ReaderScreen(
     private val speakerIcon: ImageView
     private var readAloudState: ReadAloudState? = null
     private var downX = 0f
+    private var downY = 0f
 
     val lineBreaker: LineBreaker
         get() = pageView.lineBreaker
@@ -201,16 +202,13 @@ class ReaderScreen(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
+                downY = event.y
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                val dx = event.x - downX
-                val swipeThreshold = UiStyle.dp(context, 60)
-                if (abs(dx) > swipeThreshold) {
-                    if (dx < 0) onPageNext() else onPagePrev()
-                } else if (pageView.width > 0) {
-                    if (event.x < pageView.width * 0.35f) onPagePrev() else onPageNext()
-                }
+                val threshold = UiStyle.dp(context, 60).toFloat()
+                val step = PageGesture.step(downX, downY, event.x, event.y, pageView.width, threshold)
+                if (step > 0) onPageNext() else onPagePrev()
                 return true
             }
         }

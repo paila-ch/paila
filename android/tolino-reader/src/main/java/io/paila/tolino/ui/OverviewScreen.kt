@@ -13,7 +13,7 @@ import android.widget.TextView
 import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
 import io.paila.tolino.core.StaleBanner
-import kotlin.math.abs
+import io.paila.tolino.core.PageGesture
 
 class OverviewScreen(
     context: Context,
@@ -28,6 +28,7 @@ class OverviewScreen(
     private var listPage = 0
     private var fontSizeSp: Int = Paginator.DEFAULT_FONT_SP
     private var downX = 0f
+    private var downY = 0f
 
     private val titleView: TextView
     private val listContainer: LinearLayout
@@ -148,20 +149,31 @@ class OverviewScreen(
         return false
     }
 
+    /** Takes over swipes that start on a headline, which would otherwise keep the touch for itself. */
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+            }
+            MotionEvent.ACTION_MOVE ->
+                return PageGesture.isSwipe(event.x - downX, event.y - downY, swipeThreshold())
+        }
+        return false
+    }
+
+    private fun swipeThreshold(): Float = UiStyle.dp(context, 60).toFloat()
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.x
+                downY = event.y
                 return true
             }
             MotionEvent.ACTION_UP -> {
-                val dx = event.x - downX
-                val swipeThreshold = UiStyle.dp(context, 60)
-                if (abs(dx) > swipeThreshold) {
-                    if (dx < 0) nextPage() else prevPage()
-                } else if (width > 0) {
-                    if (event.x < width * 0.35f) prevPage() else nextPage()
-                }
+                val step = PageGesture.step(downX, downY, event.x, event.y, width, swipeThreshold())
+                if (step > 0) nextPage() else prevPage()
                 return true
             }
         }

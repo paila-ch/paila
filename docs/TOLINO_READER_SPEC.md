@@ -343,6 +343,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
+- **Page gestures (article and overview):** swipe up or left is next, swipe down or right is previous; a tap on the left 35 % goes back, elsewhere forward.
 - **Device bar (every screen):** light − / + with an 11-step level, Wi-Fi strength, battery percentage. The light uses the system brightness (0–100 on the Tolino); without the `WRITE_SETTINGS` grant it only lasts while the app is open.
 - **Overview:** 2 to 5 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, large arrow buttons, tap zones and a progress bar, back button „Zurück" (to the start page).
 - **Reader**

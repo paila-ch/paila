@@ -151,4 +151,19 @@ class FlowAndAudioTest {
         assertEquals(0, FrontLight.valueFor(-1))
         assertEquals(100, FrontLight.valueFor(99))
     }
+
+    @Test
+    fun swipesInAllDirectionsAndTapZones() {
+        fun step(x0: Int, y0: Int, x1: Int, y1: Int) =
+            PageGesture.step(x0.toFloat(), y0.toFloat(), x1.toFloat(), y1.toFloat(), 1000, 100f)
+        // Start on either side: the swipe decides, not the tap zone.
+        for (x in listOf(50, 900)) {
+            assertEquals(1, step(x, 800, x + 40, 300))
+            assertEquals(-1, step(x, 300, x + 40, 800))
+        }
+        assertEquals(1, step(800, 500, 400, 550))
+        assertEquals(-1, step(400, 500, 800, 550))
+        assertEquals(-1, step(100, 500, 120, 520))
+        assertEquals(1, step(600, 500, 620, 480))
+    }
 }
