@@ -79,7 +79,7 @@ class SyncEngine(
                     if (staged.isSuccess) {
                         ok = true
                         editionUpdated = true
-                        message = "Neue Ausgabe geladen"
+                        message = "Verbunden, neue Zeitungen geladen"
                     } else {
                         ok = false
                         message = "Ausgabe ungültig (${staged.exceptionOrNull()?.javaClass?.simpleName ?: "Fehler"})"
@@ -88,21 +88,21 @@ class SyncEngine(
                 304 -> {
                     ok = true
                     notModified = true
-                    message = "Aktuell (304)"
+                    message = "Verbunden, Zeitungen sind aktuell"
                 }
                 404 -> {
                     ok = true
-                    message = "Noch keine Ausgabe auf Server"
+                    message = "Verbunden, noch keine Zeitungen"
                 }
                 401 -> {
-                    return SyncResult(false, false, false, null, "Nicht autorisiert (401)", now)
+                    return SyncResult(false, false, false, null, "Token falsch", now)
                 }
                 else -> {
                     message = "Serverfehler (${resp.status})"
                 }
             }
         } catch (_: IOException) {
-            return SyncResult(false, false, false, null, "Server nicht erreichbar", now)
+            return SyncResult(false, false, false, null, "Nicht erreichbar", now)
         } catch (_: Exception) {
             return SyncResult(false, false, false, null, "Synchronisation fehlgeschlagen", now)
         }

@@ -22,6 +22,7 @@ enum class ReadAloudState(val label: String) {
     READY("Vorlesen"),
     WAITING("Ton wird geladen"),
     UNAVAILABLE("Noch kein Ton"),
+    INACTIVE("Vorlesen nicht aktiv"),
     PLAYING("Stopp")
 }
 

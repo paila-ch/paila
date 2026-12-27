@@ -193,7 +193,7 @@ Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 - `200`: AAC (ADTS, mono) with `X-Paila-Offsets`, the start of each paragraph in ms.
 - `202`: not recorded yet. `404`: unknown article, or recording failed three times.
 
-`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. `TOLINO_AUDIO` decides what is recorded, by default nothing (every request then answers 404 and the button shows «Noch kein Ton»). With `all` it prepares the first 10 articles of each paper. It records while the tablet charges or has at least 50 % battery and 3.7 V (15 % and 3.4 V for an article opened on the reader), checked before every paragraph, pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
+`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. `TOLINO_AUDIO` decides what is recorded, by default nothing (every request then answers 404 and the button shows «Vorlesen nicht aktiv»). With `all` it prepares the first 10 articles of each paper. It records while the tablet charges or has at least 50 % battery and 3.7 V (15 % and 3.4 V for an article opened on the reader), checked before every paragraph, pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
 
 ### `POST /handoff/read-aloud`
 
@@ -352,7 +352,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
 - **Back key:** Reader → Overview → Home. Home consumes it.
 
-**Vorlesen:** plays the saved recording from the first paragraph visible on the page, through whatever output Android has active (speaker, wired, USB or Bluetooth headphones), and never on PAILA. While it plays the label is „Stopp" and the screen stays awake; leaving the article or the app stops it. Without a saved recording the button is gray: „Ton wird geladen" while PAILA prepares it, „Noch kein Ton" if there is none or PAILA cannot be reached. Bluetooth headphones are paired from the caregiver screen.
+**Vorlesen:** plays the saved recording from the first paragraph visible on the page, through whatever output Android has active (speaker, wired, USB or Bluetooth headphones), and never on PAILA. While it plays the label is „Stopp" and the screen stays awake; leaving the article or the app stops it. Without a saved recording the button is gray: „Ton wird geladen" while PAILA prepares it, „Vorlesen nicht aktiv" if PAILA has none (recordings off or failed), „Noch kein Ton" if PAILA cannot be reached. Bluetooth headphones are paired from the caregiver screen.
 
 **Saved audio:** `files/audio/<key>.aac` plus `.idx` (paragraph start times). The open article is fetched first, then the first 10 of each paper, at every sync and handoff poll. Recordings of articles no longer in the active or staged edition are deleted.
 

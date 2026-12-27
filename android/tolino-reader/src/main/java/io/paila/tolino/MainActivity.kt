@@ -82,6 +82,8 @@ class MainActivity : Activity() {
     private var screenBeforeDevice: ScreenKind = ScreenKind.HOME
     private var audioArticleId: String? = null
     private var audioUnavailableKey: String? = null
+    // PAILA answered that it has no recordings; kept across articles so the label does not flicker.
+    private var readAloudInactive = false
     private var hadInputSinceResume = false
     private var isResumed = false
     private var idleAtResumeMs = 0L
@@ -605,7 +607,9 @@ class MainActivity : Activity() {
             when {
                 player.isActive -> ReadAloudState.PLAYING
                 key != null && audioStore.has(key) -> ReadAloudState.READY
-                key == null || key == audioUnavailableKey -> ReadAloudState.UNAVAILABLE
+                key == null -> ReadAloudState.UNAVAILABLE
+                readAloudInactive -> ReadAloudState.INACTIVE
+                key == audioUnavailableKey -> ReadAloudState.UNAVAILABLE
                 else -> ReadAloudState.WAITING
             }
         )
@@ -623,8 +627,8 @@ class MainActivity : Activity() {
                 val fetched = audioSync.fetch(baseUrl, token, openKey, urgent = true)
                 mainHandler.post {
                     if (isDestroyed) return@post
-                    val gone = fetched == AudioFetch.MISSING || fetched == AudioFetch.UNREACHABLE
-                    audioUnavailableKey = if (gone) openKey else null
+                    if (fetched != AudioFetch.UNREACHABLE) readAloudInactive = fetched == AudioFetch.MISSING
+                    audioUnavailableKey = if (fetched == AudioFetch.UNREACHABLE) openKey else null
                     updateReadAloudState()
                 }
             }
