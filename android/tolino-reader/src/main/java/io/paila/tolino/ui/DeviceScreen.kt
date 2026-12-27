@@ -47,19 +47,19 @@ class DeviceScreen(
         )
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        addRow(wifiLabel, 20)
+        addRow(wifiLabel, 14)
         addRow(pailaLabel, 6)
 
-        addRow(button("WLAN wählen und anmelden", onOpenWifi), 20)
+        addRow(button("WLAN wählen und anmelden", onOpenWifi), 14)
         flightBtn = button("", onToggleFlightMode)
-        addRow(flightBtn, 12)
-        addRow(button("Bluetooth-Kopfhörer", onOpenBluetooth), 12)
-        addRow(button("Verbindung zu PAILA testen", onTestConnection), 12)
+        addRow(flightBtn, 8)
+        addRow(button("Bluetooth-Kopfhörer", onOpenBluetooth), 8)
+        addRow(button("Verbindung zu PAILA testen", onTestConnection), 8)
 
-        addRow(UiStyle.plainLabel(context, "Für Technikerinnen und Techniker", textSizeSp = 20f, bold = true), 32)
-        addRow(button("PAILA-Adresse, Token, Tasten", onOpenReaderSettings), 12)
-        addRow(button("ADB und Entwickleroptionen", onOpenDeveloper), 12)
-        addRow(button("Android-Einstellungen", onOpenAndroidSettings), 12)
+        addRow(UiStyle.plainLabel(context, "Für Technikerinnen und Techniker", textSizeSp = 20f, bold = true), 18)
+        addRow(button("PAILA-Adresse, Token, Tasten", onOpenReaderSettings), 8)
+        addRow(button("ADB und Entwickleroptionen", onOpenDeveloper), 8)
+        addRow(button("Android-Einstellungen", onOpenAndroidSettings), 8)
     }
 
     private fun button(label: String, onClick: () -> Unit): TextView =
