@@ -409,6 +409,8 @@ A 3 s press on the Wi-Fi symbol in the top line opens „Verbindung" from any sc
 - „Flugmodus": switches Wi-Fi and Bluetooth off and back on. Android does not let apps set its own flight mode, and the reader has no other radios.
 - For technicians: the settings above, ADB and developer options, Android settings
 
+**Getting back to the reader** (`ReturnButton.kt`): while another app is in front, a floating „Zurück zur Zeitung" button sits at the top right; it can be dragged up or down and keeps its place. If the device slept outside the reader, waking it opens the reader where it was left, except when the stock Tolino app was opened from the settings. As home app (section 12) the reader also opens after a restart and with the home button. The button needs `adb shell appops set io.paila.tolino SYSTEM_ALERT_WINDOW allow` once.
+
 Open the stock app with `getLaunchIntentForPackage("de.telekom.epub")`. If that is null, query its `HOME` activity and start it explicitly, since a stock launcher may not declare `LAUNCHER`.
 
 `ServerUrl` accepts `http` with a private IPv4 address or `.local` name, or any `https` host. It rejects user info, paths, queries and fragments.
@@ -482,5 +484,5 @@ Each step must leave `npm test` green, and from step 5 the Gradle command in sec
 2. Generate a token with `openssl rand -hex 32`. Set the port and token in `paila.env`, then **fully restart `run-brain.sh`**; restarting only its child process does not reload the file.
 3. Record the original launcher before changing it:
    `adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME`
-4. Install the APK, provision it, sync once, then run `adb shell cmd package set-home-activity io.paila.tolino/.MainActivity`.
+4. Install the APK, provision it, sync once, then run `adb shell cmd package set-home-activity io.paila.tolino/.MainActivity` and `adb shell appops set io.paila.tolino SYSTEM_ALERT_WINDOW allow`.
 5. Rollback: set the recorded launcher as home again, then uninstall `io.paila.tolino`. `de.telekom.epub` is never disabled or removed.

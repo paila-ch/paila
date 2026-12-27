@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+    <!-- «Zurück zur Zeitung» over other apps; granted once over ADB: appops set io.paila.tolino SYSTEM_ALERT_WINDOW allow -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- Light buttons; granted once over ADB: appops set io.paila.tolino WRITE_SETTINGS allow -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 

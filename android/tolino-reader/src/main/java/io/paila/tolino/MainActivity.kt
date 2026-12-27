@@ -12,6 +12,7 @@ import android.net.Network
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
@@ -73,6 +74,7 @@ class MainActivity : Activity() {
     private lateinit var caregiverScreen: CaregiverScreen
     private lateinit var deviceScreen: DeviceScreen
     private lateinit var radios: Radios
+    private lateinit var returnButton: ReturnButton
 
     private var navigator: ReadingNavigator? = null
     private var currentEdition: Edition? = null
@@ -86,6 +88,9 @@ class MainActivity : Activity() {
     private var readAloudInactive = false
     private var hadInputSinceResume = false
     private var isResumed = false
+    // Another app is in front, as opposed to the device merely sleeping.
+    private var isAway = false
+    private var stockTolinoOpened = false
     private var idleAtResumeMs = 0L
     private var retryIndex = 0
     private var pendingKeyUpCodes = HashSet<Int>()
@@ -229,6 +234,7 @@ class MainActivity : Activity() {
         )
 
         radios = Radios(this, prefs)
+        returnButton = ReturnButton(this, prefs) { returnToReader() }
         deviceScreen = DeviceScreen(
             context = this,
             onBack = { closeDeviceScreen() },
@@ -284,6 +290,28 @@ class MainActivity : Activity() {
         registerSystemListeners()
     }
 
+    override fun onStart() {
+        super.onStart()
+        isAway = false
+        stockTolinoOpened = false
+        returnButton.hide()
+    }
+
+    override fun onStop() {
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (!isFinishing && power?.isInteractive == true) {
+            isAway = true
+            returnButton.show()
+        }
+        super.onStop()
+    }
+
+    private fun returnToReader() {
+        applicationContext.startActivity(
+            Intent(applicationContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+    }
+
     override fun onResume() {
         super.onResume()
         isResumed = true
@@ -315,6 +343,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        returnButton.hide()
         unregisterSystemListeners()
         mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
@@ -725,6 +754,8 @@ class MainActivity : Activity() {
     }
 
     private fun openStockTolinoApp() {
+        // Opened on purpose, so waking up does not lead back to the newspaper.
+        stockTolinoOpened = true
         val launch = packageManager.getLaunchIntentForPackage(STOCK_TOLINO_PACKAGE)
         if (launch != null) {
             startActivity(launch)
@@ -760,14 +791,20 @@ class MainActivity : Activity() {
     private fun registerSystemListeners() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                    // Keeps the button off the sleep picture.
+                    returnButton.hide()
+                    return
+                }
                 if (intent.action == Intent.ACTION_SCREEN_ON) {
+                    if (isAway && stockTolinoOpened) returnButton.show() else if (isAway) returnToReader()
                     retryIndex = 0
                     triggerSync(force = false, fromRetry = false)
                 }
             }
         }
         screenOnReceiver = receiver
-        registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_ON))
+        registerReceiver(receiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply { addAction(Intent.ACTION_SCREEN_OFF) })
 
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
