@@ -40,6 +40,7 @@ class ReaderScreen(
     private val endOverviewBtn: TextView
     private val progressBar: ProgressBarView
     private val bottomBar: LinearLayout
+    private val overallProgress: OverallProgressView
     private val prevBtn: TextView
     private val nextBtn: TextView
     private val readAloudBtn: LinearLayout
@@ -161,6 +162,15 @@ class ReaderScreen(
                 setMargins(m, UiStyle.dp(context, 10), m, m)
             }
         )
+
+        overallProgress = OverallProgressView(context)
+        addView(
+            overallProgress,
+            LayoutParams(LayoutParams.MATCH_PARENT, UiStyle.dp(context, 10)).apply {
+                val m = UiStyle.dp(context, 12)
+                setMargins(m, 0, m, m)
+            }
+        )
         setReadAloudState(ReadAloudState.WAITING)
     }
 
@@ -171,12 +181,14 @@ class ReaderScreen(
         pageNumber: Int,
         totalPages: Int,
         tail: PageTail?,
-        canGoBack: Boolean
+        canGoBack: Boolean,
+        paperProgress: Float
     ) {
         endOverviewBtn.visibility = View.GONE
         progressBar.visibility = View.VISIBLE
         bottomBar.visibility = View.VISIBLE
         progressBar.setProgress(pageNumber, totalPages)
+        overallProgress.setFraction(paperProgress)
         prevBtn.alpha = if (canGoBack) 1f else 0.3f
         pageView.showPage(article, page, fontSizeSp, tail)
     }
@@ -185,6 +197,7 @@ class ReaderScreen(
         endOverviewBtn.visibility = View.VISIBLE
         progressBar.visibility = View.GONE
         bottomBar.visibility = View.GONE
+        overallProgress.setFraction(1f)
         pageView.showEndMessage(message)
     }
 

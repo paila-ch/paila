@@ -88,6 +88,30 @@ internal class ProgressBarView(context: Context) : View(context) {
     }
 }
 
+/** Slim bar for the position in the whole paper. */
+internal class OverallProgressView(context: Context) : View(context) {
+    private var fraction = 0f
+    private val stroke = UiStyle.dp(context, 2).toFloat()
+    private val line = Paint().apply {
+        color = Color.BLACK
+        style = Paint.Style.STROKE
+        strokeWidth = stroke
+    }
+    private val fill = Paint().apply { color = Color.BLACK }
+
+    fun setFraction(value: Float) {
+        contentDescription = "${Math.round(value * 100)} Prozent der Zeitung"
+        if (value == fraction) return
+        fraction = value
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.drawRect(0f, 0f, width * fraction, height.toFloat(), fill)
+        canvas.drawRect(stroke / 2, stroke / 2, width - stroke / 2, height - stroke / 2, line)
+    }
+}
+
 /** Eleven light levels as growing bars. */
 internal class LightLevelView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }

@@ -166,4 +166,16 @@ class FlowAndAudioTest {
         assertEquals(-1, step(100, 500, 120, 520))
         assertEquals(1, step(600, 500, 620, 480))
     }
+
+    @Test
+    fun overallProgressOnlyGrowsAndEndsFull() {
+        val nav = navigator(12, 25, 3, 14)
+        var last = 0f
+        while (!nav.isEndPage) {
+            assertTrue(nav.overallProgress > last)
+            last = nav.overallProgress
+            nav.next()
+        }
+        assertEquals(1f, nav.overallProgress, 0f)
+    }
 }

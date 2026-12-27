@@ -47,6 +47,15 @@ class ReadingNavigator(
     val totalPagesInArticle: Int
         get() = currentPagination()?.pages?.size ?: 0
 
+    /** How far through the whole paper the reader is, 0..1; pages count within their article's share. */
+    val overallProgress: Float
+        get() {
+            if (paper.articles.isEmpty()) return 0f
+            if (isEndPage) return 1f
+            val withinArticle = (pageIndex + 1f) / totalPagesInArticle.coerceAtLeast(1)
+            return ((articleIndex + withinArticle) / paper.articles.size).coerceIn(0f, 1f)
+        }
+
     fun currentPagination(): ArticlePagination? {
         val article = currentArticle ?: return null
         return getOrPaginate(articleIndex, article)

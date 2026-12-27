@@ -347,7 +347,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 - **Device bar (every screen):** light − / + with an 11-step level, Wi-Fi strength, battery percentage. The light uses the system brightness (0–100 on the Tolino); without the `WRITE_SETTINGS` grant it only lasts while the app is open.
 - **Overview:** 2 to 5 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, large arrow buttons, tap zones and a progress bar, back button „Zurück" (to the start page).
 - **Reader**
-  - Top bar: arrow and „Zurück" on the left (to the overview). Footer: progress bar, below it large ← and → buttons with „Vorlesen" between them (hidden on the end page).
+  - Top bar: arrow and „Zurück" on the left (to the overview). Footer: progress bar, below it large ← and → buttons with „Vorlesen" between them (hidden on the end page). At the very bottom a slim second bar shows the position in the whole paper.
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
 - **Back key:** Reader → Overview → Home. Home consumes it.
 

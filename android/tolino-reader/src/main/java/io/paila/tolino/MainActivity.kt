@@ -458,7 +458,8 @@ class MainActivity : Activity() {
             nav.pageIndex + 1,
             total,
             nav.currentTail(),
-            canGoBack = nav.articleIndex > 0 || nav.pageIndex > 0
+            canGoBack = nav.articleIndex > 0 || nav.pageIndex > 0,
+            paperProgress = nav.overallProgress
         )
         nav.warmNeighbours()
         if (article.id != audioArticleId) {
