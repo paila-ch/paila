@@ -384,6 +384,76 @@ export function extract20MinArticleText(html) {
   }
 }
 
+const VALID_PUBLISHED_DATE_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|(?:[A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC|CET|CEST|UT|[+-]\d{4}))$/;
+
+function isValidPublishedDate(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean || !VALID_PUBLISHED_DATE_RE.test(clean)) return false;
+  const isoPrefix = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]);
+    const m = Number(isoPrefix[2]);
+    const d = Number(isoPrefix[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      return false;
+    }
+  }
+  return Number.isFinite(Date.parse(clean));
+}
+
+function extractDerBundPublishedAt(raw) {
+  const ldMatches = raw.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  let fallbackDateModified = '';
+  for (const m of ldMatches) {
+    try {
+      const parsed = JSON.parse(m[1]);
+      const queue = Array.isArray(parsed) ? [...parsed] : [parsed];
+      const visited = new Set();
+      while (queue.length > 0) {
+        const item = queue.shift();
+        if (!item || typeof item !== 'object' || visited.has(item)) continue;
+        visited.add(item);
+        if (typeof item.datePublished === 'string') {
+          const candidate = item.datePublished.trim();
+          if (isValidPublishedDate(candidate)) return candidate;
+        }
+        if (!fallbackDateModified && typeof item.dateModified === 'string') {
+          const candidate = item.dateModified.trim();
+          if (isValidPublishedDate(candidate)) fallbackDateModified = candidate;
+        }
+        if (Array.isArray(item['@graph'])) {
+          queue.push(...item['@graph']);
+        }
+        if (item.mainEntity && typeof item.mainEntity === 'object') {
+          if (Array.isArray(item.mainEntity)) queue.push(...item.mainEntity);
+          else queue.push(item.mainEntity);
+        }
+      }
+    } catch {
+      // ignore invalid JSON-LD block
+    }
+  }
+  const metaPatterns = [
+    /<meta\b[^>]*property=["']article:published_time["'][^>]*content=["']([^"']+)["']/gi,
+    /<meta\b[^>]*content=["']([^"']+)["'][^>]*property=["']article:published_time["']/gi,
+  ];
+  for (const re of metaPatterns) {
+    for (const m of raw.matchAll(re)) {
+      const candidate = decodeXmlEntities(m[1]).trim();
+      if (isValidPublishedDate(candidate)) return candidate;
+    }
+  }
+  if (fallbackDateModified) return fallbackDateModified;
+  const articleMatch = raw.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
+  const timeScope = articleMatch ? articleMatch[1] : raw;
+  for (const m of timeScope.matchAll(/<time\b[^>]*datetime=["']([^"']+)["']/gi)) {
+    const candidate = decodeXmlEntities(m[1]).trim();
+    if (isValidPublishedDate(candidate)) return candidate;
+  }
+  return '';
+}
+
 /**
  * Extracts article text and paywall flag from a Der Bund HTML page.
  * Prefers unlocked `<p class="...lead|articleParagraph...">` elements (present for free and
@@ -392,6 +462,7 @@ export function extract20MinArticleText(html) {
 export function extractDerBundArticleText(html) {
   const raw = String(html || '');
   const paywalled = /"isAccessibleForFree"\s*:\s*(?:false|"False")/i.test(raw);
+  const publishedAt = extractDerBundPublishedAt(raw);
 
   const articleMatch = raw.match(/<article\b[^>]*>([\s\S]*?)<\/article>/i);
   const scope = articleMatch ? articleMatch[1] : raw;
@@ -412,7 +483,7 @@ export function extractDerBundArticleText(html) {
     }
   }
   if (bodyParagraphCount >= 1) {
-    return { text: cleanText(paragraphs.join('\n\n')), paywalled: false };
+    return { text: cleanText(paragraphs.join('\n\n')), paywalled: false, publishedAt };
   }
 
   const ldMatches = raw.matchAll(/<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
@@ -422,10 +493,10 @@ export function extractDerBundArticleText(html) {
       const items = Array.isArray(parsed) ? parsed : [parsed];
       for (const item of items) {
         if (typeof item?.articleBody === 'string' && item.articleBody.trim().length >= 40) {
-          return { text: cleanText(item.articleBody), paywalled };
+          return { text: cleanText(item.articleBody), paywalled, publishedAt };
         }
         if (typeof item?.description === 'string' && item.description.trim().length >= 30) {
-          return { text: cleanText(item.description), paywalled };
+          return { text: cleanText(item.description), paywalled, publishedAt };
         }
       }
     } catch {
@@ -433,9 +504,9 @@ export function extractDerBundArticleText(html) {
     }
   }
   if (paragraphs.length > 0) {
-    return { text: cleanText(paragraphs.join('\n\n')), paywalled };
+    return { text: cleanText(paragraphs.join('\n\n')), paywalled, publishedAt };
   }
-  return { text: '', paywalled };
+  return { text: '', paywalled, publishedAt };
 }
 
 function parseSetCookieHeaders(res) {
@@ -862,7 +933,7 @@ export class NewspaperStore {
 
   async fetchFeedItems(source, { limit = 10 } = {}) {
     const cleanSource = String(source || '').trim().toLowerCase();
-    const safeLimit = Math.max(1, Math.min(20, Math.floor(Number(limit) || 10)));
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 10)));
 
     if (cleanSource === '20min') {
       const res = await this.#fetchFn(DEFAULT_20MIN_RSS_URL, {

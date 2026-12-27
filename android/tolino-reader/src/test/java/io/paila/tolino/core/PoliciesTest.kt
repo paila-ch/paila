@@ -7,6 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 
 class PoliciesTest {
 
@@ -57,6 +58,17 @@ class PoliciesTest {
             "Zeitung vom 18. Dezember",
             StaleBanner.editionBanner(LocalDate.of(2026, 12, 18), LocalDate.of(2027, 1, 2))
         )
+    }
+
+    @Test
+    fun articleDateLabelFormatsIsoRfcAndDateOnly() {
+        val zurich = ZoneId.of("Europe/Zurich")
+        assertEquals("27.12. · 06:15", StaleBanner.articleDateLabel("2026-12-27T05:15:00.000Z", zurich))
+        assertEquals("27.12. · 09:30", StaleBanner.articleDateLabel("2026-12-27T09:30:00+01:00", zurich))
+        assertEquals("26.12. · 11:00", StaleBanner.articleDateLabel("Sat, 26 Dec 2026 10:00:00 GMT", zurich))
+        assertEquals("27.12.", StaleBanner.articleDateLabel("2026-12-27", zurich))
+        assertNull(StaleBanner.articleDateLabel("", zurich))
+        assertNull(StaleBanner.articleDateLabel("not-a-date", zurich))
     }
 
     @Test

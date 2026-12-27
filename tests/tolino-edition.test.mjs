@@ -183,24 +183,25 @@ test('NewspaperStore: homepage fallback persists rotated token, ignores deleted 
   }
 });
 
-test('TolinoEditionBuilder: filters, caps at 10, stable editionId, no rewrite, Zurich midnight date, carry forward', async () => {
+test('TolinoEditionBuilder: filters, caps at 50, sorts newest first, stable editionId, no rewrite, Zurich midnight date, carry forward', async () => {
   const dir = makeTmpDir();
   try {
     // 2026-12-26T23:30:00Z is 2026-12-27 in Europe/Zurich (CET = UTC+1)
     let nowMs = Date.parse('2026-12-26T23:30:00.000Z');
     assert.equal(formatLocalDate(nowMs, 'Europe/Zurich'), '2026-12-27');
 
-    const bundItems = Array.from({ length: 14 }, (_, i) => ({
+    const bundItems = Array.from({ length: 55 }, (_, i) => ({
       index: i + 1,
       source: 'derbund',
       title: `Bund Artikel ${i + 1}`,
       url: `https://www.derbund.ch/bund-${i + 1}?utm_source=rss#top`,
-      publishedAt: '2026-12-26T22:00:00Z',
+      // Increasing timestamps so later feed items are newer; sort must place newest first.
+      publishedAt: new Date(Date.parse('2026-12-26T00:00:00Z') + i * 60_000).toISOString(),
     }));
     const minItems = [
       { index: 1, source: '20min', title: 'Short Article', url: 'https://www.20min.ch/short' },
-      { index: 2, source: '20min', title: 'Good 1', url: 'https://www.20min.ch/good-1' },
-      { index: 3, source: '20min', title: 'Good 2', url: 'https://www.20min.ch/good-2' },
+      { index: 2, source: '20min', title: 'Good 1', url: 'https://www.20min.ch/good-1', publishedAt: 'Sat, 26 Dec 2026 08:00:00 GMT' },
+      { index: 3, source: '20min', title: 'Good 2', url: 'https://www.20min.ch/good-2', publishedAt: 'Sat, 26 Dec 2026 10:00:00 GMT' },
       { index: 4, source: '20min', title: 'Good 3', url: 'https://www.20min.ch/good-3' },
     ];
 
@@ -241,15 +242,27 @@ test('TolinoEditionBuilder: filters, caps at 10, stable editionId, no rewrite, Z
     const ed = builder.getEdition();
     assert.equal(ed.date, '2026-12-27');
     assert.equal(ed.papers[0].id, 'derbund');
-    assert.equal(ed.papers[0].articles.length, 10);
+    assert.equal(ed.papers[0].articles.length, 50);
     assert.equal(ed.papers[1].id, '20min');
     assert.equal(ed.papers[1].articles.length, 3);
 
-    // Article ID ignores query and fragment
+    // Newest 50 articles are kept across all eligible candidates (bund-55 down to bund-6),
+    // and article ID ignores query and fragment.
     assert.equal(
       ed.papers[0].articles[0].id,
-      computeArticleId('derbund', 'https://www.derbund.ch/bund-3')
+      computeArticleId('derbund', 'https://www.derbund.ch/bund-55')
     );
+    assert.equal(
+      ed.papers[0].articles[49].id,
+      computeArticleId('derbund', 'https://www.derbund.ch/bund-6')
+    );
+    // 20min sorted newest first with undated last, and RFC-2822 normalized to ISO-8601
+    assert.deepEqual(
+      ed.papers[1].articles.map((a) => a.title),
+      ['Good 2', 'Good 1', 'Good 3']
+    );
+    assert.equal(ed.papers[1].articles[0].publishedAt, '2026-12-26T10:00:00.000Z');
+    assert.equal(ed.papers[1].articles[2].publishedAt, '');
     // No URLs in edition JSON
     assert.equal(JSON.stringify(ed).includes('https://'), false);
 
@@ -388,6 +401,144 @@ test('config: invalid Tolino values disable without throwing and redact readerTo
     env: { ...baseEnv, TOLINO_LAN_PORT: '8782', TOLINO_READER_TOKEN: validToken, TOLINO_EDITION_TIME: '25:99' },
   });
   assert.equal(cfgTime.tolino.enabled, false);
+});
+
+test('extractDerBundArticleText extracts publishedAt from JSON-LD, nested structures, and validated fallbacks', async () => {
+  const dir = makeTmpDir();
+  try {
+    const pages = {
+      'ld-123456789012': `<html><script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-12-27T04:30:00+01:00"}</script><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'meta-123456789012': `<html><head><meta property="article:published_time" content="2026-12-27T05:15:00Z"></head><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'graph-123456789012': `<html><script type="application/ld+json">{"@graph":[{"@type":"WebPage","mainEntity":{"@type":"NewsArticle","datePublished":"2026-12-27T06:00:00+01:00"}}]}</script><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'badld-123456789012': `<html><script type="application/ld+json">{"@type":"NewsArticle","datePublished":"not-a-date"}</script><head><meta property="article:published_time" content="2026-12-27T07:15:00Z"></head><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'mod-123456789012': `<html><script type="application/ld+json">{"@type":"NewsArticle","dateModified":"2026-12-27T08:00:00Z"}</script><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'time-123456789012': `<html><aside><time datetime="2020-01-01T00:00:00Z">alt</time></aside><article><time datetime="invalid">bad</time><time datetime="2026-12-27T09:00:00Z">neu</time><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+      'invalid-123456789012': `<html><script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-02-31"}</script><head><meta property="article:published_time" content="1"></head><article><p class="Article_lead__a">${LONG_P1}</p><p class="Article_articleParagraph__b">${LONG_P2}</p></article></html>`,
+    };
+    const store = new NewspaperStore({
+      stateDir: dir,
+      fetchFn: async (url) => {
+        const key = new URL(String(url)).pathname.slice(1);
+        return {
+          ok: true,
+          status: 200,
+          headers: makeHeaders(),
+          async text() {
+            return pages[key] || '';
+          },
+        };
+      },
+    });
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/ld-123456789012')).publishedAt, '2026-12-27T04:30:00+01:00');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/meta-123456789012')).publishedAt, '2026-12-27T05:15:00Z');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/graph-123456789012')).publishedAt, '2026-12-27T06:00:00+01:00');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/badld-123456789012')).publishedAt, '2026-12-27T07:15:00Z');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/mod-123456789012')).publishedAt, '2026-12-27T08:00:00Z');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/time-123456789012')).publishedAt, '2026-12-27T09:00:00Z');
+    assert.equal((await store.fetchArticleText('https://www.derbund.ch/invalid-123456789012')).publishedAt, '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TolinoEditionBuilder: date-only preserved, invalid publishedAt dropped/falls back, concurrent selection deterministic', async () => {
+  const dir = makeTmpDir();
+  try {
+    const items = Array.from({ length: 54 }, (_, i) => ({
+      title: `Item ${i + 1}`,
+      url: `https://www.20min.ch/item-${i + 1}`,
+      publishedAt: i < 50 ? '2026-12-26T10:00:00Z' : '2026-12-26T12:00:00Z',
+    }));
+    items[50].publishedAt = '2026-12-27';
+    items[51].publishedAt = 'not-a-date';
+    items[52].publishedAt = '2026-02-31';
+
+    const builder = new TolinoEditionBuilder({
+      stateDir: dir,
+      now: () => Date.parse('2026-12-27T07:00:00Z'),
+      newspaperStore: {
+        async fetchFeedItems(source) {
+          return source === '20min' ? items : [];
+        },
+        async fetchArticleText(url) {
+          const isOld = /item-(?:[1-9]|[1-4]\d|50)$/.test(url);
+          await new Promise((r) => setTimeout(r, isOld ? 1 : 20));
+          if (url.endsWith('item-52')) {
+            return { paywalled: false, text: `${LONG_P1}\n\n${LONG_P2}`, publishedAt: '2026-12-27T06:00:00Z' };
+          }
+          return { paywalled: false, text: `${LONG_P1}\n\n${LONG_P2}` };
+        },
+      },
+    });
+    const res = await builder.build({ reason: 'test' });
+    assert.equal(res.ok, true);
+    const arts = builder.getEdition().papers[1].articles;
+    assert.equal(arts.length, 50);
+    // item-52 fetched valid fallback (06:00Z), item-51 date-only preserved (00:00Z), item-54 (12:00Z on Dec 26)
+    assert.equal(arts[0].title, 'Item 52');
+    assert.equal(arts[0].publishedAt, '2026-12-27T06:00:00.000Z');
+    assert.equal(arts[1].title, 'Item 51');
+    assert.equal(arts[1].publishedAt, '2026-12-27');
+    assert.equal(arts[2].title, 'Item 54');
+    // item-53 had invalid date (dropped), so it sorts after all valid-dated items
+    assert.equal(arts.some((a) => a.title === 'Item 53'), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TolinoEditionBuilder: a slow Der Bund cannot use up the build time of 20 Minuten', async () => {
+  const dir = makeTmpDir();
+  try {
+    let nowMs = Date.parse('2026-12-27T07:00:00Z');
+    const builder = new TolinoEditionBuilder({
+      stateDir: dir,
+      now: () => nowMs,
+      newspaperStore: {
+        async fetchFeedItems(source) {
+          return Array.from({ length: source === 'derbund' ? 80 : 5 }, (_, i) => ({
+            title: `${source} ${i + 1}`,
+            url: `https://www.${source}.ch/a-${i + 1}`,
+          }));
+        },
+        async fetchArticleText(url) {
+          if (url.includes('derbund')) nowMs += 10_000;
+          return { paywalled: false, text: `${LONG_P1}\n\n${LONG_P2}` };
+        },
+      },
+    });
+    const res = await builder.build({ reason: 'test' });
+    assert.equal(res.incomplete, false);
+    assert.deepEqual(builder.getEdition().papers.map((p) => p.articles.length), [30, 5]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('NewspaperStore: fetchFeedItems caps at 100 while refreshNewsSources stays capped at 20', async () => {
+  const dir = makeTmpDir();
+  try {
+    const manyItems = Array.from({ length: 120 }, (_, i) => ({
+      title: `Story ${i + 1}`,
+      url: `https://www.20min.ch/story/s-${i + 1}`,
+    }));
+    const store = new NewspaperStore({
+      stateDir: dir,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        headers: makeHeaders(),
+        async text() {
+          return makeRss(manyItems);
+        },
+      }),
+    });
+    assert.equal((await store.fetchFeedItems('20min', { limit: 150 })).length, 100);
+    const refreshed = await store.refreshNewsSources({ sources: ['20min'], limit: 150 });
+    assert.equal(refreshed['20min'].count, 20);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('makeRss & make20MinHtml smoke check for feed parsing', async () => {

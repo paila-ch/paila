@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
+import io.paila.tolino.core.StaleBanner
 import kotlin.math.abs
 
 class OverviewScreen(
@@ -184,7 +185,36 @@ class OverviewScreen(
         } else {
             for (i in start until end) {
                 val article = p.articles[i]
-                val row = TextView(context).apply {
+                val dateLabel = StaleBanner.articleDateLabel(article.publishedAt)
+                val row = LinearLayout(context).apply {
+                    orientation = VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = UiStyle.borderedBox(context)
+                    minimumHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
+                    val padH = UiStyle.dp(context, 14)
+                    val padV = UiStyle.dp(context, if (itemsPerPage >= 6) 6 else 8)
+                    setPadding(padH, padV, padH, padV)
+                    setOnClickListener { onArticleSelected(i) }
+                }
+                if (dateLabel != null) {
+                    val dateSp = (headlineSp * 0.65f).coerceIn(15f, 24f)
+                    val dateView = TextView(context).apply {
+                        text = dateLabel
+                        setTextColor(Color.DKGRAY)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, dateSp)
+                        setTypeface(Typeface.DEFAULT, Typeface.NORMAL)
+                        includeFontPadding = false
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    row.addView(
+                        dateView,
+                        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = UiStyle.dp(context, 2)
+                        }
+                    )
+                }
+                val headlineView = TextView(context).apply {
                     text = "${i + 1}. ${article.title}"
                     setTextColor(Color.BLACK)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, headlineSp)
@@ -192,15 +222,10 @@ class OverviewScreen(
                     setLineSpacing(0f, 1.05f)
                     includeFontPadding = false
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    background = UiStyle.borderedBox(context)
-                    minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-                    val padH = UiStyle.dp(context, 14)
-                    val padV = UiStyle.dp(context, if (itemsPerPage >= 6) 8 else 10)
-                    setPadding(padH, padV, padH, padV)
-                    maxLines = if (itemsPerPage >= 6) 2 else 3
+                    maxLines = if (itemsPerPage >= 6 || (itemsPerPage == 5 && dateLabel != null)) 2 else 3
                     ellipsize = TextUtils.TruncateAt.END
-                    setOnClickListener { onArticleSelected(i) }
                 }
+                row.addView(headlineView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
                 val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
                     if (i > start) topMargin = UiStyle.dp(context, 10)
                 }

@@ -10,8 +10,8 @@ export const PAPER_DEFS = Object.freeze([
   Object.freeze({ id: '20min', label: '20 Minuten', concurrency: 2 }),
 ]);
 
-const MAX_CANDIDATES = 20;
-const MAX_ARTICLES_PER_PAPER = 10;
+const MAX_CANDIDATES = 80;
+const MAX_ARTICLES_PER_PAPER = 50;
 const MIN_PARAGRAPHS = 2;
 const MIN_ARTICLE_CHARS = 400;
 const MAX_TITLE_CHARS = 200;
@@ -135,6 +135,33 @@ export function normalizeParagraphs(rawText, title = '') {
     }
   }
   return paragraphs;
+}
+
+const VALID_PUBLISHED_DATE_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|(?:[A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC|CET|CEST|UT|[+-]\d{4}))$/;
+
+function normalizePublishedAt(raw) {
+  const clean = stripControlAndBidi(raw || '');
+  if (!clean || !VALID_PUBLISHED_DATE_RE.test(clean)) {
+    return { publishedAt: '', publishedMs: null };
+  }
+  const isoPrefix = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoPrefix) {
+    const y = Number(isoPrefix[1]);
+    const m = Number(isoPrefix[2]);
+    const d = Number(isoPrefix[3]);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) {
+      return { publishedAt: '', publishedMs: null };
+    }
+  }
+  const parsed = Date.parse(clean);
+  if (!Number.isFinite(parsed)) {
+    return { publishedAt: '', publishedMs: null };
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return { publishedAt: clean, publishedMs: parsed };
+  }
+  return { publishedAt: new Date(parsed).toISOString(), publishedMs: parsed };
 }
 
 function capArticleParagraphs(paragraphs, maxChars = MAX_ARTICLE_CHARS) {
@@ -321,18 +348,27 @@ export class TolinoEditionBuilder {
       return { paper: { id: def.id, label: def.label, date: today, articles: [] }, stat, incomplete: true };
     }
 
+    const uniqueCandidates = [];
+    const seenCandidateIds = new Set();
+    for (const [order, item] of candidates.entries()) {
+      if (uniqueCandidates.length >= MAX_CANDIDATES) break;
+      let articleId = '';
+      try {
+        articleId = computeArticleId(def.id, item?.url);
+      } catch {
+        stat.failed += 1;
+        continue;
+      }
+      if (seenCandidateIds.has(articleId)) continue;
+      seenCandidateIds.add(articleId);
+      uniqueCandidates.push({ item, order, articleId });
+    }
+
     const accepted = [];
     let nextIdx = 0;
 
-    const processCandidate = async (item, order) => {
-      if (accepted.length >= MAX_ARTICLES_PER_PAPER || this.#now() >= deadlineMs) return;
-      let articleId = '';
-      try {
-        articleId = computeArticleId(def.id, item.url);
-      } catch {
-        stat.failed += 1;
-        return;
-      }
+    const processCandidate = async ({ item, order, articleId }) => {
+      if (this.#now() >= deadlineMs) return;
       let fetched;
       try {
         fetched = await this.#newspaperStore.fetchArticleText(item.url);
@@ -356,30 +392,33 @@ export class TolinoEditionBuilder {
         return;
       }
       const paragraphs = capArticleParagraphs(normalized, MAX_ARTICLE_CHARS);
-      if (accepted.length < MAX_ARTICLES_PER_PAPER) {
-        accepted.push({
-          order,
-          article: {
-            id: articleId,
-            title,
-            publishedAt: stripControlAndBidi(item.publishedAt || ''),
-            paragraphs,
-          },
-        });
-      }
+      const itemPub = normalizePublishedAt(item.publishedAt);
+      const { publishedAt, publishedMs } = itemPub.publishedMs !== null
+        ? itemPub
+        : normalizePublishedAt(fetched?.publishedAt);
+      accepted.push({
+        order,
+        publishedMs,
+        article: {
+          id: articleId,
+          title,
+          publishedAt,
+          paragraphs,
+        },
+      });
     };
 
     if (def.concurrency <= 1) {
-      for (const [order, item] of candidates.entries()) {
-        if (accepted.length >= MAX_ARTICLES_PER_PAPER || this.#now() >= deadlineMs) break;
-        await processCandidate(item, order);
+      for (const candidate of uniqueCandidates) {
+        if (this.#now() >= deadlineMs) break;
+        await processCandidate(candidate);
       }
     } else {
       const worker = async () => {
-        while (accepted.length < MAX_ARTICLES_PER_PAPER && this.#now() < deadlineMs) {
+        while (this.#now() < deadlineMs) {
           const idx = nextIdx++;
-          if (idx >= candidates.length) break;
-          await processCandidate(candidates[idx], idx);
+          if (idx >= uniqueCandidates.length) break;
+          await processCandidate(uniqueCandidates[idx]);
         }
       };
       const workers = [];
@@ -387,17 +426,18 @@ export class TolinoEditionBuilder {
       await Promise.all(workers);
     }
 
-    // Restore feed order (parallel fetches finish in any order, which would change the
-    // editionId of identical content), then deduplicate by article ID.
-    accepted.sort((a, b) => a.order - b.order);
-    const seenIds = new Set();
-    const unique = [];
-    for (const { article: art } of accepted) {
-      if (seenIds.has(art.id)) continue;
-      seenIds.add(art.id);
-      unique.push(art);
-      if (unique.length >= MAX_ARTICLES_PER_PAPER) break;
-    }
+    // Sort newest publication timestamp first; undated articles follow in feed order.
+    accepted.sort((a, b) => {
+      const aHas = Number.isFinite(a.publishedMs);
+      const bHas = Number.isFinite(b.publishedMs);
+      if (aHas && bHas && a.publishedMs !== b.publishedMs) {
+        return b.publishedMs - a.publishedMs;
+      }
+      if (aHas !== bHas) return aHas ? -1 : 1;
+      if (a.order !== b.order) return a.order - b.order;
+      return a.article.id < b.article.id ? -1 : a.article.id > b.article.id ? 1 : 0;
+    });
+    const unique = accepted.slice(0, MAX_ARTICLES_PER_PAPER).map(({ article }) => article);
 
     stat.usable = unique.length;
     if (unique.length < MIN_USABLE_FOR_PUBLISH && prevPaper && prevPaper.articles.length > 0) {
@@ -430,8 +470,11 @@ export class TolinoEditionBuilder {
     const stats = [];
     let anyIncomplete = false;
 
-    for (const def of PAPER_DEFS) {
-      const result = await this.#fetchPaper(def, today, deadlineMs);
+    for (const [i, def] of PAPER_DEFS.entries()) {
+      // Split the remaining time so a slow first paper cannot starve the following ones.
+      const nowMs = this.#now();
+      const paperDeadlineMs = nowMs + (deadlineMs - nowMs) / (PAPER_DEFS.length - i);
+      const result = await this.#fetchPaper(def, today, paperDeadlineMs);
       papers.push(result.paper);
       stats.push(result.stat);
       if (result.incomplete || result.paper.date !== today) {

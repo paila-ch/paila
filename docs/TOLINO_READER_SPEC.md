@@ -133,10 +133,11 @@ class TolinoEditionBuilder {
 ```
 
 For each paper:
-1. Load up to 20 candidates with `fetchFeedItems`.
+1. Load up to 80 candidates with `fetchFeedItems` (which caps at 100; `refreshNewsSources` stays capped at 20) and drop duplicate article IDs.
 2. Fetch text with `fetchArticleText`. Der Bund runs sequentially; 20 Minuten runs with concurrency 2.
 3. Drop an article if the fetch failed, `paywalled === true`, it has fewer than 2 paragraphs, or it has fewer than 400 characters in total.
-4. Stop at 10 accepted articles. The target is 8–10; publish fewer if that is all there is.
+4. Check all candidates, sort newest `publishedAt` first (undated articles last, in feed order) and keep the first 50.
+   - `publishedAt` comes from the feed, else from the article page. It is stored as ISO 8601 UTC, as `YYYY-MM-DD` if only a date is known, or as `""` if missing or invalid.
 5. Normalize paragraphs:
    - Split on blank lines, strip control and bidi characters, collapse whitespace.
    - Remove a first paragraph identical to the title.
@@ -148,7 +149,7 @@ Publishing:
 - No paper has content: keep the existing files and report failure.
 - Same `editionId`: write nothing.
 - Otherwise copy current to `tolino-edition.prev.json`, then atomically replace `tolino-edition.json` (both 0600). Then call `onPublished(edition)`.
-- Overall build deadline: 10 minutes. On expiry, publish what qualifies under the rules above.
+- Overall build deadline: 10 minutes, with the remaining time split evenly over the papers still to load. On expiry, publish what qualifies under the rules above.
 
 ### 4.3 Scheduler
 
@@ -330,7 +331,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
-- **Overview:** 3 to 6 headlines per page depending on the font size, buttons and tap zones page the list, „← Startseite".
+- **Overview:** 3 to 6 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, buttons and tap zones page the list, „← Startseite".
 - **Reader**
   - Top bar: „← Übersicht" on the left. Footer: „Seite X von Y", with a full-width „Vorlesen" button below it (hidden on the end page).
   - Draw the speaker icon as a vector, because emoji rendering on this device is unknown.
