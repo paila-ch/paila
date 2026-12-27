@@ -89,6 +89,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     readerToken: '',
     editionTime: '06:15',
     timezone: 'Europe/Zurich',
+    audio: 'off',
     configError: '',
   }),
 });
@@ -197,11 +198,15 @@ function isValidTimeZone(tz) {
   }
 }
 
+// off: no recordings; open: only articles opened on the reader; all: also the first ones ahead.
+const TOLINO_AUDIO_MODES = ['off', 'open', 'all'];
+
 function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
   const rawPort = env.TOLINO_LAN_PORT ?? fileCfg.tolino?.port;
   const rawToken = env.TOLINO_READER_TOKEN ?? fileCfg.tolino?.readerToken;
   const rawEditionTime = env.TOLINO_EDITION_TIME ?? fileCfg.tolino?.editionTime;
   const rawTimezone = env.TOLINO_TIMEZONE ?? fileCfg.tolino?.timezone;
+  const audio = String(env.TOLINO_AUDIO ?? fileCfg.tolino?.audio ?? '').trim().toLowerCase() || DEFAULT_CONFIG.tolino.audio;
 
   const portStr = rawPort === undefined || rawPort === null ? '' : String(rawPort).trim();
   const readerToken = rawToken === undefined || rawToken === null ? '' : String(rawToken).trim();
@@ -219,6 +224,7 @@ function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
     readerToken: '',
     editionTime: DEFAULT_CONFIG.tolino.editionTime,
     timezone: DEFAULT_CONFIG.tolino.timezone,
+    audio: DEFAULT_CONFIG.tolino.audio,
     configError: '',
   };
 
@@ -275,6 +281,13 @@ function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
     };
   }
 
+  if (!TOLINO_AUDIO_MODES.includes(audio)) {
+    return {
+      ...base,
+      configError: `TOLINO_AUDIO must be one of ${TOLINO_AUDIO_MODES.join(', ')}`,
+    };
+  }
+
   return {
     enabled: true,
     host: '0.0.0.0',
@@ -282,6 +295,7 @@ function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
     readerToken,
     editionTime: editionTimeStr,
     timezone: timezoneStr,
+    audio,
     configError: '',
   };
 }

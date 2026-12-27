@@ -401,6 +401,14 @@ test('config: invalid Tolino values disable without throwing and redact readerTo
     env: { ...baseEnv, TOLINO_LAN_PORT: '8782', TOLINO_READER_TOKEN: validToken, TOLINO_EDITION_TIME: '25:99' },
   });
   assert.equal(cfgTime.tolino.enabled, false);
+
+  // Recordings are off unless asked for
+  const withAudio = (extra) =>
+    loadConfig({ env: { ...baseEnv, TOLINO_LAN_PORT: '8782', TOLINO_READER_TOKEN: validToken, ...extra } }).tolino;
+  assert.equal(withAudio({}).audio, 'off');
+  assert.equal(withAudio({ TOLINO_AUDIO: 'Open' }).audio, 'open');
+  assert.equal(withAudio({ TOLINO_AUDIO: 'all' }).audio, 'all');
+  assert.equal(withAudio({ TOLINO_AUDIO: 'yes' }).enabled, false);
 });
 
 test('extractDerBundArticleText extracts publishedAt from JSON-LD, nested structures, and validated fallbacks', async () => {

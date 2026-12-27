@@ -46,9 +46,10 @@ Based on a read of the Brain and Android sources. Nothing was built, run or test
 | `TOLINO_READER_TOKEN` | unset | At least 32 characters, must differ from `PAILA_BRIDGE_TOKEN` |
 | `TOLINO_EDITION_TIME` | `06:15` | `HH:MM`, 24 h |
 | `TOLINO_TIMEZONE` | `Europe/Zurich` | Valid IANA zone |
+| `TOLINO_AUDIO` | `off` | `off`: no recordings, earlier ones are deleted; `open`: only articles opened on the reader; `all`: also the first 10 of each paper ahead |
 
 ```js
-cfg.tolino = { enabled, host: '0.0.0.0', port, readerToken, editionTime, timezone, configError }
+cfg.tolino = { enabled, host: '0.0.0.0', port, readerToken, editionTime, timezone, audio, configError }
 ```
 
 - `enabled` is true only when both port and token are valid.
@@ -192,7 +193,7 @@ Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 - `200`: AAC (ADTS, mono) with `X-Paila-Offsets`, the start of each paragraph in ms.
 - `202`: not recorded yet. `404`: unknown article, or recording failed three times.
 
-`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. It prepares the first 10 articles of each paper while the tablet charges or has at least 50 % battery and 3.7 V (15 % and 3.4 V for an article opened on the reader), checked before every paragraph, pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
+`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. `TOLINO_AUDIO` decides what is recorded, by default nothing (every request then answers 404 and the button shows «Noch kein Ton»). With `all` it prepares the first 10 articles of each paper. It records while the tablet charges or has at least 50 % battery and 3.7 V (15 % and 3.4 V for an article opened on the reader), checked before every paragraph, pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
 
 ### `POST /handoff/read-aloud`
 

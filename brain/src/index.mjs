@@ -915,6 +915,7 @@ export function createBrainRuntime(
     : null;
   tolinoAudio = tolinoEnabled
     ? new TolinoAudio({
+        mode: cfg.tolino.audio,
         stateDir: cfg.stateDir,
         editionBuilder: tolinoEditionBuilder,
         // Recording a paragraph takes far longer than ordinary bridge calls.

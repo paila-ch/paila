@@ -39,10 +39,11 @@ export function adtsDurationMs(buf) {
 
 /**
  * Prepares article recordings for the Tolino. PAILA's voice engine writes them to files; nothing is
- * played here. The first articles of each paper are prepared ahead while the battery allows it, and
- * an article opened on the reader moves to the front.
+ * played here. Mode 'open' records articles opened on the reader, 'all' also prepares the first
+ * articles of each paper ahead, and 'off' (the default) records nothing and removes old recordings.
  */
 export class TolinoAudio {
+  #mode;
   #dir;
   #editionBuilder;
   #bridgeClient;
@@ -56,7 +57,8 @@ export class TolinoAudio {
   // Paragraphs already recorded for unfinished articles, so an interruption costs nothing.
   #partial = new Map();
 
-  constructor({ stateDir, editionBuilder, bridgeClient, isBusy = () => false, retryMs = RETRY_MS }) {
+  constructor({ mode = 'off', stateDir, editionBuilder, bridgeClient, isBusy = () => false, retryMs = RETRY_MS }) {
+    this.#mode = mode;
     this.#dir = path.join(stateDir, 'tolino-audio');
     this.#editionBuilder = editionBuilder;
     this.#bridgeClient = bridgeClient;
@@ -65,6 +67,10 @@ export class TolinoAudio {
   }
 
   start() {
+    if (this.#mode === 'off') {
+      fs.rmSync(this.#dir, { recursive: true, force: true });
+      return;
+    }
     this.#running = true;
     this.refresh();
   }
@@ -83,6 +89,7 @@ export class TolinoAudio {
 
   /** @returns {{status: 'ready', path: string, offsets: number[]} | {status: 'pending'|'missing'}} */
   request(key, { urgent = false } = {}) {
+    if (this.#mode === 'off') return { status: 'missing' };
     const ready = this.#read(key);
     if (ready) return { status: 'ready', ...ready };
     if (!this.#articles().has(key) || (this.#failures.get(key) || 0) >= MAX_FAILURES) return { status: 'missing' };
@@ -90,7 +97,7 @@ export class TolinoAudio {
       this.#urgentKey = key;
       this.#wake(0);
     }
-    return { status: 'pending' };
+    return { status: this.#mode === 'all' || this.#urgentKey === key ? 'pending' : 'missing' };
   }
 
   /** Resolves when the current preparation round is over. */
@@ -157,6 +164,7 @@ export class TolinoAudio {
       return { key: this.#urgentKey, urgent: true };
     }
     this.#urgentKey = '';
+    if (this.#mode !== 'all') return null;
     for (const paper of this.#editionBuilder.getEdition()?.papers || []) {
       for (const article of (paper.articles || []).slice(0, ARTICLES_PER_PAPER)) {
         const key = audioKey(article);

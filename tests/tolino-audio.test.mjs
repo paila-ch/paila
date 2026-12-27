@@ -23,12 +23,13 @@ const article = (n) => ({
   paragraphs: [`Absatz eins ${n}.`, `Absatz zwei ${n}.`],
 });
 
-function setup({ count = 2, battery = { batteryPct: 80, charging: false }, synth } = {}) {
+function setup({ mode = 'all', count = 2, battery = { batteryPct: 80, charging: false }, synth } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-tolino-audio-'));
   const state = { edition: { papers: [{ id: 'derbund', articles: Array.from({ length: count }, (_, i) => article(i + 1)) }] } };
   const spoken = [];
   const tools = new Set();
   const audio = new TolinoAudio({
+    mode,
     stateDir: dir,
     retryMs: 5,
     editionBuilder: { getEdition: () => state.edition, getPreviousEdition: () => null },
@@ -70,6 +71,37 @@ test('audio key matches the reader app', () => {
     paragraphs: ['Erster Absatz.', 'Zweiter Absatz.'],
   });
   assert.equal(key, 'derbund-9c1e44a07b2d-20cec4bdacdf');
+});
+
+test('off records nothing and removes earlier recordings', async () => {
+  const ctx = setup({ mode: 'off' });
+  const old = path.join(ctx.dir, 'tolino-audio');
+  fs.mkdirSync(old);
+  fs.writeFileSync(path.join(old, `${audioKey(article(1))}.aac`), 'x');
+  try {
+    ctx.audio.start();
+    assert.equal(ctx.audio.request(audioKey(article(1)), { urgent: true }).status, 'missing');
+    ctx.audio.refresh();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(ctx.tools.size, 0);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('open records only the article opened on the reader', async () => {
+  const ctx = setup({ mode: 'open' });
+  try {
+    ctx.audio.start();
+    assert.equal(ctx.audio.request(audioKey(article(1))).status, 'missing');
+    assert.equal(ctx.audio.request(audioKey(article(2)), { urgent: true }).status, 'pending');
+    await until(() => ctx.audio.request(audioKey(article(2))).status === 'ready');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.deepEqual(ctx.spoken, ['Titel 2', 'Absatz eins 2.', 'Absatz zwei 2.']);
+  } finally {
+    ctx.cleanup();
+  }
 });
 
 test('ADTS duration counts frames and rejects damaged data', () => {
