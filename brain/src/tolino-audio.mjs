@@ -9,6 +9,9 @@ const RETRY_MS = 60_000;
 const BATTERY_RECHECK_MS = 10 * 60_000;
 const MIN_BATTERY_PCT = 50;
 const MIN_BATTERY_PCT_URGENT = 15;
+// A worn battery can report plenty of charge while its voltage collapses under load.
+const MIN_BATTERY_MV = 3700;
+const MIN_BATTERY_MV_URGENT = 3400;
 const ADTS_RATES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000];
 
 /** Same key as AudioKey.of() in the reader app: article id plus a hash of the exact text. */
@@ -166,9 +169,9 @@ export class TolinoAudio {
       const next = this.#nextKey();
       if (!next) return null;
       if (this.#isBusy()) return this.#retryMs;
-      if (!(await this.#batteryAllows(next.urgent))) return BATTERY_RECHECK_MS;
       const outcome = await this.#record(next.key, this.#articles().get(next.key), next.urgent);
       if (outcome === 'retry') return this.#retryMs;
+      if (outcome === 'battery') return BATTERY_RECHECK_MS;
     }
   }
 
@@ -176,10 +179,12 @@ export class TolinoAudio {
     const res = await this.#bridgeClient.callTool('phone.device_status', {}, { source: 'trusted' });
     const pct = res?.data?.batteryPct;
     if (res?.data?.charging) return true;
+    const mv = res?.data?.batteryVoltageMv;
+    if (Number.isFinite(mv) && mv < (urgent ? MIN_BATTERY_MV_URGENT : MIN_BATTERY_MV)) return false;
     return Number.isFinite(pct) && pct >= (urgent ? MIN_BATTERY_PCT_URGENT : MIN_BATTERY_PCT);
   }
 
-  /** @returns {Promise<'done'|'failed'|'retry'>} */
+  /** @returns {Promise<'done'|'failed'|'retry'|'battery'>} */
   async #record(key, article, urgent) {
     const parts = [];
     const offsets = [];
@@ -190,6 +195,7 @@ export class TolinoAudio {
       // Another article was just opened: this one starts over later.
       if (!urgent && this.#urgentKey) return 'done';
       if (!this.#running || this.#isBusy()) return 'retry';
+      if (!(await this.#batteryAllows(urgent))) return 'battery';
       if (i > 0) offsets.push(Math.round(ms));
       let res;
       try {

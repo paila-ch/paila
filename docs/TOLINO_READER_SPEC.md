@@ -192,7 +192,7 @@ Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 - `200`: AAC (ADTS, mono) with `X-Paila-Offsets`, the start of each paragraph in ms.
 - `202`: not recorded yet. `404`: unknown article, or recording failed three times.
 
-`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. It prepares the first 10 articles of each paper while the tablet charges or has at least 50 % battery (15 % for an article opened on the reader), pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
+`brain/src/tolino-audio.mjs` records with the bridge tool `phone.audio_synthesize`, which writes to a file and plays nothing. It prepares the first 10 articles of each paper while the tablet charges or has at least 50 % battery and 3.7 V (15 % and 3.4 V for an article opened on the reader), checked before every paragraph, pauses while PAILA is busy or speaking, and keeps files in `<stateDir>/tolino-audio/` (mode `0600`) for the current and previous edition only.
 
 ### `POST /handoff/read-aloud`
 

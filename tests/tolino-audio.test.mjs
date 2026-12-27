@@ -115,6 +115,28 @@ test('low battery prepares only the article opened on the reader', async () => {
   }
 });
 
+test('stops recording when the voltage collapses under load, whatever the percentage says', async () => {
+  const battery = { batteryPct: 70, charging: false, batteryVoltageMv: 3900 };
+  const ctx = setup({
+    battery,
+    synth() {
+      battery.batteryVoltageMv = 3480;
+      return { ok: true, data: { ok: true, sampleRate: 16000, audioBase64: frame().toString('base64') } };
+    },
+  });
+  try {
+    ctx.audio.start();
+    await until(() => ctx.spoken.length > 0);
+    await ctx.audio.idle();
+    assert.equal(ctx.spoken.length, 1);
+    battery.charging = true;
+    ctx.audio.refresh();
+    await until(() => ctx.audio.request(audioKey(article(2))).status === 'ready');
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('busy voice is retried, repeated failures give up without blocking other articles', async () => {
   let busy = 2;
   const ctx = setup({
