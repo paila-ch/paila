@@ -137,6 +137,32 @@ test('stops recording when the voltage collapses under load, whatever the percen
   }
 });
 
+test('interruptions and opening the article being recorded never repeat a paragraph', async () => {
+  let ctx;
+  let calls = 0;
+  ctx = setup({
+    count: 3,
+    synth() {
+      calls += 1;
+      // The article under way is opened, then a different one, then PAILA speaks.
+      if (calls === 1) ctx.audio.request(audioKey(article(1)), { urgent: true });
+      if (calls === 2) ctx.audio.request(audioKey(article(3)), { urgent: true });
+      if (calls === 4) return { ok: false, data: { ok: false, error: 'busy' } };
+      return { ok: true, data: { ok: true, sampleRate: 16000, audioBase64: frame().toString('base64') } };
+    },
+  });
+  try {
+    ctx.audio.start();
+    await until(() => [1, 2, 3].every((n) => ctx.audio.request(audioKey(article(n))).status === 'ready'));
+    assert.deepEqual(ctx.spoken.slice(0, 3), ['Titel 1', 'Absatz eins 1.', 'Titel 3']);
+    // Nine texts plus the one refused while busy.
+    assert.equal(ctx.spoken.length, 10);
+    assert.deepEqual(ctx.audio.request(audioKey(article(1))).offsets, [64, 128]);
+  } finally {
+    ctx.cleanup();
+  }
+});
+
 test('busy voice is retried, repeated failures give up without blocking other articles', async () => {
   let busy = 2;
   const ctx = setup({

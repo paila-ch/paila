@@ -53,6 +53,8 @@ export class TolinoAudio {
   #timer = null;
   #urgentKey = '';
   #failures = new Map();
+  // Paragraphs already recorded for unfinished articles, so an interruption costs nothing.
+  #partial = new Map();
 
   constructor({ stateDir, editionBuilder, bridgeClient, isBusy = () => false, retryMs = RETRY_MS }) {
     this.#dir = path.join(stateDir, 'tolino-audio');
@@ -122,12 +124,14 @@ export class TolinoAudio {
     try {
       names = fs.readdirSync(this.#dir);
     } catch {
-      return;
+      // Nothing recorded yet.
     }
     for (const name of names) {
       if (!valid.has(name.split('.')[0])) fs.rmSync(path.join(this.#dir, name), { force: true });
     }
-    for (const key of this.#failures.keys()) if (!valid.has(key)) this.#failures.delete(key);
+    for (const map of [this.#failures, this.#partial]) {
+      for (const key of map.keys()) if (!valid.has(key)) map.delete(key);
+    }
   }
 
   #wake(delayMs) {
@@ -186,17 +190,17 @@ export class TolinoAudio {
 
   /** @returns {Promise<'done'|'failed'|'retry'|'battery'>} */
   async #record(key, article, urgent) {
-    const parts = [];
-    const offsets = [];
-    let ms = 0;
-    let sampleRate = 0;
+    const progress = this.#partial.get(key) || { next: 0, parts: [], offsets: [], ms: 0, sampleRate: 0 };
+    this.#partial.set(key, progress);
+    const { parts, offsets } = progress;
     const texts = [article.title, ...article.paragraphs];
-    for (let i = 0; i < texts.length; i++) {
-      // Another article was just opened: this one starts over later.
-      if (!urgent && this.#urgentKey) return 'done';
+    for (; progress.next < texts.length; progress.next++) {
+      const i = progress.next;
+      // Another article was just opened: this one continues later.
+      if (this.#urgentKey && this.#urgentKey !== key) return 'done';
       if (!this.#running || this.#isBusy()) return 'retry';
       if (!(await this.#batteryAllows(urgent))) return 'battery';
-      if (i > 0) offsets.push(Math.round(ms));
+      if (i > 0) offsets[i - 1] = Math.round(progress.ms);
       let res;
       try {
         res = await this.#bridgeClient.callTool(
@@ -213,18 +217,20 @@ export class TolinoAudio {
       if (error === 'No speakable text') continue;
       try {
         if (!res?.ok || !res.data?.audioBase64) throw new Error(error || 'Synthesis failed');
-        if (sampleRate && res.data.sampleRate !== sampleRate) throw new Error('Sample rate changed');
-        sampleRate = res.data.sampleRate;
+        if (progress.sampleRate && res.data.sampleRate !== progress.sampleRate) throw new Error('Sample rate changed');
+        progress.sampleRate = res.data.sampleRate;
         const buf = Buffer.from(res.data.audioBase64, 'base64');
-        ms += adtsDurationMs(buf);
+        progress.ms += adtsDurationMs(buf);
         parts.push(buf);
       } catch (err) {
+        this.#partial.delete(key);
         const count = (this.#failures.get(key) || 0) + 1;
         this.#failures.set(key, count);
         console.error(`[paila-tolino] audio for ${key} failed (${count}/${MAX_FAILURES}): ${err.message}`);
         return count >= MAX_FAILURES ? 'failed' : 'retry';
       }
     }
+    this.#partial.delete(key);
     if (parts.length === 0) {
       this.#failures.set(key, MAX_FAILURES);
       return 'failed';
