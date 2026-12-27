@@ -4,13 +4,9 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Handler
-import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.widget.LinearLayout
 import android.widget.TextView
 import io.paila.tolino.core.Edition
@@ -19,7 +15,6 @@ import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
 import io.paila.tolino.core.StaleBanner
 import java.time.LocalDate
-import kotlin.math.abs
 
 class HomeScreen(
     context: Context,
@@ -29,12 +24,6 @@ class HomeScreen(
     private val onFontSmaller: () -> Unit,
     private val onFontLarger: () -> Unit
 ) : LinearLayout(context) {
-
-    private val handler = Handler(Looper.getMainLooper())
-    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-    private var downX = 0f
-    private var downY = 0f
-    private var longPressRunnable: Runnable? = null
 
     private val dateHeader: TextView
     private val bannerView: TextView
@@ -55,7 +44,7 @@ class HomeScreen(
         dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-            setOnTouchListener { _, event -> handleHeaderTouch(event) }
+            onHold(onOpenCaregiver)
         }
         val topBar = UiStyle.topBarWithFontButtons(
             context = context,
@@ -301,47 +290,5 @@ class HomeScreen(
                 gravity = Gravity.CENTER
             }
         }
-    }
-
-    private fun handleHeaderTouch(event: MotionEvent): Boolean {
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                downX = event.x
-                downY = event.y
-                cancelLongPressTimer()
-                val r = Runnable {
-                    longPressRunnable = null
-                    onOpenCaregiver()
-                }
-                longPressRunnable = r
-                handler.postDelayed(r, CAREGIVER_HOLD_MS)
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                if (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop) {
-                    cancelLongPressTimer()
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                cancelLongPressTimer()
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun cancelLongPressTimer() {
-        longPressRunnable?.let { handler.removeCallbacks(it) }
-        longPressRunnable = null
-    }
-
-    override fun onDetachedFromWindow() {
-        cancelLongPressTimer()
-        super.onDetachedFromWindow()
-    }
-
-    companion object {
-        private const val CAREGIVER_HOLD_MS = 3_000L
     }
 }

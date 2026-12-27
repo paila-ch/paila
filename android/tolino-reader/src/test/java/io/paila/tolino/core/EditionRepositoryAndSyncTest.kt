@@ -80,6 +80,7 @@ class EditionRepositoryAndSyncTest {
         assertTrue(EditionRepository.canAutoSwap(ScreenKind.HOME, 0L))
         assertTrue(EditionRepository.canAutoSwap(ScreenKind.OVERVIEW, 0L))
         assertFalse(EditionRepository.canAutoSwap(ScreenKind.READER, 0L))
+        assertFalse(EditionRepository.canAutoSwap(ScreenKind.DEVICE, 0L))
         assertFalse(EditionRepository.canAutoSwap(ScreenKind.READER, EditionRepository.FOUR_HOURS_MS - 1L))
         assertTrue(EditionRepository.canAutoSwap(ScreenKind.READER, EditionRepository.FOUR_HOURS_MS))
     }

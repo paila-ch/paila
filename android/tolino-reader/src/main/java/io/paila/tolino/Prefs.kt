@@ -48,6 +48,10 @@ class Prefs(context: Context) {
         get() = sp.getLong(KEY_LAST_SYNC_TIME_MS, 0L)
         set(value) { sp.edit().putLong(KEY_LAST_SYNC_TIME_MS, value).apply() }
 
+    var bluetoothBeforeFlight: Boolean
+        get() = sp.getBoolean(KEY_BLUETOOTH_BEFORE_FLIGHT, false)
+        set(value) { sp.edit().putBoolean(KEY_BLUETOOTH_BEFORE_FLIGHT, value).apply() }
+
     var lastInputTimeMs: Long
         get() = sp.getLong(KEY_LAST_INPUT_TIME_MS, 0L)
         set(value) { sp.edit().putLong(KEY_LAST_INPUT_TIME_MS, value).apply() }
@@ -94,6 +98,7 @@ class Prefs(context: Context) {
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
         private const val KEY_LAST_SYNC_TIME_MS = "last_sync_time_ms"
         private const val KEY_LAST_INPUT_TIME_MS = "last_input_time_ms"
+        private const val KEY_BLUETOOTH_BEFORE_FLIGHT = "bluetooth_before_flight"
         private const val KEY_NEXT_KEY_CODE = "next_key_code"
         private const val KEY_NEXT_SCAN_CODE = "next_scan_code"
         private const val KEY_PREV_KEY_CODE = "prev_key_code"

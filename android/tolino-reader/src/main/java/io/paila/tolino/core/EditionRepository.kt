@@ -9,7 +9,8 @@ enum class ScreenKind {
     HOME,
     OVERVIEW,
     READER,
-    CAREGIVER
+    CAREGIVER,
+    DEVICE
 }
 
 class EditionRepository(private val dir: File) {
@@ -117,7 +118,8 @@ class EditionRepository(private val dir: File) {
             if (idleMs >= FOUR_HOURS_MS) return true
             return when (screen) {
                 ScreenKind.COLD_START, ScreenKind.HOME, ScreenKind.OVERVIEW, ScreenKind.CAREGIVER -> true
-                ScreenKind.READER -> false
+                // The connection menu can lead back to an open article.
+                ScreenKind.READER, ScreenKind.DEVICE -> false
             }
         }
     }

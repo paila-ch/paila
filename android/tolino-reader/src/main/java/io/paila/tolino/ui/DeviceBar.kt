@@ -4,11 +4,16 @@ import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/** Always-visible top line: light − / +, Wi-Fi and battery. */
-class DeviceBar(context: Context, private val onLightStep: (Int) -> Unit) : LinearLayout(context) {
+/** Always-visible top line: light − / +, Wi-Fi (held for 3 s: connection menu) and battery. */
+class DeviceBar(
+    context: Context,
+    onWifiHold: () -> Unit,
+    private val onLightStep: (Int) -> Unit
+) : LinearLayout(context) {
     private val lightLevel = LightLevelView(context)
     private val wifi = WifiView(context)
     private val battery = BatteryView(context)
@@ -31,12 +36,16 @@ class DeviceBar(context: Context, private val onLightStep: (Int) -> Unit) : Line
         )
         addView(lightButton("+", "Heller", 1))
         addView(View(context), LayoutParams(0, 1, 1f))
-        addView(
-            wifi,
-            LayoutParams(UiStyle.dp(context, 46), UiStyle.dp(context, 36)).apply {
-                marginEnd = UiStyle.dp(context, 18)
-            }
-        )
+        // The touch area is larger than the symbol.
+        val wifiArea = FrameLayout(context).apply {
+            addView(
+                wifi,
+                FrameLayout.LayoutParams(UiStyle.dp(context, 46), UiStyle.dp(context, 36), Gravity.END or Gravity.CENTER_VERTICAL)
+                    .apply { marginEnd = UiStyle.dp(context, 18) }
+            )
+            onHold(onWifiHold)
+        }
+        addView(wifiArea, LayoutParams(UiStyle.dp(context, 96), UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)))
         addView(battery, LayoutParams(UiStyle.dp(context, 58), UiStyle.dp(context, 30)))
         addView(
             batteryText,

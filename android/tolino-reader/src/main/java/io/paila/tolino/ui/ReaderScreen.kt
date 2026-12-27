@@ -166,7 +166,7 @@ class ReaderScreen(
         overallProgress = OverallProgressView(context)
         addView(
             overallProgress,
-            LayoutParams(LayoutParams.MATCH_PARENT, UiStyle.dp(context, 10)).apply {
+            LayoutParams(LayoutParams.MATCH_PARENT, UiStyle.dp(context, 5)).apply {
                 val m = UiStyle.dp(context, 12)
                 setMargins(m, 0, m, m)
             }

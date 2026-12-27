@@ -1,6 +1,7 @@
 package io.paila.tolino
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -38,6 +39,7 @@ import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.UrlConnectionTransport
 import io.paila.tolino.ui.CaregiverScreen
 import io.paila.tolino.ui.DeviceBar
+import io.paila.tolino.ui.DeviceScreen
 import io.paila.tolino.ui.HomeScreen
 import io.paila.tolino.ui.OverviewScreen
 import io.paila.tolino.ui.ReadAloudState
@@ -69,12 +71,15 @@ class MainActivity : Activity() {
     private lateinit var overviewScreen: OverviewScreen
     private lateinit var readerScreen: ReaderScreen
     private lateinit var caregiverScreen: CaregiverScreen
+    private lateinit var deviceScreen: DeviceScreen
+    private lateinit var radios: Radios
 
     private var navigator: ReadingNavigator? = null
     private var currentEdition: Edition? = null
     private var selectedPaperId: String? = null
     private var pendingHandoffCard: Handoff? = null
     private var currentScreen: ScreenKind = ScreenKind.HOME
+    private var screenBeforeDevice: ScreenKind = ScreenKind.HOME
     private var audioArticleId: String? = null
     private var audioUnavailableKey: String? = null
     private var hadInputSinceResume = false
@@ -89,7 +94,7 @@ class MainActivity : Activity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isResumed) return
-            deviceStatus.refreshWifi()
+            refreshConnection()
             pollHandoffAsync()
             requestAudio()
             mainHandler.postDelayed(this, HANDOFF_POLL_INTERVAL_MS)
@@ -216,25 +221,54 @@ class MainActivity : Activity() {
             onOpenStockTolino = {
                 openStockTolinoApp()
             },
-            onOpenAndroidSettings = {
-                startActivity(Intent(Settings.ACTION_SETTINGS))
-            },
-            onOpenBluetooth = {
-                startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-            },
+            onOpenAndroidSettings = { openSettings(Settings.ACTION_SETTINGS) },
+            onOpenBluetooth = { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) },
             savedAudioCount = { audioStore.savedCount() }
         )
 
-        val deviceBar = DeviceBar(this) { step ->
-            markUserInput()
-            deviceStatus.stepLight(step)
-        }
+        radios = Radios(this, prefs)
+        deviceScreen = DeviceScreen(
+            context = this,
+            onBack = { closeDeviceScreen() },
+            onOpenWifi = { openSettings(Settings.ACTION_WIFI_SETTINGS) },
+            onToggleFlightMode = {
+                markUserInput()
+                radios.toggleFlightMode()
+                refreshConnection()
+            },
+            onOpenBluetooth = { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) },
+            onTestConnection = {
+                markUserInput()
+                val ready = prefs.baseUrl.isNotBlank() && prefs.token.isNotBlank()
+                deviceScreen.showPaila(if (ready) "Wird geprüft …" else "Adresse oder Token fehlt")
+                triggerSync(force = true, fromRetry = false)
+            },
+            onOpenDeveloper = { openSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) },
+            onOpenAndroidSettings = { openSettings(Settings.ACTION_SETTINGS) },
+            onOpenReaderSettings = {
+                markUserInput()
+                showScreen(ScreenKind.CAREGIVER)
+            }
+        )
+
+        val deviceBar = DeviceBar(
+            this,
+            onWifiHold = {
+                markUserInput()
+                openDeviceScreen()
+            },
+            onLightStep = { step ->
+                markUserInput()
+                deviceStatus.stepLight(step)
+            }
+        )
         deviceStatus = DeviceStatus(this, deviceBar)
         val screens = FrameLayout(this).apply {
             addView(homeScreen)
             addView(overviewScreen)
             addView(readerScreen)
             addView(caregiverScreen)
+            addView(deviceScreen)
         }
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -254,6 +288,7 @@ class MainActivity : Activity() {
         hadInputSinceResume = false
         applyImmersiveMode()
         deviceStatus.start()
+        refreshConnection()
 
         val now = System.currentTimeMillis()
         val lastInput = prefs.lastInputTimeMs
@@ -297,6 +332,7 @@ class MainActivity : Activity() {
             ScreenKind.READER -> returnToOverview()
             ScreenKind.OVERVIEW -> showScreen(ScreenKind.HOME)
             ScreenKind.CAREGIVER -> showScreen(ScreenKind.HOME)
+            ScreenKind.DEVICE -> closeDeviceScreen()
             ScreenKind.HOME, ScreenKind.COLD_START -> {
                 // Consume back key on Home launcher.
             }
@@ -359,6 +395,7 @@ class MainActivity : Activity() {
         overviewScreen.visibility = if (kind == ScreenKind.OVERVIEW) View.VISIBLE else View.GONE
         readerScreen.visibility = if (kind == ScreenKind.READER) View.VISIBLE else View.GONE
         caregiverScreen.visibility = if (kind == ScreenKind.CAREGIVER) View.VISIBLE else View.GONE
+        deviceScreen.visibility = if (kind == ScreenKind.DEVICE) View.VISIBLE else View.GONE
 
         when (kind) {
             ScreenKind.HOME -> {
@@ -368,10 +405,46 @@ class MainActivity : Activity() {
                 renderHome()
             }
             ScreenKind.CAREGIVER -> caregiverScreen.refresh()
+            ScreenKind.DEVICE -> {
+                refreshConnection()
+                deviceScreen.showPaila(prefs.lastSyncStatus)
+            }
             else -> Unit
         }
         einkRefresher.resetCounter()
         einkRefresher.fullRefresh(rootContainer)
+    }
+
+    private fun openDeviceScreen() {
+        if (currentScreen == ScreenKind.DEVICE) return
+        screenBeforeDevice = currentScreen
+        showScreen(ScreenKind.DEVICE)
+    }
+
+    private fun closeDeviceScreen() {
+        markUserInput()
+        when (screenBeforeDevice) {
+            ScreenKind.READER -> {
+                showScreen(ScreenKind.READER)
+                renderReader()
+            }
+            ScreenKind.OVERVIEW -> returnToOverview()
+            else -> showScreen(ScreenKind.HOME)
+        }
+    }
+
+    private fun refreshConnection() {
+        deviceStatus.refreshWifi()
+        if (currentScreen == ScreenKind.DEVICE) deviceScreen.showConnection(radios.describeWifi(), radios.flightMode)
+    }
+
+    private fun openSettings(action: String) {
+        markUserInput()
+        try {
+            startActivity(Intent(action))
+        } catch (_: ActivityNotFoundException) {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
     }
 
     /** Promotes a staged edition if the current screen allows it, then updates that screen. */
@@ -584,6 +657,7 @@ class MainActivity : Activity() {
                 if (currentScreen == ScreenKind.CAREGIVER) {
                     caregiverScreen.updateSyncStatus(result.message)
                 }
+                if (currentScreen == ScreenKind.DEVICE) deviceScreen.showPaila(result.message)
                 if (result.editionUpdated) swapStagedIfAllowed()
                 if (!result.ok && !force && retryIndex < OFFLINE_RETRY_DELAYS_MS.size) {
                     val delay = OFFLINE_RETRY_DELAYS_MS[retryIndex++]
@@ -697,13 +771,13 @@ class MainActivity : Activity() {
                 override fun onAvailable(network: Network) {
                     mainHandler.post {
                         if (!isResumed) return@post
-                        deviceStatus.refreshWifi()
+                        refreshConnection()
                         triggerSync(force = false, fromRetry = false)
                     }
                 }
 
                 override fun onLost(network: Network) {
-                    mainHandler.post { if (isResumed) deviceStatus.refreshWifi() }
+                    mainHandler.post { if (isResumed) refreshConnection() }
                 }
             }
             networkCallback = cb

@@ -311,7 +311,7 @@ Responses contain IDs only, never titles or text, because privileged `agy` may c
 | `core/KeyMap.kt` | Key to `NEXT` / `PREV` / none |
 | `net/UrlConnectionTransport.kt` | `HttpURLConnection` |
 | `eink/EinkRefresher.kt` | Guarded vendor refresh |
-| `ui/{Home,Overview,Reader,Caregiver}Screen.kt`, `ui/PageView.kt` | Plain Views |
+| `ui/{Home,Overview,Reader,Caregiver,Device}Screen.kt`, `ui/PageView.kt` | Plain Views |
 | `MainActivity.kt`, `Prefs.kt`, `ProvisionReceiver.kt` | Android glue |
 
 `core/` must not import `android.*`.
@@ -402,6 +402,12 @@ A 3 s press on the date header opens the settings; movement cancels it. Contents
 - „Jetzt synchronisieren" with the last result, shown only here
 - Key learning, E-Ink mode
 - Open the stock Tolino app, open Android settings
+
+A 3 s press on the Wi-Fi symbol in the top line opens „Verbindung" from any screen; „Zurück" returns to where it was opened. Contents:
+- Current Wi-Fi and the last sync result
+- „WLAN wählen und anmelden" (Android's Wi-Fi page, which asks for the password), „Bluetooth-Kopfhörer", „Verbindung zu PAILA testen"
+- „Flugmodus": switches Wi-Fi and Bluetooth off and back on. Android does not let apps set its own flight mode, and the reader has no other radios.
+- For technicians: the settings above, ADB and developer options, Android settings
 
 Open the stock app with `getLaunchIntentForPackage("de.telekom.epub")`. If that is null, query its `HOME` activity and start it explicitly, since a stock launcher may not declare `LAUNCHER`.
 

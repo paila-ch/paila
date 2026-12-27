@@ -91,7 +91,7 @@ internal class ProgressBarView(context: Context) : View(context) {
 /** Slim bar for the position in the whole paper. */
 internal class OverallProgressView(context: Context) : View(context) {
     private var fraction = 0f
-    private val stroke = UiStyle.dp(context, 2).toFloat()
+    private val stroke = UiStyle.dp(context, 1).toFloat()
     private val line = Paint().apply {
         color = Color.BLACK
         style = Paint.Style.STROKE
