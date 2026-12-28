@@ -13,19 +13,45 @@ class ProvisionReceiver : BroadcastReceiver() {
 
         val prefs = Prefs(context)
         val hasBaseUrl = intent.hasExtra(EXTRA_BASE_URL)
+        val hasFallbackUrl = intent.hasExtra(EXTRA_FALLBACK_URL)
         val hasToken = intent.hasExtra(EXTRA_TOKEN)
 
         var validatedUrl: String? = null
+        var clearBaseUrl = false
         if (hasBaseUrl) {
-            val rawUrl = intent.getStringExtra(EXTRA_BASE_URL)
-            when (val res = ServerUrl.validate(rawUrl)) {
-                is ServerUrl.ValidationResult.Ok -> {
-                    validatedUrl = res.normalized
+            val rawUrl = intent.getStringExtra(EXTRA_BASE_URL)?.trim().orEmpty()
+            if (rawUrl.isEmpty()) {
+                clearBaseUrl = true
+            } else {
+                when (val res = ServerUrl.validate(rawUrl)) {
+                    is ServerUrl.ValidationResult.Ok -> {
+                        validatedUrl = res.normalized
+                    }
+                    is ServerUrl.ValidationResult.Error -> {
+                        resultCode = Activity.RESULT_CANCELED
+                        resultData = "INVALID_URL"
+                        return
+                    }
                 }
-                is ServerUrl.ValidationResult.Error -> {
-                    resultCode = Activity.RESULT_CANCELED
-                    resultData = "INVALID_URL"
-                    return
+            }
+        }
+
+        var validatedFallbackUrl: String? = null
+        var clearFallbackUrl = false
+        if (hasFallbackUrl) {
+            val rawFallback = intent.getStringExtra(EXTRA_FALLBACK_URL)?.trim().orEmpty()
+            if (rawFallback.isEmpty()) {
+                clearFallbackUrl = true
+            } else {
+                when (val res = ServerUrl.validate(rawFallback)) {
+                    is ServerUrl.ValidationResult.Ok -> {
+                        validatedFallbackUrl = res.normalized
+                    }
+                    is ServerUrl.ValidationResult.Error -> {
+                        resultCode = Activity.RESULT_CANCELED
+                        resultData = "INVALID_FALLBACK_URL"
+                        return
+                    }
                 }
             }
         }
@@ -41,7 +67,10 @@ class ProvisionReceiver : BroadcastReceiver() {
             validatedToken = rawToken
         }
 
+        if (clearBaseUrl) prefs.baseUrl = ""
         if (validatedUrl != null) prefs.baseUrl = validatedUrl
+        if (clearFallbackUrl) prefs.fallbackUrl = ""
+        if (validatedFallbackUrl != null) prefs.fallbackUrl = validatedFallbackUrl
         if (validatedToken != null) prefs.token = validatedToken
 
         resultCode = Activity.RESULT_OK
@@ -56,6 +85,7 @@ class ProvisionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_PROVISION = "io.paila.tolino.PROVISION"
         const val EXTRA_BASE_URL = "base_url"
+        const val EXTRA_FALLBACK_URL = "fallback_url"
         const val EXTRA_TOKEN = "token"
         private const val MIN_TOKEN_LENGTH = 32
     }

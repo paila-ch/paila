@@ -24,6 +24,10 @@ class Prefs(context: Context) {
         get() = sp.getString(KEY_BASE_URL, "").orEmpty()
         set(value) { sp.edit().putString(KEY_BASE_URL, value).apply() }
 
+    var fallbackUrl: String
+        get() = sp.getString(KEY_FALLBACK_URL, "").orEmpty()
+        set(value) { sp.edit().putString(KEY_FALLBACK_URL, value).apply() }
+
     var token: String
         get() = sp.getString(KEY_TOKEN, "").orEmpty()
         set(value) { sp.edit().putString(KEY_TOKEN, value).apply() }
@@ -93,6 +97,7 @@ class Prefs(context: Context) {
     companion object {
         private const val PREFS_NAME = "paila_tolino"
         private const val KEY_BASE_URL = "base_url"
+        private const val KEY_FALLBACK_URL = "fallback_url"
         private const val KEY_TOKEN = "token"
         private const val KEY_FONT_SIZE_SP = "font_size_sp"
         private const val KEY_FONT_SCALE_VERSION = "font_scale_version"

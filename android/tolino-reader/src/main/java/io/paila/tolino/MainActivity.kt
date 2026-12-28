@@ -654,7 +654,7 @@ class MainActivity : Activity() {
 
     /** Fetches the open article's audio first, then the first articles of each paper. */
     private fun requestAudio() {
-        val baseUrl = prefs.baseUrl
+        val baseUrl = prefs.baseUrl.ifBlank { prefs.fallbackUrl }
         val token = prefs.token
         val edition = currentEdition
         if (baseUrl.isBlank() || token.isBlank() || edition == null) return
@@ -700,10 +700,12 @@ class MainActivity : Activity() {
         if (token.isBlank()) return
 
         executor.execute {
+            val fallbackUrl = prefs.fallbackUrl
             var baseUrl = prefs.baseUrl
             if (baseUrl.isBlank()) {
                 val found = discoverAndSaveUrl(token)
-                if (found == null) {
+                baseUrl = found ?: fallbackUrl
+                if (baseUrl.isBlank()) {
                     val now = System.currentTimeMillis()
                     val msg = "PAILA im WLAN nicht gefunden"
                     prefs.lastSyncStatus = msg
@@ -720,15 +722,19 @@ class MainActivity : Activity() {
                     }
                     return@execute
                 }
-                baseUrl = found
             }
 
             // Retries (2 s, 5 s) are shorter than the 10 s dedupe window and must bypass it.
             var result = syncEngine.sync(baseUrl, token, force = force || fromRetry) ?: return@execute
             if (!result.ok && result.message == "Nicht erreichbar") {
                 val rediscovered = discoverAndSaveUrl(token)
-                if (rediscovered != null) {
-                    result = syncEngine.sync(rediscovered, token, force = true) ?: result
+                val nextUrl = when {
+                    rediscovered != null && rediscovered != baseUrl -> rediscovered
+                    fallbackUrl.isNotBlank() && fallbackUrl != baseUrl -> fallbackUrl
+                    else -> null
+                }
+                if (nextUrl != null) {
+                    result = syncEngine.sync(nextUrl, token, force = true) ?: result
                 }
             }
             prefs.lastSyncStatus = result.message
@@ -757,15 +763,22 @@ class MainActivity : Activity() {
         val token = prefs.token
         if (token.isBlank()) return
         executor.execute {
+            val fallbackUrl = prefs.fallbackUrl
             var baseUrl = prefs.baseUrl
             if (baseUrl.isBlank()) {
-                baseUrl = discoverAndSaveUrl(token) ?: return@execute
+                baseUrl = discoverAndSaveUrl(token) ?: fallbackUrl
+                if (baseUrl.isBlank()) return@execute
             }
             var poll = syncEngine.pollHandoffWithStatus(baseUrl, token)
             if (!poll.reachable) {
                 val rediscovered = discoverAndSaveUrl(token)
-                if (rediscovered != null && rediscovered != baseUrl) {
-                    poll = syncEngine.pollHandoffWithStatus(rediscovered, token)
+                val nextUrl = when {
+                    rediscovered != null && rediscovered != baseUrl -> rediscovered
+                    fallbackUrl.isNotBlank() && fallbackUrl != baseUrl -> fallbackUrl
+                    else -> null
+                }
+                if (nextUrl != null) {
+                    poll = syncEngine.pollHandoffWithStatus(nextUrl, token)
                 }
             }
             mainHandler.post {
