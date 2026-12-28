@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import dgram from 'node:dgram';
 import crypto from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { isPrivateIpv4 } from './lan-setup-server.mjs';
@@ -12,6 +13,18 @@ const AUTH_FAILURE_WINDOW_MS = 60_000;
 const MAX_TRACKED_IPS = 256;
 const READ_ALOUD_COOLDOWN_MS = 3_000;
 const ALLOWED_READ_ALOUD_KEYS = new Set(['editionId', 'articleId', 'paragraph']);
+
+export const TOLINO_DISCOVERY_PORT = 8782;
+const DISCOVERY_PROBE_RE = /^PAILA_TOLINO_DISCOVER:([0-9a-f]{16,64})$/i;
+const MAX_DISCOVERY_PROBES_PER_MIN = 30;
+const MAX_DISCOVERY_PACKET_BYTES = 128;
+
+export function computeDiscoveryProof(readerToken, nonce) {
+  return crypto
+    .createHmac('sha256', String(readerToken || ''))
+    .update(`paila-tolino-discover:${String(nonce || '')}`, 'utf8')
+    .digest('hex');
+}
 
 const AUDIO_ROUTE_RE = new RegExp(`^/audio/(${AUDIO_KEY_PATTERN})(\\?now=1)?$`);
 
@@ -89,6 +102,7 @@ function etagMatches(headerValue, editionId) {
 export class TolinoEditionServer {
   #host;
   #port;
+  #discoveryPort;
   #readerToken;
   #editionBuilder;
   #handoffStore;
@@ -96,13 +110,16 @@ export class TolinoEditionServer {
   #audio;
   #now;
   #server = null;
+  #discoverySocket = null;
   #authFailures = new Map();
+  #discoveryProbes = new Map();
   #lastReadAloudAcceptedAt = 0;
   #readAloudInFlight = false;
 
   constructor({
     host = '0.0.0.0',
     port = 8782,
+    discoveryPort = undefined,
     readerToken = '',
     editionBuilder = null,
     handoffStore = null,
@@ -112,6 +129,13 @@ export class TolinoEditionServer {
   } = {}) {
     this.#host = String(host || '0.0.0.0').trim();
     this.#port = Number.isInteger(Number(port)) && Number(port) >= 0 ? Number(port) : 8782;
+    if (discoveryPort === false || discoveryPort === null) {
+      this.#discoveryPort = null;
+    } else if (discoveryPort !== undefined && Number.isInteger(Number(discoveryPort)) && Number(discoveryPort) >= 0) {
+      this.#discoveryPort = Number(discoveryPort);
+    } else {
+      this.#discoveryPort = this.#port === 0 ? 0 : TOLINO_DISCOVERY_PORT;
+    }
     this.#readerToken = String(readerToken || '').trim();
     this.#editionBuilder = editionBuilder;
     this.#handoffStore = handoffStore;
@@ -128,6 +152,16 @@ export class TolinoEditionServer {
     const addr = this.#server?.address?.();
     if (addr && typeof addr === 'object') return addr.port;
     return this.#port;
+  }
+
+  getDiscoveryPort() {
+    try {
+      const addr = this.#discoverySocket?.address?.();
+      if (addr && typeof addr === 'object') return addr.port;
+    } catch {
+      // socket not bound
+    }
+    return this.#discoveryPort;
   }
 
   async start() {
@@ -164,10 +198,83 @@ export class TolinoEditionServer {
     });
 
     this.#server = server;
-    return { port: this.getPort() };
+    await this.#startDiscovery();
+    return { port: this.getPort(), discoveryPort: this.getDiscoveryPort() };
+  }
+
+  async #startDiscovery() {
+    if (this.#discoveryPort === null || !this.#readerToken || this.#discoverySocket) return;
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    sock.on('message', (msg, rinfo) => {
+      this.#handleDiscoveryMessage(sock, msg, rinfo);
+    });
+    sock.on('error', () => {
+      // Ignore transient UDP errors so discovery never crashes the HTTP server.
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const onError = (err) => {
+          sock.off('listening', onListening);
+          reject(err);
+        };
+        const onListening = () => {
+          sock.off('error', onError);
+          resolve();
+        };
+        sock.once('error', onError);
+        sock.once('listening', onListening);
+        sock.bind(this.#discoveryPort, this.#host);
+      });
+      this.#discoverySocket = sock;
+    } catch {
+      try { sock.close(); } catch { /* ignore */ }
+    }
+  }
+
+  #isDiscoveryRateLimited(ip, nowMs) {
+    let entry = this.#discoveryProbes.get(ip);
+    if (!entry || nowMs - entry.windowStart >= AUTH_FAILURE_WINDOW_MS) {
+      if (!entry && this.#discoveryProbes.size >= MAX_TRACKED_IPS) {
+        const oldestKey = this.#discoveryProbes.keys().next().value;
+        if (oldestKey !== undefined) this.#discoveryProbes.delete(oldestKey);
+      }
+      entry = { windowStart: nowMs, count: 0 };
+      this.#discoveryProbes.set(ip, entry);
+    }
+    entry.count += 1;
+    return entry.count > MAX_DISCOVERY_PROBES_PER_MIN;
+  }
+
+  #handleDiscoveryMessage(sock, msg, rinfo) {
+    if (!msg || msg.length === 0 || msg.length > MAX_DISCOVERY_PACKET_BYTES) return;
+    if (!isAllowedRemoteIp(rinfo?.address)) return;
+    const ip = normalizeRemoteIp(rinfo.address);
+    if (this.#isDiscoveryRateLimited(ip, this.#now())) return;
+    const text = msg.toString('utf8').trim();
+    const match = DISCOVERY_PROBE_RE.exec(text);
+    if (!match) return;
+    const nonce = match[1];
+    const reply = Buffer.from(JSON.stringify({
+      v: 1,
+      port: this.getPort(),
+      nonce,
+      proof: computeDiscoveryProof(this.#readerToken, nonce),
+    }), 'utf8');
+    sock.send(reply, rinfo.port, rinfo.address, () => {});
   }
 
   async stop() {
+    const sock = this.#discoverySocket;
+    this.#discoverySocket = null;
+    if (sock) {
+      await new Promise((resolve) => {
+        try {
+          sock.close(() => resolve());
+        } catch {
+          resolve();
+        }
+      });
+    }
     const server = this.#server;
     if (!server) return;
     this.#server = null;

@@ -35,8 +35,10 @@ import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
 import io.paila.tolino.core.ReadingNavigator
 import io.paila.tolino.core.ScreenKind
+import io.paila.tolino.core.ServerDiscoverer
 import io.paila.tolino.core.SyncEngine
 import io.paila.tolino.eink.EinkRefresher
+import io.paila.tolino.net.LanServerDiscovery
 import io.paila.tolino.net.UrlConnectionTransport
 import io.paila.tolino.ui.CaregiverScreen
 import io.paila.tolino.ui.DeviceBar
@@ -54,6 +56,7 @@ class MainActivity : Activity() {
     private lateinit var prefs: Prefs
     private lateinit var repository: EditionRepository
     private lateinit var syncEngine: SyncEngine
+    private lateinit var serverDiscoverer: ServerDiscoverer
     private lateinit var einkRefresher: EinkRefresher
     private val debounce = PageTurnDebounce(120L)
     private val executor = Executors.newSingleThreadExecutor()
@@ -121,6 +124,7 @@ class MainActivity : Activity() {
         repository = EditionRepository(File(filesDir, "editions"))
         val transport = UrlConnectionTransport()
         syncEngine = SyncEngine(transport, repository)
+        serverDiscoverer = LanServerDiscovery(this)
         audioStore = AudioStore(File(filesDir, "audio"))
         audioSync = AudioSync(transport, audioStore)
         player = ArticlePlayer { onPlayerChanged() }
@@ -247,8 +251,12 @@ class MainActivity : Activity() {
             onOpenBluetooth = { openSettings(Settings.ACTION_BLUETOOTH_SETTINGS) },
             onTestConnection = {
                 markUserInput()
-                val ready = prefs.baseUrl.isNotBlank() && prefs.token.isNotBlank()
-                deviceScreen.showPaila(if (ready) "Wird geprüft …" else "Adresse oder Token fehlt")
+                val msg = when {
+                    prefs.token.isBlank() -> "Token fehlt"
+                    prefs.baseUrl.isBlank() -> "PAILA wird im WLAN gesucht …"
+                    else -> "Wird geprüft …"
+                }
+                deviceScreen.showPaila(msg)
                 triggerSync(force = true, fromRetry = false)
             },
             onOpenDeveloper = { openSettings(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS) },
@@ -674,14 +682,55 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun discoverAndSaveUrl(token: String): String? {
+        val found = serverDiscoverer.discover(token) ?: return null
+        if (found != prefs.baseUrl) {
+            prefs.baseUrl = found
+            mainHandler.post {
+                if (!isDestroyed && currentScreen == ScreenKind.CAREGIVER) {
+                    caregiverScreen.refresh()
+                }
+            }
+        }
+        return found
+    }
+
     private fun triggerSync(force: Boolean, fromRetry: Boolean) {
-        val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) return
+        if (token.isBlank()) return
 
         executor.execute {
+            var baseUrl = prefs.baseUrl
+            if (baseUrl.isBlank()) {
+                val found = discoverAndSaveUrl(token)
+                if (found == null) {
+                    val now = System.currentTimeMillis()
+                    val msg = "PAILA im WLAN nicht gefunden"
+                    prefs.lastSyncStatus = msg
+                    prefs.lastSyncTimeMs = now
+                    mainHandler.post {
+                        if (isDestroyed) return@post
+                        if (currentScreen == ScreenKind.CAREGIVER) caregiverScreen.updateSyncStatus(msg)
+                        if (currentScreen == ScreenKind.DEVICE) deviceScreen.showPaila(msg)
+                        if (!force && retryIndex < OFFLINE_RETRY_DELAYS_MS.size) {
+                            val delay = OFFLINE_RETRY_DELAYS_MS[retryIndex++]
+                            mainHandler.removeCallbacks(retrySyncRunnable)
+                            mainHandler.postDelayed(retrySyncRunnable, delay)
+                        }
+                    }
+                    return@execute
+                }
+                baseUrl = found
+            }
+
             // Retries (2 s, 5 s) are shorter than the 10 s dedupe window and must bypass it.
-            val result = syncEngine.sync(baseUrl, token, force = force || fromRetry) ?: return@execute
+            var result = syncEngine.sync(baseUrl, token, force = force || fromRetry) ?: return@execute
+            if (!result.ok && result.message == "Nicht erreichbar") {
+                val rediscovered = discoverAndSaveUrl(token)
+                if (rediscovered != null) {
+                    result = syncEngine.sync(rediscovered, token, force = true) ?: result
+                }
+            }
             prefs.lastSyncStatus = result.message
             prefs.lastSyncTimeMs = result.timestampMs
             mainHandler.post {
@@ -705,11 +754,20 @@ class MainActivity : Activity() {
     }
 
     private fun pollHandoffAsync() {
-        val baseUrl = prefs.baseUrl
         val token = prefs.token
-        if (baseUrl.isBlank() || token.isBlank()) return
+        if (token.isBlank()) return
         executor.execute {
-            val poll = syncEngine.pollHandoffWithStatus(baseUrl, token)
+            var baseUrl = prefs.baseUrl
+            if (baseUrl.isBlank()) {
+                baseUrl = discoverAndSaveUrl(token) ?: return@execute
+            }
+            var poll = syncEngine.pollHandoffWithStatus(baseUrl, token)
+            if (!poll.reachable) {
+                val rediscovered = discoverAndSaveUrl(token)
+                if (rediscovered != null && rediscovered != baseUrl) {
+                    poll = syncEngine.pollHandoffWithStatus(rediscovered, token)
+                }
+            }
             mainHandler.post {
                 if (!isDestroyed) handleIncomingHandoff(poll.handoff)
             }

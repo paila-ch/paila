@@ -70,7 +70,7 @@ class CaregiverScreen(
             gravity = Gravity.CENTER_VERTICAL
         }
         urlInput = EditText(context).apply {
-            hint = "http://192.168.1.x:8782"
+            hint = "Automatisch im WLAN (oder http://…)"
             setTextColor(Color.BLACK)
             setHintTextColor(Color.DKGRAY)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -290,7 +290,12 @@ class CaregiverScreen(
     }
 
     private fun saveUrl() {
-        val raw = urlInput.text.toString()
+        val raw = urlInput.text.toString().trim()
+        if (raw.isEmpty()) {
+            prefs.baseUrl = ""
+            statusLabel.text = "URL gelöscht (automatische Suche aktiv)"
+            return
+        }
         when (val res = ServerUrl.validate(raw)) {
             is ServerUrl.ValidationResult.Ok -> {
                 prefs.baseUrl = res.normalized

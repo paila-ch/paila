@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TolinoEditionBuilder, computeArticleId } from '../brain/src/tolino-edition-builder.mjs';
-import { TolinoEditionServer } from '../brain/src/tolino-edition-server.mjs';
+import { TolinoEditionServer, computeDiscoveryProof } from '../brain/src/tolino-edition-server.mjs';
 import { TolinoHandoffStore } from '../brain/src/tolino-handoff.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
 
@@ -287,6 +288,48 @@ test('CompanionApiServer: /tolino/status, /tolino/refresh, /tolino/handoff retur
       headers: auth,
     });
     assert.equal(refRes.status, 202);
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+function sendUdpProbe(port, payload, timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const client = dgram.createSocket('udp4');
+    const timer = setTimeout(() => {
+      try { client.close(); } catch { /* ignore */ }
+      resolve(null);
+    }, timeoutMs);
+    client.once('message', (msg) => {
+      clearTimeout(timer);
+      try { client.close(); } catch { /* ignore */ }
+      resolve(msg.toString('utf8'));
+    });
+    client.send(Buffer.from(payload, 'utf8'), port, '127.0.0.1');
+  });
+}
+
+test('TolinoEditionServer: UDP discovery responds with HMAC proof and ignores invalid probes', async () => {
+  const ctx = await setupServer();
+  try {
+    const discoveryPort = ctx.server.getDiscoveryPort();
+    assert.ok(Number.isInteger(discoveryPort) && discoveryPort > 0);
+
+    const nonce = '0123456789abcdef0123456789abcdef';
+    const raw = await sendUdpProbe(discoveryPort, `PAILA_TOLINO_DISCOVER:${nonce}`);
+    assert.ok(raw, 'expected UDP discovery reply');
+    const reply = JSON.parse(raw);
+    assert.equal(reply.v, 1);
+    assert.equal(reply.port, ctx.server.getPort());
+    assert.equal(reply.nonce, nonce);
+    assert.equal(reply.proof, computeDiscoveryProof(READER_TOKEN, nonce));
+    assert.equal(raw.includes(READER_TOKEN), false);
+
+    // Invalid probes must be silently ignored
+    for (const bad of ['HELLO', 'PAILA_TOLINO_DISCOVER:short', 'PAILA_TOLINO_DISCOVER:zzzzzzzzzzzzzzzz']) {
+      const noReply = await sendUdpProbe(discoveryPort, bad, 150);
+      assert.equal(noReply, null);
+    }
   } finally {
     await ctx.cleanup();
   }
