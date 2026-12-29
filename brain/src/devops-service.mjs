@@ -6,14 +6,11 @@ import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { registerToolGuard } from './tool-guard.mjs';
 import { PailaUpgradeManager } from './upgrade-manager.mjs';
+import { runHousekeeping } from './housekeeping.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
-const MAX_LOG_BYTES = 1024 * 1024;
-const KEEP_LOG_BYTES = 512 * 1024;
-const MAX_ARTIFACT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_ARTIFACT_DIR_BYTES = 100 * 1024 * 1024;
 
 function readJsonSafe(filePath) {
   try {
@@ -70,6 +67,7 @@ export class PailaDevOpsService {
   #nowFn;
   #uptimeFn;
   #modeCfg;
+  #housekeepingCfg;
   #onUpgradeApplied;
 
   constructor({
@@ -96,6 +94,7 @@ export class PailaDevOpsService {
     nowFn = () => Date.now(),
     uptimeFn = () => os.uptime(),
     modeConfig = {},
+    housekeepingConfig = {},
     onUpgradeApplied = null,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
@@ -121,6 +120,7 @@ export class PailaDevOpsService {
       batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4550,
       batteryTempAlertC: Number.isFinite(modeConfig?.batteryTempAlertC) ? modeConfig.batteryTempAlertC : 41,
     };
+    this.#housekeepingCfg = housekeepingConfig && typeof housekeepingConfig === 'object' ? housekeepingConfig : {};
     this.#onUpgradeApplied = typeof onUpgradeApplied === 'function' ? onUpgradeApplied : null;
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
@@ -229,16 +229,19 @@ export class PailaDevOpsService {
       }
       warnings.push(...batteryWarnings);
 
-      // 2. Disk hygiene & log rotation
-      let bytesFreed = 0;
-      if (pruneArtifacts) {
-        bytesFreed += this.#pruneDir(path.join(this.#pailaHome, 'captures'));
-        bytesFreed += this.#pruneDir(path.join(this.#pailaHome, 'uploads'));
-        bytesFreed += this.#rotateLog(path.join(this.#pailaHome, 'logs', 'brain.log'));
-        if (bytesFreed > 0) {
-          actions.push(`Freed ${Math.round(bytesFreed / 1024)} KB of old captures/uploads/logs`);
-        }
-      }
+      // 2. Tiered on-device housekeeping (logs, artifacts, tmp, state, low-disk cache purge)
+      const housekeeping = await runHousekeeping({
+        pailaHome: this.#pailaHome,
+        stateDir: this.#stateDir,
+        repoRoot: this.#repoRoot,
+        nowFn: this.#nowFn,
+        execFn: this.#execFn,
+        prune: pruneArtifacts,
+        ...this.#housekeepingCfg,
+      });
+      const bytesFreed = housekeeping.bytesFreed;
+      actions.push(...housekeeping.actions);
+      warnings.push(...housekeeping.warnings);
 
       // 3. Order performance & self-optimization metrics
       const orderMetrics = this.#analyzeOrders();
@@ -294,7 +297,7 @@ export class PailaDevOpsService {
       } else if (software.behind > 0) {
         recommendations.push(`PAILA repo is ${software.behind} commit(s) behind ${software.targetRef || 'origin/main'}`);
       }
-      const softwareWarningsCount = warnings.length - batteryWarnings.length;
+      const softwareWarningsCount = warnings.length - batteryWarnings.length - housekeeping.warnings.length;
       if (!software.updated && !software.rolledBack && softwareWarningsCount === 0 && software.currentCommit) {
         this.#upgradeManager.markCurrentVerified(software.currentCommit);
       }
@@ -364,6 +367,7 @@ export class PailaDevOpsService {
         bmsReboot,
         orderMetrics,
         bytesFreed,
+        housekeeping,
         actions,
         warnings,
         recommendations,
@@ -387,68 +391,6 @@ export class PailaDevOpsService {
       return report;
     } finally {
       this.#running = false;
-    }
-  }
-
-  #pruneDir(dirPath) {
-    if (!fs.existsSync(dirPath)) return 0;
-    let freed = 0;
-    try {
-      const now = Date.now();
-      const entries = fs.readdirSync(dirPath)
-        .map((name) => {
-          const full = path.join(dirPath, name);
-          try {
-            const st = fs.lstatSync(full);
-            return st.isFile() ? { full, size: st.size, mtimeMs: st.mtimeMs } : null;
-          } catch {
-            return null;
-          }
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.mtimeMs - b.mtimeMs);
-
-      let totalSize = entries.reduce((sum, e) => sum + e.size, 0);
-      for (const item of entries) {
-        const tooOld = (now - item.mtimeMs) > MAX_ARTIFACT_AGE_MS;
-        const overQuota = totalSize > MAX_ARTIFACT_DIR_BYTES;
-        if (tooOld || overQuota) {
-          try {
-            fs.unlinkSync(item.full);
-            freed += item.size;
-            totalSize -= item.size;
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-    return freed;
-  }
-
-  #rotateLog(logPath) {
-    try {
-      if (!fs.existsSync(logPath)) return 0;
-      const st = fs.statSync(logPath);
-      if (st.size <= MAX_LOG_BYTES) return 0;
-      const tail = Buffer.alloc(KEEP_LOG_BYTES);
-      const fd = fs.openSync(logPath, 'r');
-      let readBytes = 0;
-      try {
-        while (readBytes < KEEP_LOG_BYTES) {
-          const n = fs.readSync(fd, tail, readBytes, KEEP_LOG_BYTES - readBytes, st.size - KEEP_LOG_BYTES + readBytes);
-          if (n <= 0) break;
-          readBytes += n;
-        }
-      } finally {
-        fs.closeSync(fd);
-      }
-      fs.writeFileSync(logPath, readBytes === KEEP_LOG_BYTES ? tail : tail.subarray(0, readBytes));
-      return st.size - readBytes;
-    } catch {
-      return 0;
     }
   }
 

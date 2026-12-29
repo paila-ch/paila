@@ -1,0 +1,517 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+export const MAX_LOG_BYTES = 1024 * 1024;
+export const KEEP_LOG_BYTES = 512 * 1024;
+export const MAX_ARTIFACT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const MAX_ARTIFACT_DIR_BYTES = 100 * 1024 * 1024;
+export const STALE_STATE_TMP_AGE_MS = 60 * 60 * 1000;
+export const TMP_DIR_MAX_AGE_MS = 48 * 60 * 60 * 1000;
+export const PAPERS_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const GEMINI_LOG_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const GEMINI_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const MAX_MEMORY_JSONL_BYTES = 5 * 1024 * 1024;
+export const KEEP_MEMORY_JSONL_BYTES = 2.5 * 1024 * 1024;
+export const TIER2_INTERVAL_MS = 24 * 60 * 60 * 1000;
+export const TIER3_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+export const LOW_DISK_FREE_MB = 2048;
+export const DISK_WARN_USED_PCT = 90;
+export const DISK_WARN_FREE_MB = 5120;
+export const NPM_CACHE_TRIGGER_BYTES = 50 * 1024 * 1024;
+
+const TERMUX_PREFIX_HOME = '/data/data/com.termux/files/home';
+const TERMUX_TMP_DIR = '/data/data/com.termux/files/usr/tmp';
+const TERMUX_APT_ARCHIVES = '/data/data/com.termux/cache/apt/archives';
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function isInsideDir(childPath, parentDir) {
+  if (!childPath || !parentDir) return false;
+  const rel = path.relative(path.resolve(parentDir), path.resolve(childPath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function dirSizeBytes(dirPath) {
+  let total = 0;
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const full = path.join(dirPath, entry.name);
+      try {
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          total += dirSizeBytes(full);
+        } else if (entry.isFile()) {
+          total += fs.lstatSync(full).size;
+        }
+      } catch {
+        // ignore racing entries
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return total;
+}
+
+export function rotateLogInPlace(logPath, { maxBytes = MAX_LOG_BYTES, keepBytes = KEEP_LOG_BYTES } = {}) {
+  try {
+    if (!fs.existsSync(logPath)) return 0;
+    const st = fs.lstatSync(logPath);
+    if (!st.isFile() || st.size <= maxBytes) return 0;
+    const tailLen = Math.min(keepBytes, st.size);
+    const tail = Buffer.alloc(tailLen);
+    const fd = fs.openSync(logPath, 'r');
+    let readBytes = 0;
+    try {
+      while (readBytes < tailLen) {
+        const n = fs.readSync(fd, tail, readBytes, tailLen - readBytes, st.size - tailLen + readBytes);
+        if (n <= 0) break;
+        readBytes += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.writeFileSync(logPath, readBytes === tailLen ? tail : tail.subarray(0, readBytes));
+    return Math.max(0, st.size - readBytes);
+  } catch {
+    return 0;
+  }
+}
+
+export function rotateLogsDir(logsDir, opts = {}) {
+  if (!logsDir || !fs.existsSync(logsDir)) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(logsDir, { withFileTypes: true })) {
+      if (!entry.name.endsWith('.log') || entry.isSymbolicLink() || !entry.isFile()) continue;
+      freed += rotateLogInPlace(path.join(logsDir, entry.name), opts);
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function pruneArtifactDir(dirPath, { now = Date.now(), maxAgeMs = MAX_ARTIFACT_AGE_MS, maxDirBytes = MAX_ARTIFACT_DIR_BYTES } = {}) {
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  let freed = 0;
+  try {
+    const entries = fs.readdirSync(dirPath)
+      .map((name) => {
+        const full = path.join(dirPath, name);
+        try {
+          const st = fs.lstatSync(full);
+          return st.isFile() ? { full, size: st.size, mtimeMs: st.mtimeMs } : null;
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    let totalSize = entries.reduce((sum, e) => sum + e.size, 0);
+    for (const item of entries) {
+      const tooOld = (now - item.mtimeMs) > maxAgeMs;
+      const overQuota = totalSize > maxDirBytes;
+      if (tooOld || overQuota) {
+        try {
+          fs.unlinkSync(item.full);
+          freed += item.size;
+          totalSize -= item.size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function pruneStaleStateTmpFiles(stateDir, { now = Date.now(), maxAgeMs = STALE_STATE_TMP_AGE_MS } = {}) {
+  if (!stateDir || !fs.existsSync(stateDir)) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(stateDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.includes('.tmp.')) continue;
+      const full = path.join(stateDir, entry.name);
+      try {
+        const st = fs.lstatSync(full);
+        if ((now - st.mtimeMs) > maxAgeMs) {
+          fs.unlinkSync(full);
+          freed += st.size;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+function isProtectedTmpName(name) {
+  return name.endsWith('.pid')
+    || name.endsWith('.lock')
+    || name.endsWith('.sock')
+    || name.includes('.lock.')
+    || name.startsWith('paila-lock');
+}
+
+export function pruneTmpDir(tmpDir, { now = Date.now(), maxAgeMs = TMP_DIR_MAX_AGE_MS } = {}) {
+  if (!tmpDir || !fs.existsSync(tmpDir)) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(tmpDir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || isProtectedTmpName(entry.name)) continue;
+      const full = path.join(tmpDir, entry.name);
+      try {
+        const st = fs.lstatSync(full);
+        if ((now - st.mtimeMs) <= maxAgeMs) continue;
+        if (st.isFile()) {
+          fs.unlinkSync(full);
+          freed += st.size;
+        } else if (st.isDirectory()) {
+          const size = dirSizeBytes(full);
+          fs.rmSync(full, { recursive: true, force: true });
+          freed += size;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function pruneOldEntries(dirPath, { now = Date.now(), maxAgeMs, allowDirs = false, skipPaths = new Set() } = {}) {
+  if (!dirPath || !fs.existsSync(dirPath)) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dirPath, entry.name);
+      if (skipPaths.has(path.resolve(full))) continue;
+      try {
+        const st = fs.lstatSync(full);
+        if ((now - st.mtimeMs) <= maxAgeMs) continue;
+        if (st.isFile()) {
+          fs.unlinkSync(full);
+          freed += st.size;
+        } else if (allowDirs && st.isDirectory()) {
+          const size = dirSizeBytes(full);
+          fs.rmSync(full, { recursive: true, force: true });
+          freed += size;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function pruneGeminiCliDir(geminiCliDir, { now = Date.now() } = {}) {
+  if (!geminiCliDir || !fs.existsSync(geminiCliDir)) return 0;
+  let freed = 0;
+  const activeTargets = new Set();
+  for (const linkName of ['cli.log', 'cli.log.tmp']) {
+    try {
+      const linkPath = path.join(geminiCliDir, linkName);
+      if (fs.lstatSync(linkPath).isSymbolicLink()) {
+        const target = fs.readlinkSync(linkPath);
+        activeTargets.add(path.resolve(geminiCliDir, target));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  freed += pruneOldEntries(path.join(geminiCliDir, 'log'), {
+    now,
+    maxAgeMs: GEMINI_LOG_MAX_AGE_MS,
+    allowDirs: false,
+    skipPaths: activeTargets,
+  });
+  freed += pruneOldEntries(path.join(geminiCliDir, 'crashes'), {
+    now,
+    maxAgeMs: GEMINI_LOG_MAX_AGE_MS,
+    allowDirs: true,
+  });
+  freed += pruneOldEntries(path.join(geminiCliDir, 'brain'), {
+    now,
+    maxAgeMs: GEMINI_SESSION_MAX_AGE_MS,
+    allowDirs: true,
+  });
+  freed += pruneOldEntries(path.join(geminiCliDir, 'conversations'), {
+    now,
+    maxAgeMs: GEMINI_SESSION_MAX_AGE_MS,
+    allowDirs: false,
+  });
+  return freed;
+}
+
+export function capJsonlFile(filePath, { maxBytes = MAX_MEMORY_JSONL_BYTES, keepBytes = KEEP_MEMORY_JSONL_BYTES } = {}) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return 0;
+    const st = fs.lstatSync(filePath);
+    if (!st.isFile() || st.size <= maxBytes) return 0;
+    const tailLen = Math.min(Math.floor(keepBytes), st.size);
+    const buf = Buffer.alloc(tailLen);
+    const fd = fs.openSync(filePath, 'r');
+    let readBytes = 0;
+    try {
+      while (readBytes < tailLen) {
+        const n = fs.readSync(fd, buf, readBytes, tailLen - readBytes, st.size - tailLen + readBytes);
+        if (n <= 0) break;
+        readBytes += n;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    let slice = buf.subarray(0, readBytes);
+    const firstNl = slice.indexOf(0x0a);
+    if (firstNl !== -1 && firstNl + 1 < slice.length) {
+      slice = slice.subarray(firstNl + 1);
+    }
+    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+    try {
+      fs.writeFileSync(tmp, slice, { mode: 0o600 });
+      fs.renameSync(tmp, filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
+    return Math.max(0, st.size - slice.length);
+  } catch {
+    return 0;
+  }
+}
+
+export function cleanAptArchives(aptArchivesDir) {
+  if (!aptArchivesDir || !fs.existsSync(aptArchivesDir)) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(aptArchivesDir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith('.deb')) continue;
+      const full = path.join(aptArchivesDir, entry.name);
+      try {
+        const st = fs.lstatSync(full);
+        fs.unlinkSync(full);
+        freed += st.size;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function cleanNpmCache(npmCacheDir, { triggerBytes = NPM_CACHE_TRIGGER_BYTES } = {}) {
+  if (!npmCacheDir || !fs.existsSync(npmCacheDir)) return 0;
+  const size = dirSizeBytes(npmCacheDir);
+  if (size <= triggerBytes) return 0;
+  let freed = 0;
+  try {
+    for (const entry of fs.readdirSync(npmCacheDir, { withFileTypes: true })) {
+      const full = path.join(npmCacheDir, entry.name);
+      try {
+        const itemSize = entry.isDirectory() ? dirSizeBytes(full) : fs.lstatSync(full).size;
+        fs.rmSync(full, { recursive: true, force: true });
+        freed += itemSize;
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return freed;
+}
+
+export function readDiskUsage(targetPath) {
+  try {
+    const stat = fs.statfsSync(targetPath);
+    const blockSize = Number(stat.bsize || 4096);
+    const totalBytes = Number(stat.blocks || 0) * blockSize;
+    const freeBytes = Number(stat.bavail ?? stat.bfree ?? 0) * blockSize;
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    const totalMb = Math.round(totalBytes / (1024 * 1024));
+    const freeMb = Math.round(freeBytes / (1024 * 1024));
+    const usedPct = Math.max(0, Math.min(100, Math.round(((totalBytes - freeBytes) / totalBytes) * 100)));
+    return { totalMb, freeMb, usedPct };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Runs tiered on-device housekeeping for PAILA:
+ *  - Tier 1 (every tick): rotate all logs/*.log, prune captures/uploads, prune stale state *.tmp.*, check disk.
+ *  - Tier 2 (daily or under disk pressure): prune $TMPDIR (>48h), state/papers (>14d),
+ *    ~/.gemini/antigravity-cli logs/sessions, cap memory.jsonl.
+ *  - Tier 3 (low-disk gated: free < 2 GB, 6h cooldown): clean APT .deb archives, npm cache (>50 MB), git gc --auto.
+ */
+export async function runHousekeeping({
+  pailaHome,
+  stateDir = path.join(pailaHome, 'state'),
+  repoRoot = '',
+  homeDir = os.homedir(),
+  tmpDir,
+  geminiCliDir,
+  aptArchivesDir,
+  npmCacheDir,
+  nowFn = () => Date.now(),
+  diskUsageFn = readDiskUsage,
+  execFn = null,
+  prune = true,
+  lowDiskFreeMb = LOW_DISK_FREE_MB,
+  diskWarnUsedPct = DISK_WARN_USED_PCT,
+  diskWarnFreeMb = DISK_WARN_FREE_MB,
+} = {}) {
+  const now = nowFn();
+  const byCategory = {
+    logs: 0,
+    artifacts: 0,
+    stateTmp: 0,
+    tmpDir: 0,
+    papers: 0,
+    geminiCli: 0,
+    memoryJsonl: 0,
+    caches: 0,
+  };
+  const actions = [];
+  const warnings = [];
+
+  const disk = diskUsageFn ? diskUsageFn(pailaHome) : null;
+  const lowDisk = Boolean(disk && disk.freeMb < lowDiskFreeMb);
+  const diskWarn = Boolean(disk && (lowDisk || (disk.usedPct >= diskWarnUsedPct && disk.freeMb < diskWarnFreeMb)));
+  if (diskWarn) {
+    warnings.push(`Low disk space (${disk.freeMb} MB free, ${disk.usedPct}% used of ${disk.totalMb} MB)`);
+  }
+
+  let tier2Ran = false;
+  let tier3Ran = false;
+
+  if (prune) {
+    // Resolve optional external paths conservatively so unit tests using /tmp pailaHome never touch host dirs.
+    const inUserHome = isInsideDir(pailaHome, homeDir);
+    const inTermux = isInsideDir(pailaHome, TERMUX_PREFIX_HOME) || path.resolve(pailaHome).startsWith('/data/data/com.termux/');
+    const resolvedTmpDir = tmpDir !== undefined
+      ? tmpDir
+      : (inTermux && fs.existsSync(TERMUX_TMP_DIR) ? TERMUX_TMP_DIR : '');
+    const resolvedGeminiDir = geminiCliDir !== undefined
+      ? geminiCliDir
+      : (inUserHome ? path.join(homeDir, '.gemini', 'antigravity-cli') : '');
+    const resolvedAptDir = aptArchivesDir !== undefined
+      ? aptArchivesDir
+      : (inTermux ? TERMUX_APT_ARCHIVES : '');
+    const resolvedNpmDir = npmCacheDir !== undefined
+      ? npmCacheDir
+      : (inUserHome ? path.join(homeDir, '.npm', '_cacache') : '');
+
+    // Tier 1: every tick
+    byCategory.artifacts += pruneArtifactDir(path.join(pailaHome, 'captures'), { now });
+    byCategory.artifacts += pruneArtifactDir(path.join(pailaHome, 'uploads'), { now });
+    byCategory.logs += rotateLogsDir(path.join(pailaHome, 'logs'));
+    byCategory.stateTmp += pruneStaleStateTmpFiles(stateDir, { now });
+
+    const stateFile = path.join(stateDir, 'housekeeping-state.json');
+    const prevState = readJsonSafe(stateFile) || {};
+    const lastTier2Ms = Number(prevState.lastTier2AtMs || 0);
+    const lastTier3Ms = Number(prevState.lastTier3AtMs || 0);
+    let stateChanged = false;
+    const nextState = { ...prevState };
+
+    // Tier 2: daily (or immediately under low disk pressure)
+    if (lowDisk || (now - lastTier2Ms) >= TIER2_INTERVAL_MS) {
+      tier2Ran = true;
+      byCategory.tmpDir += pruneTmpDir(resolvedTmpDir, { now });
+      byCategory.papers += pruneOldEntries(path.join(stateDir, 'papers'), {
+        now,
+        maxAgeMs: PAPERS_MAX_AGE_MS,
+        allowDirs: true,
+      });
+      byCategory.geminiCli += pruneGeminiCliDir(resolvedGeminiDir, { now });
+      byCategory.memoryJsonl += capJsonlFile(path.join(stateDir, 'memory.jsonl'));
+      nextState.lastTier2AtMs = now;
+      nextState.lastTier2At = new Date(now).toISOString();
+      stateChanged = true;
+    }
+
+    // Tier 3: low-disk gated only (< lowDiskFreeMb free), with 6h cooldown
+    if (lowDisk && (now - lastTier3Ms) >= TIER3_COOLDOWN_MS) {
+      tier3Ran = true;
+      byCategory.caches += cleanAptArchives(resolvedAptDir);
+      byCategory.caches += cleanNpmCache(resolvedNpmDir);
+      if (repoRoot && execFn && fs.existsSync(path.join(repoRoot, '.git'))) {
+        try {
+          await execFn('git', ['-C', repoRoot, 'gc', '--auto']);
+        } catch {
+          // best-effort
+        }
+      }
+      nextState.lastTier3AtMs = now;
+      nextState.lastTier3At = new Date(now).toISOString();
+      stateChanged = true;
+    }
+
+    if (stateChanged) {
+      try {
+        writeJsonAtomic(stateFile, nextState);
+      } catch {
+        // ignore if stateDir is read-only
+      }
+    }
+  }
+
+  const bytesFreed = Object.values(byCategory).reduce((sum, n) => sum + n, 0);
+  if (bytesFreed > 0) {
+    const parts = Object.entries(byCategory)
+      .filter(([, v]) => v > 0)
+      .map(([k, v]) => `${k}=${Math.round(v / 1024)}KB`);
+    actions.push(`Housekeeping freed ${Math.round(bytesFreed / 1024)} KB (${parts.join(', ')})`);
+  }
+  if (tier3Ran) {
+    actions.push(`Triggered low-disk Tier 3 cache cleanup (free=${disk?.freeMb ?? '?'} MB)`);
+  }
+
+  return {
+    bytesFreed,
+    byCategory,
+    disk,
+    tier2Ran,
+    tier3Ran,
+    actions,
+    warnings,
+  };
+}
