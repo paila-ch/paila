@@ -89,6 +89,14 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.PowerGuardActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showOnLockScreen="true"
+            android:turnScreenOn="true" />
+
         <!-- specialUse, not dataSync: targetSdk 35+ caps dataSync FGS at 6h/day, which would kill the always-on bridge. -->
         <service
             android:name=".PailaBridgeService"
