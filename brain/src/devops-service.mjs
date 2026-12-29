@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { registerToolGuard } from './tool-guard.mjs';
 import { PailaUpgradeManager } from './upgrade-manager.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
@@ -263,6 +264,8 @@ export class PailaDevOpsService {
       const mcpHealed = this.#ensureMcpRegistration();
       if (mcpHealed) actions.push('Re-registered global paila-phone MCP server in ~/.gemini/config/mcp_config.json');
 
+      if (this.#ensureToolGuard()) actions.push('Registered agy tool guard in ~/.gemini/config/hooks.json');
+
       // 5. Google & Telegram health
       const google = this.#googleAccount ? this.#googleAccount.getStatus() : null;
       const telegram = this.#telegramChannel ? this.#telegramChannel.getStatus() : null;
@@ -474,9 +477,25 @@ export class PailaDevOpsService {
     return { total: orders.length, done, errors, stuckRunning, recentTimeoutCount };
   }
 
+  #agyMcpConfigPath() {
+    return this.#mcpConfigPath || process.env.PAILA_MCP_CONFIG_PATH || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+  }
+
+  // Phones that update themselves never rerun bootstrap.sh, so the hook is also registered here.
+  #ensureToolGuard() {
+    try {
+      return registerToolGuard({
+        hooksPath: path.join(path.dirname(this.#agyMcpConfigPath()), 'hooks.json'),
+        hookScript: path.join(this.#repoRoot, 'brain', 'src', 'tool-guard-hook.mjs'),
+      });
+    } catch {
+      return false;
+    }
+  }
+
   #ensureMcpRegistration() {
     try {
-      const cfgPath = this.#mcpConfigPath || process.env.PAILA_MCP_CONFIG_PATH || path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+      const cfgPath = this.#agyMcpConfigPath();
       const stdioScript = path.join(this.#repoRoot, 'bridge-client', 'src', 'mcp-stdio.mjs');
       if (!fs.existsSync(stdioScript)) return false;
       let doc = {};

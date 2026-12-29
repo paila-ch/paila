@@ -305,6 +305,9 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.equal(mcpDoc.mcpServers['paila-phone'].env.PAILA_ENV_FILE, envFile);
     assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('bridge-client/src/mcp-stdio.mjs'));
 
+    const hooksDoc = JSON.parse(fs.readFileSync(path.join(path.dirname(mcpConfigPath), 'hooks.json'), 'utf8'));
+    assert.match(hooksDoc['paila-tool-guard'].PreToolUse[0].hooks[0].command, /tool-guard-hook\.mjs'$/);
+
     // An unparseable existing mcp_config.json is never clobbered (it holds other servers).
     const corrupt = '{"mcpServers": {"existing": {"command": "echo",\n';
     fs.writeFileSync(mcpConfigPath, corrupt, 'utf8');

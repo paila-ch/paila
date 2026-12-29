@@ -336,6 +336,19 @@ fs.renameSync(tmp, cfgPath);
 NODE
 }
 
+configure_tool_guard() {
+  [ "$SETUP_MCP" -eq 1 ] || return 0
+  # Next to mcp_config.json: agy reads both from the same directory.
+  local hooks_config
+  hooks_config="$(dirname "${PAILA_MCP_CONFIG_PATH:-$HOME/.gemini/config/mcp_config.json}")/hooks.json"
+  echo "[paila-bootstrap] Registering agy tool guard in $hooks_config..."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] merge paila-tool-guard -> $hooks_config"
+    return 0
+  fi
+  node "$REPO_ROOT/brain/src/tool-guard-hook.mjs" --install "$hooks_config"
+}
+
 configure_paila_adb() {
   [ "$SETUP_ADB" -eq 1 ] || return 0
   is_termux || return 0
@@ -370,6 +383,7 @@ write_env
 configure_termux_boot
 configure_paila_adb
 configure_agy_mcp
+configure_tool_guard
 
 if [ "$DRY_RUN" -eq 0 ]; then
   echo "[paila-bootstrap] Running smoke test..."
