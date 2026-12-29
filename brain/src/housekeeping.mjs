@@ -25,6 +25,21 @@ const TERMUX_PREFIX_HOME = '/data/data/com.termux/files/home';
 const TERMUX_TMP_DIR = '/data/data/com.termux/files/usr/tmp';
 const TERMUX_APT_ARCHIVES = '/data/data/com.termux/cache/apt/archives';
 
+export const ANDROID_CORE_PACKAGES = [
+  'io.paila.bridge',
+  'com.termux',
+  'com.termux.boot',
+  'ch.heuscher.adbtunnel',
+];
+
+const ANDROID_SCRATCH_CLEANUP_CMD = [
+  'COUNT=0',
+  'for f in $(find /data/local/tmp -maxdepth 1 -type f -name "*.apk" -mtime +7 2>/dev/null); do rm -f "$f" && COUNT=$((COUNT+1)); done',
+  'for f in $(find /data/local/tmp -maxdepth 1 -type f \\( -name "*.jpg" -o -name "*.png" -o -name "*.xml" \\) -mtime +1 2>/dev/null); do rm -f "$f" && COUNT=$((COUNT+1)); done',
+  'for f in /sdcard/ui.xml /sdcard/window_dump.xml; do [ -f "$f" ] && [ -n "$(find "$f" -mtime +1 2>/dev/null)" ] && rm -f "$f" && COUNT=$((COUNT+1)); done',
+  'echo "CLEANED=$COUNT"',
+].join('; ');
+
 function readJsonSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -375,6 +390,87 @@ export function readDiskUsage(targetPath) {
 }
 
 /**
+ * Runs Android-level housekeeping via local loopback ADB (127.0.0.1:5555):
+ *  - Tier 2: strict-allowlist scratch cleanup (/data/local/tmp/*.apk|jpg|png|xml, /sdcard/ui.xml|window_dump.xml)
+ *            and Doze battery-whitelist self-heal for core PAILA packages.
+ *  - Tier 3 (low-disk gated): `pm trim-caches 4G` to safely evict expendable OS-wide app caches.
+ */
+export async function runAndroidHousekeeping({
+  adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
+  adbConnected = false,
+  execFn = null,
+  runTier2 = false,
+  runTier3 = false,
+  corePackages = ANDROID_CORE_PACKAGES,
+} = {}) {
+  const result = {
+    ran: false,
+    scratchCleaned: 0,
+    dozeHealed: [],
+    cacheTrimmed: false,
+  };
+  if (!adbConnected || !execFn || (!runTier2 && !runTier3)) return result;
+
+  const env = { ...process.env, TMPDIR: process.env.TMPDIR || TERMUX_TMP_DIR };
+  const adbShell = (cmd) => execFn(adbBinPath, ['-s', '127.0.0.1:5555', 'shell', cmd], { env });
+  result.ran = true;
+
+  if (runTier2) {
+    // 1. Strict-allowlist scratch cleanup
+    try {
+      const out = await adbShell(ANDROID_SCRATCH_CLEANUP_CMD);
+      const m = String(out?.stdout || '').match(/CLEANED=(\d+)/);
+      if (m) result.scratchCleaned = Number(m[1]) || 0;
+    } catch {
+      // best-effort
+    }
+
+    // 2. Doze whitelist self-heal for installed core PAILA packages
+    try {
+      const [wlOut, pkgOut] = await Promise.all([
+        adbShell('dumpsys deviceidle whitelist'),
+        adbShell('pm list packages'),
+      ]);
+      const whitelist = new Set(
+        String(wlOut?.stdout || '')
+          .split(/\r?\n/)
+          .map((line) => line.split(',')[1]?.trim())
+          .filter(Boolean)
+      );
+      const installed = new Set(
+        String(pkgOut?.stdout || '')
+          .split(/\r?\n/)
+          .map((line) => line.replace(/^package:/, '').trim())
+          .filter(Boolean)
+      );
+      for (const pkg of corePackages) {
+        if (installed.has(pkg) && !whitelist.has(pkg)) {
+          try {
+            await adbShell(`dumpsys deviceidle whitelist +${pkg}`);
+            result.dozeHealed.push(pkg);
+          } catch {
+            // best-effort
+          }
+        }
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  if (runTier3) {
+    try {
+      await adbShell('pm trim-caches 4G');
+      result.cacheTrimmed = true;
+    } catch {
+      // best-effort
+    }
+  }
+
+  return result;
+}
+
+/**
  * Runs tiered on-device housekeeping for PAILA:
  *  - Tier 1 (every tick): rotate all logs/*.log, prune captures/uploads, prune stale state *.tmp.*, check disk.
  *  - Tier 2 (daily or under disk pressure): prune $TMPDIR (>48h), state/papers (>14d),
@@ -393,6 +489,8 @@ export async function runHousekeeping({
   nowFn = () => Date.now(),
   diskUsageFn = readDiskUsage,
   execFn = null,
+  adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
+  adbConnected = false,
   prune = true,
   lowDiskFreeMb = LOW_DISK_FREE_MB,
   diskWarnUsedPct = DISK_WARN_USED_PCT,
@@ -421,6 +519,7 @@ export async function runHousekeeping({
 
   let tier2Ran = false;
   let tier3Ran = false;
+  let android = { ran: false, scratchCleaned: 0, dozeHealed: [], cacheTrimmed: false };
 
   if (prune) {
     // Resolve optional external paths conservatively so unit tests using /tmp pailaHome never touch host dirs.
@@ -485,6 +584,16 @@ export async function runHousekeeping({
       stateChanged = true;
     }
 
+    if (tier2Ran || tier3Ran) {
+      android = await runAndroidHousekeeping({
+        adbBinPath,
+        adbConnected,
+        execFn,
+        runTier2: tier2Ran,
+        runTier3: tier3Ran,
+      });
+    }
+
     if (stateChanged) {
       try {
         writeJsonAtomic(stateFile, nextState);
@@ -501,6 +610,15 @@ export async function runHousekeeping({
       .map(([k, v]) => `${k}=${Math.round(v / 1024)}KB`);
     actions.push(`Housekeeping freed ${Math.round(bytesFreed / 1024)} KB (${parts.join(', ')})`);
   }
+  if (android.scratchCleaned > 0) {
+    actions.push(`Android housekeeping removed ${android.scratchCleaned} stale scratch file(s)`);
+  }
+  if (android.dozeHealed.length > 0) {
+    actions.push(`Android Doze whitelist self-healed: ${android.dozeHealed.join(', ')}`);
+  }
+  if (android.cacheTrimmed) {
+    actions.push('Android OS-wide app caches trimmed (pm trim-caches 4G)');
+  }
   if (tier3Ran) {
     actions.push(`Triggered low-disk Tier 3 cache cleanup (free=${disk?.freeMb ?? '?'} MB)`);
   }
@@ -511,6 +629,7 @@ export async function runHousekeeping({
     disk,
     tier2Ran,
     tier3Ran,
+    android,
     actions,
     warnings,
   };

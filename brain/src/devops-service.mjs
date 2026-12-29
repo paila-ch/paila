@@ -229,13 +229,21 @@ export class PailaDevOpsService {
       }
       warnings.push(...batteryWarnings);
 
-      // 2. Tiered on-device housekeeping (logs, artifacts, tmp, state, low-disk cache purge)
+      // 1b. Local Termux self-ADB check (only on Android Termux; needed for Android housekeeping & BMS reboot)
+      const adb = await this.#checkLocalAdb();
+      if (adb.reconnected) {
+        actions.push('Reconnected local loopback ADB on 127.0.0.1:5555');
+      }
+
+      // 2. Tiered on-device housekeeping (logs, artifacts, tmp, state, Android ADB hygiene, low-disk cache purge)
       const housekeeping = await runHousekeeping({
         pailaHome: this.#pailaHome,
         stateDir: this.#stateDir,
         repoRoot: this.#repoRoot,
         nowFn: this.#nowFn,
         execFn: this.#execFn,
+        adbBinPath: this.#adbBinPath,
+        adbConnected: adb.connected5555,
         prune: pruneArtifacts,
         ...this.#housekeepingCfg,
       });
@@ -318,13 +326,7 @@ export class PailaDevOpsService {
         );
       }
 
-      // 7. Local Termux self-ADB check (only on Android Termux)
-      const adb = await this.#checkLocalAdb();
-      if (adb.reconnected) {
-        actions.push('Reconnected local loopback ADB on 127.0.0.1:5555');
-      }
-
-      // 8. Periodic BMS OCV calibration reboot (opt-in, quiet hour, idle only)
+      // 7. Periodic BMS OCV calibration reboot (opt-in, quiet hour, idle only)
       const uptimeSec = Math.round(this.#uptimeFn());
       const bmsReboot = this.#evaluateBmsReboot({ uptimeSec, adb });
       if (bmsReboot.reason === 'adb_disconnected') {

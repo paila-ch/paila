@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   runHousekeeping,
+  runAndroidHousekeeping,
   rotateLogsDir,
   capJsonlFile,
   KEEP_LOG_BYTES,
@@ -291,3 +292,61 @@ test('PailaDevOpsService integrates housekeeping report and rotates tolino-tunne
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Android housekeeping cleans allowlisted scratch files, self-heals Doze whitelist, and runs pm trim-caches only on Tier 3', async () => {
+  const calls = [];
+  const execFn = async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    const shellCmd = args[3] || '';
+    if (shellCmd.includes('CLEANED=')) {
+      return { stdout: 'CLEANED=2\n', stderr: '' };
+    }
+    if (shellCmd === 'dumpsys deviceidle whitelist') {
+      // com.termux is missing from whitelist; ch.heuscher.adbtunnel is not installed
+      return { stdout: 'user,io.paila.bridge,10142\nuser,com.termux.boot,10143\n', stderr: '' };
+    }
+    if (shellCmd === 'pm list packages') {
+      return { stdout: 'package:io.paila.bridge\npackage:com.termux\npackage:com.termux.boot\n', stderr: '' };
+    }
+    return { stdout: '', stderr: '' };
+  };
+
+  // Tier 2 only: cleans scratch + heals com.termux, skips uninstalled adbtunnel, does NOT trim caches
+  const t2 = await runAndroidHousekeeping({
+    adbBinPath: '/fake/adb',
+    adbConnected: true,
+    execFn,
+    runTier2: true,
+    runTier3: false,
+  });
+  assert.equal(t2.ran, true);
+  assert.equal(t2.scratchCleaned, 2);
+  assert.deepEqual(t2.dozeHealed, ['com.termux']);
+  assert.equal(t2.cacheTrimmed, false);
+  assert.ok(calls.some((c) => c[4] === 'dumpsys deviceidle whitelist +com.termux'));
+  assert.equal(calls.some((c) => c[4] === 'dumpsys deviceidle whitelist +ch.heuscher.adbtunnel'), false);
+  assert.equal(calls.some((c) => c[4] === 'pm trim-caches 4G'), false);
+
+  // Tier 3 low-disk: runs pm trim-caches 4G
+  const t3 = await runAndroidHousekeeping({
+    adbBinPath: '/fake/adb',
+    adbConnected: true,
+    execFn,
+    runTier2: false,
+    runTier3: true,
+  });
+  assert.equal(t3.ran, true);
+  assert.equal(t3.cacheTrimmed, true);
+  assert.ok(calls.some((c) => c[4] === 'pm trim-caches 4G'));
+
+  // Disconnected ADB: clean no-op
+  const off = await runAndroidHousekeeping({
+    adbBinPath: '/fake/adb',
+    adbConnected: false,
+    execFn,
+    runTier2: true,
+    runTier3: true,
+  });
+  assert.equal(off.ran, false);
+});
+
