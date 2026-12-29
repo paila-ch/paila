@@ -120,7 +120,9 @@ export class PailaDevOpsService {
       batteryOverMaxMv: Number.isFinite(modeConfig?.batteryOverMaxMv) ? modeConfig.batteryOverMaxMv : 4550,
       batteryTempAlertC: Number.isFinite(modeConfig?.batteryTempAlertC) ? modeConfig.batteryTempAlertC : 41,
     };
-    this.#housekeepingCfg = housekeepingConfig && typeof housekeepingConfig === 'object' ? housekeepingConfig : {};
+    this.#housekeepingCfg = housekeepingConfig && typeof housekeepingConfig === 'object' && !Array.isArray(housekeepingConfig)
+      ? { ...housekeepingConfig }
+      : {};
     this.#onUpgradeApplied = typeof onUpgradeApplied === 'function' ? onUpgradeApplied : null;
     this.#bridgeClient = bridgeClient;
     this.#orderStore = orderStore;
@@ -237,6 +239,7 @@ export class PailaDevOpsService {
 
       // 2. Tiered on-device housekeeping (logs, artifacts, tmp, state, Android ADB hygiene, low-disk cache purge)
       const housekeeping = await runHousekeeping({
+        ...this.#housekeepingCfg,
         pailaHome: this.#pailaHome,
         stateDir: this.#stateDir,
         repoRoot: this.#repoRoot,
@@ -245,7 +248,6 @@ export class PailaDevOpsService {
         adbBinPath: this.#adbBinPath,
         adbConnected: adb.connected5555,
         prune: pruneArtifacts,
-        ...this.#housekeepingCfg,
       });
       const bytesFreed = housekeeping.bytesFreed;
       actions.push(...housekeeping.actions);

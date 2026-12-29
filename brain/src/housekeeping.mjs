@@ -20,6 +20,10 @@ export const LOW_DISK_FREE_MB = 2048;
 export const DISK_WARN_USED_PCT = 90;
 export const DISK_WARN_FREE_MB = 5120;
 export const NPM_CACHE_TRIGGER_BYTES = 50 * 1024 * 1024;
+export const APT_ARCHIVE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const JSONL_LOCK_STALE_MS = 30_000;
+const JSONL_CAP_MAX_RETRIES = 3;
+const ANDROID_PACKAGE_RE = /^[a-zA-Z0-9._]+$/;
 
 const TERMUX_PREFIX_HOME = '/data/data/com.termux/files/home';
 const TERMUX_TMP_DIR = '/data/data/com.termux/files/usr/tmp';
@@ -32,13 +36,15 @@ export const ANDROID_CORE_PACKAGES = [
   'ch.heuscher.adbtunnel',
 ];
 
+// `find -exec` instead of `for f in $(find ...)`: word splitting would delete non-allowlisted files
+// for names containing spaces or globs.
 const ANDROID_SCRATCH_CLEANUP_CMD = [
-  'COUNT=0',
-  'for f in $(find /data/local/tmp -maxdepth 1 -type f -name "*.apk" -mtime +7 2>/dev/null); do rm -f "$f" && COUNT=$((COUNT+1)); done',
-  'for f in $(find /data/local/tmp -maxdepth 1 -type f \\( -name "*.jpg" -o -name "*.png" -o -name "*.xml" \\) -mtime +1 2>/dev/null); do rm -f "$f" && COUNT=$((COUNT+1)); done',
-  'for f in /sdcard/ui.xml /sdcard/window_dump.xml; do [ -f "$f" ] && [ -n "$(find "$f" -mtime +1 2>/dev/null)" ] && rm -f "$f" && COUNT=$((COUNT+1)); done',
-  'echo "CLEANED=$COUNT"',
-].join('; ');
+  'COUNT=$( {',
+  'find /data/local/tmp -maxdepth 1 -type f -name "*.apk" -mtime +7 -exec rm -f {} \\; -print 2>/dev/null;',
+  'find /data/local/tmp -maxdepth 1 -type f \\( -name "*.jpg" -o -name "*.png" -o -name "*.xml" \\) -mtime +1 -exec rm -f {} \\; -print 2>/dev/null;',
+  'find /sdcard/ui.xml /sdcard/window_dump.xml -type f -mtime +1 -exec rm -f {} \\; -print 2>/dev/null;',
+  '} | wc -l ); echo "CLEANED="$COUNT',
+].join(' ');
 
 function readJsonSafe(filePath) {
   try {
@@ -88,6 +94,25 @@ function dirSizeBytes(dirPath) {
     // ignore
   }
   return total;
+}
+
+// A directory's own mtime does not change when nested files are appended to, so age checks
+// must look at the whole tree. Throws if the tree cannot be read (callers then keep it).
+function inspectTree(dirPath) {
+  let newestMtimeMs = fs.lstatSync(dirPath).mtimeMs;
+  let hasProtected = false;
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isSocket() || isProtectedTmpName(entry.name)) hasProtected = true;
+    if (entry.isDirectory()) {
+      const sub = inspectTree(full);
+      newestMtimeMs = Math.max(newestMtimeMs, sub.newestMtimeMs);
+      hasProtected = hasProtected || sub.hasProtected;
+    } else {
+      newestMtimeMs = Math.max(newestMtimeMs, fs.lstatSync(full).mtimeMs);
+    }
+  }
+  return { newestMtimeMs, hasProtected };
 }
 
 export function rotateLogInPlace(logPath, { maxBytes = MAX_LOG_BYTES, keepBytes = KEEP_LOG_BYTES } = {}) {
@@ -211,6 +236,8 @@ export function pruneTmpDir(tmpDir, { now = Date.now(), maxAgeMs = TMP_DIR_MAX_A
           fs.unlinkSync(full);
           freed += st.size;
         } else if (st.isDirectory()) {
+          const tree = inspectTree(full);
+          if (tree.hasProtected || (now - tree.newestMtimeMs) <= maxAgeMs) continue;
           const size = dirSizeBytes(full);
           fs.rmSync(full, { recursive: true, force: true });
           freed += size;
@@ -240,6 +267,7 @@ export function pruneOldEntries(dirPath, { now = Date.now(), maxAgeMs, allowDirs
           fs.unlinkSync(full);
           freed += st.size;
         } else if (allowDirs && st.isDirectory()) {
+          if ((now - inspectTree(full).newestMtimeMs) <= maxAgeMs) continue;
           const size = dirSizeBytes(full);
           fs.rmSync(full, { recursive: true, force: true });
           freed += size;
@@ -293,44 +321,126 @@ export function pruneGeminiCliDir(geminiCliDir, { now = Date.now() } = {}) {
   return freed;
 }
 
-export function capJsonlFile(filePath, { maxBytes = MAX_MEMORY_JSONL_BYTES, keepBytes = KEEP_MEMORY_JSONL_BYTES } = {}) {
-  try {
-    if (!filePath || !fs.existsSync(filePath)) return 0;
-    const st = fs.lstatSync(filePath);
-    if (!st.isFile() || st.size <= maxBytes) return 0;
-    const tailLen = Math.min(Math.floor(keepBytes), st.size);
-    const buf = Buffer.alloc(tailLen);
-    const fd = fs.openSync(filePath, 'r');
-    let readBytes = 0;
+function acquireFileLock(lockPath, { now = Date.now(), staleMs = JSONL_LOCK_STALE_MS } = {}) {
+  for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      while (readBytes < tailLen) {
-        const n = fs.readSync(fd, buf, readBytes, tailLen - readBytes, st.size - tailLen + readBytes);
-        if (n <= 0) break;
-        readBytes += n;
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, `${process.pid}\n`);
+      } finally {
+        fs.closeSync(fd);
       }
-    } finally {
-      fs.closeSync(fd);
-    }
-    let slice = buf.subarray(0, readBytes);
-    const firstNl = slice.indexOf(0x0a);
-    if (firstNl !== -1 && firstNl + 1 < slice.length) {
-      slice = slice.subarray(firstNl + 1);
-    }
-    const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
-    try {
-      fs.writeFileSync(tmp, slice, { mode: 0o600 });
-      fs.renameSync(tmp, filePath);
+      return true;
     } catch (err) {
-      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
-      throw err;
+      if (err?.code !== 'EEXIST') return false;
+      try {
+        const st = fs.lstatSync(lockPath);
+        if ((now - st.mtimeMs) > staleMs) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return false;
     }
-    return Math.max(0, st.size - slice.length);
+  }
+  return false;
+}
+
+function releaseFileLock(lockPath) {
+  try {
+    fs.unlinkSync(lockPath);
   } catch {
-    return 0;
+    // ignore
   }
 }
 
-export function cleanAptArchives(aptArchivesDir) {
+export function capJsonlFile(filePath, {
+  maxBytes = MAX_MEMORY_JSONL_BYTES,
+  keepBytes = KEEP_MEMORY_JSONL_BYTES,
+  now = Date.now(),
+  maxRetries = JSONL_CAP_MAX_RETRIES,
+} = {}) {
+  if (!filePath || !Number.isFinite(keepBytes) || keepBytes <= 0) return 0;
+  const lockPath = `${filePath}.lock`;
+  let locked = false;
+  try {
+    if (!fs.existsSync(filePath)) return 0;
+    locked = acquireFileLock(lockPath, { now });
+    if (!locked) return 0;
+
+    const attempts = Math.max(1, Math.floor(maxRetries));
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const before = fs.lstatSync(filePath);
+      if (!before.isFile() || before.size <= maxBytes) return 0;
+
+      const tailLen = Math.min(Math.floor(keepBytes), before.size);
+      const startOffset = before.size - tailLen;
+      const buf = Buffer.alloc(tailLen);
+      let prevByte = -1;
+      const fd = fs.openSync(filePath, 'r');
+      let readBytes = 0;
+      try {
+        if (startOffset > 0) {
+          const prev = Buffer.alloc(1);
+          if (fs.readSync(fd, prev, 0, 1, startOffset - 1) === 1) {
+            prevByte = prev[0];
+          }
+        }
+        while (readBytes < tailLen) {
+          const n = fs.readSync(fd, buf, readBytes, tailLen - readBytes, startOffset + readBytes);
+          if (n <= 0) break;
+          readBytes += n;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+
+      let slice = buf.subarray(0, readBytes);
+      // Discard incomplete leading record unless we started at a record boundary.
+      if (startOffset > 0 && prevByte !== 0x0a) {
+        const firstNl = slice.indexOf(0x0a);
+        if (firstNl === -1) return 0;
+        slice = slice.subarray(firstNl + 1);
+      }
+      // Discard incomplete trailing record if tail does not end with a newline.
+      if (slice.length > 0 && slice[slice.length - 1] !== 0x0a) {
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl === -1) return 0;
+        slice = slice.subarray(0, lastNl + 1);
+      }
+      if (slice.length === 0 || slice.length >= before.size) return 0;
+
+      const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+      try {
+        fs.writeFileSync(tmp, slice, { mode: 0o600 });
+        const after = fs.lstatSync(filePath);
+        if (
+          after.ino !== before.ino
+          || after.size !== before.size
+          || after.mtimeMs !== before.mtimeMs
+          || after.ctimeMs !== before.ctimeMs
+        ) {
+          try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+          continue;
+        }
+        fs.renameSync(tmp, filePath);
+        return Math.max(0, before.size - slice.length);
+      } catch (err) {
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+    return 0;
+  } catch {
+    return 0;
+  } finally {
+    if (locked) releaseFileLock(lockPath);
+  }
+}
+
+export function cleanAptArchives(aptArchivesDir, { now = Date.now(), maxAgeMs = APT_ARCHIVE_MAX_AGE_MS } = {}) {
   if (!aptArchivesDir || !fs.existsSync(aptArchivesDir)) return 0;
   let freed = 0;
   try {
@@ -339,6 +449,8 @@ export function cleanAptArchives(aptArchivesDir) {
       const full = path.join(aptArchivesDir, entry.name);
       try {
         const st = fs.lstatSync(full);
+        if (!st.isFile()) continue;
+        if (maxAgeMs > 0 && (now - st.mtimeMs) <= maxAgeMs) continue;
         fs.unlinkSync(full);
         freed += st.size;
       } catch {
@@ -444,6 +556,7 @@ export async function runAndroidHousekeeping({
           .filter(Boolean)
       );
       for (const pkg of corePackages) {
+        if (!ANDROID_PACKAGE_RE.test(pkg)) continue;
         if (installed.has(pkg) && !whitelist.has(pkg)) {
           try {
             await adbShell(`dumpsys deviceidle whitelist +${pkg}`);
@@ -522,8 +635,10 @@ export async function runHousekeeping({
   let android = { ran: false, scratchCleaned: 0, dozeHealed: [], cacheTrimmed: false };
 
   if (prune) {
-    // Resolve optional external paths conservatively so unit tests using /tmp pailaHome never touch host dirs.
-    const inUserHome = isInsideDir(pailaHome, homeDir);
+    // Resolve optional external paths conservatively so tests and secondary instances never touch host dirs:
+    // the user's ~/.gemini and ~/.npm are only touched by the default ~/.paila install or inside Termux home.
+    const inUserHome = path.resolve(pailaHome) === path.join(path.resolve(homeDir), '.paila')
+      || (isInsideDir(pailaHome, homeDir) && isInsideDir(pailaHome, TERMUX_PREFIX_HOME));
     const inTermux = isInsideDir(pailaHome, TERMUX_PREFIX_HOME) || path.resolve(pailaHome).startsWith('/data/data/com.termux/');
     const resolvedTmpDir = tmpDir !== undefined
       ? tmpDir
@@ -561,7 +676,7 @@ export async function runHousekeeping({
         allowDirs: true,
       });
       byCategory.geminiCli += pruneGeminiCliDir(resolvedGeminiDir, { now });
-      byCategory.memoryJsonl += capJsonlFile(path.join(stateDir, 'memory.jsonl'));
+      byCategory.memoryJsonl += capJsonlFile(path.join(stateDir, 'memory.jsonl'), { now });
       nextState.lastTier2AtMs = now;
       nextState.lastTier2At = new Date(now).toISOString();
       stateChanged = true;
@@ -570,7 +685,7 @@ export async function runHousekeeping({
     // Tier 3: low-disk gated only (< lowDiskFreeMb free), with 6h cooldown
     if (lowDisk && (now - lastTier3Ms) >= TIER3_COOLDOWN_MS) {
       tier3Ran = true;
-      byCategory.caches += cleanAptArchives(resolvedAptDir);
+      byCategory.caches += cleanAptArchives(resolvedAptDir, { now });
       byCategory.caches += cleanNpmCache(resolvedNpmDir);
       if (repoRoot && execFn && fs.existsSync(path.join(repoRoot, '.git'))) {
         try {
@@ -597,8 +712,8 @@ export async function runHousekeeping({
     if (stateChanged) {
       try {
         writeJsonAtomic(stateFile, nextState);
-      } catch {
-        // ignore if stateDir is read-only
+      } catch (err) {
+        warnings.push(`Failed to persist housekeeping state (${stateFile}): ${err?.message || err}`);
       }
     }
   }

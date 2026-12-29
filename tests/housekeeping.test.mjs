@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   runHousekeeping,
   runAndroidHousekeeping,
-  rotateLogsDir,
   capJsonlFile,
+  APT_ARCHIVE_MAX_AGE_MS,
   KEEP_LOG_BYTES,
   TIER2_INTERVAL_MS,
   TIER3_COOLDOWN_MS,
@@ -134,7 +135,30 @@ test('Tier 2 prunes tmpDir, old papers, allowlisted gemini-cli logs/sessions, an
     fs.symlinkSync('log/cli-active.log', path.join(geminiDir, 'cli.log'));
 
     fs.writeFileSync(path.join(geminiDir, 'brain', 'old-session', 'transcript.jsonl'), 'old-session-data');
+    touchWithAge(path.join(geminiDir, 'brain', 'old-session', 'transcript.jsonl'), 40 * DAY, now);
     touchWithAge(path.join(geminiDir, 'brain', 'old-session'), 40 * DAY, now);
+
+    // Old directory mtime but recently appended nested transcript -> still active, must be kept
+    const activeSession = path.join(geminiDir, 'brain', 'active-session');
+    const activeLogs = path.join(activeSession, 'logs');
+    fs.mkdirSync(activeLogs, { recursive: true });
+    fs.writeFileSync(path.join(activeLogs, 'transcript.jsonl'), 'active-session-data');
+    touchWithAge(path.join(activeLogs, 'transcript.jsonl'), 1 * DAY, now);
+    touchWithAge(activeLogs, 40 * DAY, now);
+    touchWithAge(activeSession, 40 * DAY, now);
+
+    // tmpDir directories: stale one removed, ones with fresh or protected content kept
+    const tmpDirCase = (name, file, fileAge) => {
+      const dir = path.join(tmpDir, name);
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, file), 'x');
+      touchWithAge(path.join(dir, file), fileAge, now);
+      touchWithAge(dir, 5 * DAY, now);
+      return dir;
+    };
+    const staleDir = tmpDirCase('stale-dir', 'a.bin', 5 * DAY);
+    const busyDir = tmpDirCase('busy-dir', 'a.bin', 60 * 60 * 1000);
+    const pidDir = tmpDirCase('pid-dir', 'svc.pid', 5 * DAY);
     fs.writeFileSync(path.join(geminiDir, 'brain', 'new-session', 'transcript.jsonl'), 'new-session-data');
     touchWithAge(path.join(geminiDir, 'brain', 'new-session'), 2 * DAY, now);
 
@@ -164,10 +188,18 @@ test('Tier 2 prunes tmpDir, old papers, allowlisted gemini-cli logs/sessions, an
     assert.equal(fs.existsSync(oldLog), false);
     assert.equal(fs.existsSync(path.join(geminiDir, 'brain', 'old-session')), false);
     assert.equal(fs.existsSync(path.join(geminiDir, 'brain', 'new-session')), true);
+    assert.equal(fs.existsSync(activeSession), true);
+    assert.equal(fs.existsSync(staleDir), false);
+    assert.equal(fs.existsSync(busyDir), true);
+    assert.equal(fs.existsSync(pidDir), true);
 
-    const capped = fs.readFileSync(memFile, 'utf8').trim().split('\n');
+    const rawCapped = fs.readFileSync(memFile, 'utf8');
+    assert.ok(rawCapped.endsWith('\n'));
+    const capped = rawCapped.trim().split('\n');
     assert.ok(capped.length > 0);
-    assert.doesNotThrow(() => JSON.parse(capped[0]));
+    for (const entryLine of capped) {
+      assert.doesNotThrow(() => JSON.parse(entryLine));
+    }
     assert.ok(fs.statSync(memFile).size <= 2.5 * 1024 * 1024);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -188,11 +220,17 @@ test('Tier 3 is gated behind low free disk (< 2 GB), cleans APT .deb + npm cache
   fs.mkdirSync(path.join(fakeRepo, '.git'), { recursive: true });
 
   try {
-    const debFile = path.join(aptDir, 'nodejs_22.deb');
+    const DAY = 24 * 60 * 60 * 1000;
+    const oldDebFile = path.join(aptDir, 'nodejs_20.deb');
+    const freshDebFile = path.join(aptDir, 'nodejs_22.deb');
     const aptLock = path.join(aptDir, 'lock');
-    fs.writeFileSync(debFile, Buffer.alloc(128 * 1024, 9));
+    const npmBlob = path.join(npmDir, 'blob.bin');
+    fs.writeFileSync(oldDebFile, Buffer.alloc(128 * 1024, 9));
+    fs.writeFileSync(freshDebFile, Buffer.alloc(128 * 1024, 8));
+    touchWithAge(oldDebFile, APT_ARCHIVE_MAX_AGE_MS + DAY, now);
+    touchWithAge(freshDebFile, 2 * 60 * 60 * 1000, now);
     fs.writeFileSync(aptLock, '');
-    fs.writeFileSync(path.join(npmDir, 'blob.bin'), Buffer.alloc(1024, 7));
+    fs.writeFileSync(npmBlob, Buffer.alloc(1024, 7));
 
     const gitCalls = [];
     const execFn = async (cmd, args) => {
@@ -212,10 +250,11 @@ test('Tier 3 is gated behind low free disk (< 2 GB), cleans APT .deb + npm cache
       execFn,
     });
     assert.equal(healthy.tier3Ran, false);
-    assert.equal(fs.existsSync(debFile), true);
+    assert.equal(fs.existsSync(oldDebFile), true);
+    assert.equal(fs.existsSync(freshDebFile), true);
     assert.equal(gitCalls.length, 0);
 
-    // Low free disk (< 2048 MB) -> Tier 3 runs + emits warning
+    // Low free disk (< 2048 MB) -> Tier 3 runs + emits warning; removes expired .deb, preserves recent .deb & lock & small npm cache
     const low = await runHousekeeping({
       pailaHome: root,
       stateDir,
@@ -227,8 +266,10 @@ test('Tier 3 is gated behind low free disk (< 2 GB), cleans APT .deb + npm cache
       execFn,
     });
     assert.equal(low.tier3Ran, true);
-    assert.equal(fs.existsSync(debFile), false);
+    assert.equal(fs.existsSync(oldDebFile), false);
+    assert.equal(fs.existsSync(freshDebFile), true);
     assert.equal(fs.existsSync(aptLock), true);
+    assert.equal(fs.existsSync(npmBlob), true);
     assert.equal(gitCalls.length, 1);
     assert.deepEqual(gitCalls[0], ['git', '-C', fakeRepo, 'gc', '--auto']);
     assert.ok(low.warnings.some((w) => w.includes('Low disk space (1200 MB free')));
@@ -311,13 +352,14 @@ test('Android housekeeping cleans allowlisted scratch files, self-heals Doze whi
     return { stdout: '', stderr: '' };
   };
 
-  // Tier 2 only: cleans scratch + heals com.termux, skips uninstalled adbtunnel, does NOT trim caches
+  // Tier 2 only: cleans scratch + heals com.termux, skips uninstalled adbtunnel & invalid pkg name, does NOT trim caches
   const t2 = await runAndroidHousekeeping({
     adbBinPath: '/fake/adb',
     adbConnected: true,
     execFn,
     runTier2: true,
     runTier3: false,
+    corePackages: ['io.paila.bridge', 'com.termux', 'ch.heuscher.adbtunnel', 'bad;id'],
   });
   assert.equal(t2.ran, true);
   assert.equal(t2.scratchCleaned, 2);
@@ -325,6 +367,7 @@ test('Android housekeeping cleans allowlisted scratch files, self-heals Doze whi
   assert.equal(t2.cacheTrimmed, false);
   assert.ok(calls.some((c) => c[4] === 'dumpsys deviceidle whitelist +com.termux'));
   assert.equal(calls.some((c) => c[4] === 'dumpsys deviceidle whitelist +ch.heuscher.adbtunnel'), false);
+  assert.equal(calls.some((c) => String(c[4]).includes('bad;id')), false);
   assert.equal(calls.some((c) => c[4] === 'pm trim-caches 4G'), false);
 
   // Tier 3 low-disk: runs pm trim-caches 4G
@@ -348,5 +391,219 @@ test('Android housekeeping cleans allowlisted scratch files, self-heals Doze whi
     runTier3: true,
   });
   assert.equal(off.ran, false);
+});
+
+test('Android scratch cleanup only removes allowlisted names, including names with spaces', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-hk-scratch-'));
+  const scratch = path.join(root, 'scratch');
+  const sdcard = path.join(root, 'sdcard');
+  const DAY = 24 * 60 * 60 * 1000;
+  fs.mkdirSync(scratch);
+  fs.mkdirSync(sdcard);
+  try {
+    const add = (dir, name, ageDays) => {
+      fs.writeFileSync(path.join(dir, name), 'x');
+      touchWithAge(path.join(dir, name), ageDays * DAY, Date.now());
+    };
+    add(scratch, 'foo bar.apk', 20);
+    add(scratch, 'foo', 20);
+    add(scratch, 'fresh.apk', 3);
+    add(scratch, 'shot.png', 5);
+    add(scratch, 'server.jar', 20);
+    add(sdcard, 'ui.xml', 5);
+    add(sdcard, 'keep.xml', 5);
+
+    // Run the real shell command against sandboxed directories
+    const execFn = async (_cmd, args) => {
+      if (!args[3].includes('CLEANED=')) return { stdout: '' };
+      const cmd = args[3].replaceAll('/data/local/tmp', scratch).replaceAll('/sdcard', sdcard);
+      return { stdout: execFileSync('sh', ['-c', cmd], { encoding: 'utf8' }) };
+    };
+    const res = await runAndroidHousekeeping({ adbConnected: true, execFn, runTier2: true });
+    assert.equal(res.scratchCleaned, 3);
+    assert.deepEqual(fs.readdirSync(scratch).sort(), ['foo', 'fresh.apk', 'server.jar']);
+    assert.deepEqual(fs.readdirSync(sdcard), ['keep.xml']);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('default paths: ~/.gemini is pruned for ~/.paila only, not for other homes under $HOME', async () => {
+  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-hk-home-'));
+  const now = Date.UTC(2026, 11, 29, 6, 0, 0);
+  const logDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'log');
+  const oldLog = path.join(logDir, 'cli-old.log');
+  fs.mkdirSync(logDir, { recursive: true });
+  fs.writeFileSync(oldLog, 'old');
+  touchWithAge(oldLog, 20 * 24 * 60 * 60 * 1000, now);
+  try {
+    const run = (name) => runHousekeeping({
+      pailaHome: path.join(homeDir, name),
+      homeDir,
+      tmpDir: '',
+      nowFn: () => now,
+      diskUsageFn: () => ({ totalMb: 24000, freeMb: 20000, usedPct: 17 }),
+    });
+    await run('tmp-test-instance');
+    assert.equal(fs.existsSync(oldLog), true);
+    await run('.paila');
+    assert.equal(fs.existsSync(oldLog), false);
+  } finally {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  }
+});
+
+test('capJsonlFile handles oversized/no-newline/trailing-partial records, locks, and concurrent appends', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-hk-jsonl-'));
+  const now = Date.UTC(2026, 11, 29, 6, 0, 0);
+
+  try {
+    // 1. Trailing incomplete record is discarded; every retained line is valid JSONL
+    const partialFile = path.join(root, 'partial.jsonl');
+    const validLine = JSON.stringify({ n: 1, pad: 'a'.repeat(80) }) + '\n';
+    fs.writeFileSync(partialFile, validLine.repeat(30) + '{"partial":true');
+    const freedPartial = capJsonlFile(partialFile, { maxBytes: 1000, keepBytes: 600, now });
+    assert.ok(freedPartial > 0);
+    const partialContent = fs.readFileSync(partialFile, 'utf8');
+    assert.ok(partialContent.endsWith('\n'));
+    assert.equal(partialContent.includes('partial'), false);
+    for (const ln of partialContent.trim().split('\n')) {
+      assert.doesNotThrow(() => JSON.parse(ln));
+    }
+
+    // 2. Single oversized record with no newline -> left untouched (no corruption)
+    const noNlFile = path.join(root, 'no-nl.jsonl');
+    const noNlData = JSON.stringify({ blob: 'x'.repeat(2000) });
+    fs.writeFileSync(noNlFile, noNlData);
+    assert.equal(capJsonlFile(noNlFile, { maxBytes: 500, keepBytes: 400, now }), 0);
+    assert.equal(fs.readFileSync(noNlFile, 'utf8'), noNlData);
+
+    // 3. Single oversized record whose only newline is the final byte -> left untouched
+    const oneNlFile = path.join(root, 'one-nl.jsonl');
+    const oneNlData = JSON.stringify({ blob: 'y'.repeat(2000) }) + '\n';
+    fs.writeFileSync(oneNlFile, oneNlData);
+    assert.equal(capJsonlFile(oneNlFile, { maxBytes: 500, keepBytes: 400, now }), 0);
+    assert.equal(fs.readFileSync(oneNlFile, 'utf8'), oneNlData);
+
+    // 4. Active lockfile prevents capping; stale lockfile is reclaimed and cleaned up
+    const lockedFile = path.join(root, 'locked.jsonl');
+    const lockPath = `${lockedFile}.lock`;
+    fs.writeFileSync(lockedFile, validLine.repeat(30));
+    fs.writeFileSync(lockPath, '99999\n');
+    touchWithAge(lockPath, 1000, now);
+    assert.equal(capJsonlFile(lockedFile, { maxBytes: 1000, keepBytes: 600, now }), 0);
+    assert.equal(fs.existsSync(lockPath), true);
+
+    touchWithAge(lockPath, 60_000, now);
+    assert.ok(capJsonlFile(lockedFile, { maxBytes: 1000, keepBytes: 600, now }) > 0);
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // 5. Concurrent append between read and rename triggers retry and preserves appended line
+    const raceFile = path.join(root, 'race.jsonl');
+    fs.writeFileSync(raceFile, validLine.repeat(30));
+    const appendedLine = JSON.stringify({ concurrent: 'kept-safe' }) + '\n';
+    const origWriteFileSync = fs.writeFileSync;
+    let injected = false;
+    fs.writeFileSync = (target, data, opts) => {
+      const ret = origWriteFileSync(target, data, opts);
+      if (!injected && typeof target === 'string' && target.startsWith(`${raceFile}.tmp.`)) {
+        injected = true;
+        fs.appendFileSync(raceFile, appendedLine);
+      }
+      return ret;
+    };
+    try {
+      const freedRace = capJsonlFile(raceFile, { maxBytes: 1000, keepBytes: 600, now });
+      assert.ok(freedRace > 0);
+    } finally {
+      fs.writeFileSync = origWriteFileSync;
+    }
+    assert.equal(injected, true);
+    const raceContent = fs.readFileSync(raceFile, 'utf8');
+    assert.ok(raceContent.includes('"concurrent":"kept-safe"'));
+    for (const ln of raceContent.trim().split('\n')) {
+      assert.doesNotThrow(() => JSON.parse(ln));
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('runHousekeeping persists state when stateDir is missing and warns when stateDir is unwritable', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-hk-state-'));
+  const missingStateDir = path.join(root, 'nested', 'state');
+  const blockedStateDir = path.join(root, 'blocked-state');
+  const now = Date.UTC(2026, 11, 29, 6, 0, 0);
+
+  try {
+    // Missing stateDir is created and housekeeping-state.json persisted
+    const first = await runHousekeeping({
+      pailaHome: root,
+      stateDir: missingStateDir,
+      nowFn: () => now,
+      diskUsageFn: () => ({ totalMb: 24000, freeMb: 20000, usedPct: 17 }),
+    });
+    assert.equal(first.tier2Ran, true);
+    assert.equal(fs.existsSync(path.join(missingStateDir, 'housekeeping-state.json')), true);
+
+    const second = await runHousekeeping({
+      pailaHome: root,
+      stateDir: missingStateDir,
+      nowFn: () => now + 30 * 60 * 1000,
+      diskUsageFn: () => ({ totalMb: 24000, freeMb: 20000, usedPct: 17 }),
+    });
+    assert.equal(second.tier2Ran, false);
+
+    // Blocked stateDir (regular file) cannot persist state -> emits warning without throwing
+    fs.writeFileSync(blockedStateDir, 'not-a-directory');
+    const unwritable = await runHousekeeping({
+      pailaHome: root,
+      stateDir: blockedStateDir,
+      nowFn: () => now,
+      diskUsageFn: () => ({ totalMb: 24000, freeMb: 20000, usedPct: 17 }),
+    });
+    assert.equal(unwritable.tier2Ran, true);
+    assert.ok(unwritable.warnings.some((w) => w.includes('Failed to persist housekeeping state')));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('PailaDevOpsService housekeepingConfig cannot override pruneArtifacts or stateDir', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-devops-hk-cfg-'));
+  const stateDir = path.join(root, 'state');
+  const otherStateDir = path.join(root, 'other-state');
+  const logsDir = path.join(root, 'logs');
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(otherStateDir, { recursive: true });
+  fs.mkdirSync(logsDir, { recursive: true });
+
+  const bigLog = path.join(logsDir, 'brain.log');
+  fs.writeFileSync(bigLog, Buffer.alloc(2 * 1024 * 1024, 65));
+
+  try {
+    const devops = new PailaDevOpsService({
+      stateDir,
+      pailaHome: root,
+      mcpConfigPath: path.join(root, 'mcp_config.json'),
+      housekeepingConfig: {
+        prune: true,
+        stateDir: otherStateDir,
+        diskUsageFn: () => ({ totalMb: 24000, freeMb: 21000, usedPct: 14 }),
+      },
+    });
+    const skipped = await devops.runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(skipped.bytesFreed, 0);
+    assert.equal(fs.statSync(bigLog).size, 2 * 1024 * 1024);
+    assert.equal(fs.existsSync(path.join(otherStateDir, 'housekeeping-state.json')), false);
+
+    const ran = await devops.runCheck({ applyUpdates: false, pruneArtifacts: true });
+    assert.equal(fs.statSync(bigLog).size, KEEP_LOG_BYTES);
+    assert.ok(ran.bytesFreed > 1024 * 1024);
+    assert.equal(fs.existsSync(path.join(stateDir, 'housekeeping-state.json')), true);
+    assert.equal(fs.existsSync(path.join(otherStateDir, 'housekeeping-state.json')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
