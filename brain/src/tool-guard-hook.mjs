@@ -19,9 +19,12 @@ const stateDir = process.env.PAILA_STATE_DIR
   || path.join(process.env.PAILA_HOME || path.join(os.homedir(), '.paila'), 'state');
 const logFile = path.join(stateDir, 'tool-guard.jsonl');
 
+const VALID_MODES = new Set(['log', 'block', 'off']);
+
 function readMode() {
   try {
-    return JSON.parse(fs.readFileSync(path.join(stateDir, 'tool-guard.json'), 'utf8')).mode;
+    const mode = JSON.parse(fs.readFileSync(path.join(stateDir, 'tool-guard.json'), 'utf8'))?.mode;
+    return VALID_MODES.has(mode) ? mode : 'log';
   } catch {
     return 'log';
   }
@@ -29,6 +32,7 @@ function readMode() {
 
 function logHit(entry) {
   try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     if (fs.existsSync(logFile) && fs.statSync(logFile).size > MAX_LOG_BYTES) fs.renameSync(logFile, `${logFile}.1`);
     fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
   } catch {
@@ -47,7 +51,11 @@ function runHook() {
 }
 
 function report() {
-  const lines = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const lines = fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).flatMap((l) => {
+      try { return [JSON.parse(l)]; } catch { return []; }
+    })
+    : [];
   console.log(`mode: ${readMode()}, hits: ${lines.length}`);
   for (const l of lines.slice(-30)) console.log(`${l.at} ${l.rule}: ${l.detail}`);
 }

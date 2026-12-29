@@ -39,27 +39,41 @@ function skipSubstitution(src, i) {
 
 /**
  * Split shell source into simple commands. Heredoc bodies and the insides of
- * `$(...)`, `<(...)` and backticks are dropped: their output is captured.
- * @returns {{words: string[], toFile: boolean, pipedTo: boolean}[]}
+ * `$(...)`, `<(...)` and backticks leave the words, since their output is
+ * captured; `captured` keeps their source for commands that print it again.
+ * @returns {{words: string[], inputs: string[], captured: string[], toFile: boolean, pipedTo: boolean}[]}
  */
 export function parseCommands(src) {
   const commands = [];
   let words = [];
+  let inputs = [];
+  let captured = [];
   let word = null;
   let toFile = false;
-  let skipTarget = false;
+  let target = 'word';
   let heredocs = [];
+  const substitute = (start) => {
+    const end = skipSubstitution(src, start);
+    captured.push(src.slice(start, end - 1));
+    word = (word ?? '') + '$()';
+    return end;
+  };
   const endWord = () => {
-    if (word !== null && !skipTarget) words.push(word);
-    if (word !== null) skipTarget = false;
+    if (word !== null) {
+      if (target === 'input') inputs.push(word);
+      else if (target === 'word') words.push(word);
+      target = 'word';
+    }
     word = null;
   };
   const endCommand = (pipedTo = false) => {
     endWord();
-    if (words.length) commands.push({ words, toFile, pipedTo });
+    if (words.length) commands.push({ words, inputs, captured, toFile, pipedTo });
     words = [];
+    inputs = [];
+    captured = [];
     toFile = false;
-    skipTarget = false;
+    target = 'word';
   };
   let i = 0;
   while (i < src.length) {
@@ -77,20 +91,24 @@ export function parseCommands(src) {
       word = word ?? '';
       for (i++; i < src.length && src[i] !== '"';) {
         if (src[i] === '\\') { word += src[i + 1] ?? ''; i += 2; }
-        else if (src.startsWith('$(', i)) { i = skipSubstitution(src, i + 2); word += '$()'; }
+        else if (src.startsWith('$(', i)) i = substitute(i + 2);
         else word += src[i++];
       }
       i++;
     } else if (rest === '$(' || rest === '<(' || rest === '>(') {
-      i = skipSubstitution(src, i + 2);
-      word = (word ?? '') + '$()';
+      i = substitute(i + 2);
     } else if (c === '`') {
       const end = src.indexOf('`', i + 1);
+      captured.push(src.slice(i + 1, end === -1 ? src.length : end));
       i = end === -1 ? src.length : end + 1;
       word = (word ?? '') + '$()';
     } else if (c === '#' && word === null) {
       while (i < src.length && src[i] !== '\n') i++;
-    } else if (rest === '<<' && src[i + 2] !== '<') {
+    } else if (rest === '<<' && src[i + 2] === '<') {
+      endWord();
+      i += 3;
+      target = 'skip';
+    } else if (rest === '<<') {
       endWord();
       const m = /^<<(-?)\s*(["']?)([\w.-]+)\2/.exec(src.slice(i, i + 80));
       if (m) heredocs.push({ dash: m[1] === '-', tag: m[3] });
@@ -103,10 +121,13 @@ export function parseCommands(src) {
       if (rest === '&>' && src[i] === '>') i++;
       if (src[i] === '&') i++; // 2>&1 duplicates, it does not leave the transcript
       else if (fd === '1') toFile = !/^\s*\/dev\/(?:stdout|stderr|tty)\b/.test(src.slice(i, i + 20));
-      skipTarget = true;
-    } else if (c === '<') { // the input file counts as an argument
+      target = 'skip';
+    } else if (c === '<') {
+      if (/^\d$/.test(word ?? '')) word = null;
       endWord();
       i++;
+      if (src[i] === '&') { i++; target = 'skip'; }
+      else { if (src[i] === '>') i++; target = 'input'; }
     } else if (c === '\n') {
       endCommand();
       i++;
@@ -140,38 +161,120 @@ export function parseCommands(src) {
   return commands;
 }
 
-const KEYWORDS = new Set(['do', 'then', 'else', 'if', 'while', 'until', 'elif', '{', '!', 'time']);
-const WRAPPERS = new Set(['sudo', 'env', 'nohup', 'command', 'nice', 'timeout', 'stdbuf', 'ionice']);
+const KEYWORDS = new Set(['do', 'then', 'else', 'if', 'while', 'until', 'elif', '{', '!']);
+const WRAPPERS = new Set(['time', 'xargs', 'sudo', 'env', 'nohup', 'command', 'nice', 'timeout', 'stdbuf', 'ionice']);
+const WRAPPER_VALUE_FLAGS = {
+  sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-U', '--user', '--group', '--chdir']),
+  env: new Set(['-u', '-C', '--unset', '--chdir']),
+  timeout: new Set(['-k', '-s', '--kill-after', '--signal']),
+  nice: new Set(['-n', '--adjustment']),
+  stdbuf: new Set(['-i', '-o', '-e', '--input', '--output', '--error']),
+  xargs: new Set(['-I', '-n', '-P', '-L', '-d', '-s', '-a', '-E']),
+  ionice: new Set(['-c', '-n', '--class', '--classdata']),
+};
 
 /** Drop `do`, `VAR=x`, `sudo`, `timeout 20` and the like in front of a program. */
 function unwrap(words) {
   let i = 0;
-  let wrapped = false;
+  let wrapper = null;
   for (; i < words.length; i++) {
     const w = words[i];
-    if (WRAPPERS.has(path.basename(w))) wrapped = true;
-    else if (!KEYWORDS.has(w) && !/^\w+=/.test(w) && !(wrapped && /^(?:-|\d+[smh]?$)/.test(w))) break;
+    const base = path.basename(w);
+    if (base === 'command' && words[i + 1] && /^-[A-Za-z]*[vV]/.test(words[i + 1])) break;
+    if (WRAPPERS.has(base)) wrapper = base;
+    else if (WRAPPER_VALUE_FLAGS[wrapper]?.has(w)) i++;
+    else if (!KEYWORDS.has(w) && !/^\w+=/.test(w) && !(wrapper && /^(?:-|\d+(?:\.\d+)?[smhd]?$)/.test(w))) break;
   }
   return words.slice(i);
 }
 
-const PRINTERS = new Set(['cat', 'less', 'more', 'head', 'tail', 'bat', 'nl', 'tac', 'strings', 'xxd', 'od', 'hexdump', 'base64', 'cut', 'sort', 'jq']);
+const PRINTERS = new Set(['cat', 'less', 'more', 'head', 'tail', 'bat', 'nl', 'tac', 'strings', 'xxd', 'od', 'hexdump', 'base64', 'cut', 'sort', 'jq', 'diff']);
 const FILTERS = new Set(['grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk']);
-const shortFlag = (args, letters) => args.some(a => new RegExp(`^-[A-Za-z]*[${letters}]`).test(a));
+const FILTER_VALUE_FLAGS = {
+  grep: new Set(['-e', '-f', '-m', '-A', '-B', '-C', '--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--include', '--exclude', '--exclude-dir']),
+  rg: new Set(['-e', '-f', '-m', '-A', '-B', '-C', '-g', '-t', '-T', '--regexp', '--file', '--max-count', '--after-context', '--before-context', '--context', '--glob', '--type', '--type-not']),
+  sed: new Set(['-e', '-f', '--expression', '--file']),
+  awk: new Set(['-f', '-F', '-v', '--file', '--field-separator', '--assign']),
+  jq: new Set(['-f', '--from-file', '--indent']),
+};
+const FILTER_SHORT_VAL = { grep: /[efmABC]/, rg: /[efmABCgtT]/, sed: /[ef]/, awk: /[fFv]/, jq: /[f]/ };
+const LONG_PATTERN = /^--(regexp|expression|file|from-file)(?:=(.*))?$/;
+
+/**
+ * Whether one of the short flags `letters` is set. Letters in `valued` take a
+ * value, so `-eTOKEN` is a pattern and not a bundle of flags.
+ */
+function shortFlag(args, letters, valued = null) {
+  for (let j = 0; j < args.length && args[j] !== '--'; j++) {
+    const bundle = /^-([A-Za-z]+)/.exec(args[j])?.[1] ?? '';
+    const at = valued ? bundle.search(valued) : -1;
+    if ([...(at === -1 ? bundle : bundle.slice(0, at))].some((ch) => letters.includes(ch))) return true;
+    if ((at !== -1 && at === args[j].length - 2) || /^--(?:regexp|expression|file)$/.test(args[j])) j++;
+  }
+  return false;
+}
+
+/** Split a reader's arguments into its patterns ('' for one kept in a file) and its input files. */
+function splitArgs(name, args) {
+  if (!FILTERS.has(name) && name !== 'jq') {
+    const dash = args.indexOf('--');
+    const flags = dash === -1 ? args : args.slice(0, dash);
+    return { patterns: [], files: [...flags.filter((a) => !a.startsWith('-')), ...(dash === -1 ? [] : args.slice(dash + 1))] };
+  }
+  const key = name === 'egrep' || name === 'fgrep' ? 'grep' : name;
+  const files = [];
+  const patterns = [];
+  for (let j = 0; j < args.length; j++) {
+    const a = args[j];
+    if (a === '--') { files.push(...args.slice(j + 1)); break; }
+    if (!a.startsWith('-') || a === '-') { files.push(a); continue; }
+    const long = LONG_PATTERN.exec(a);
+    if (long) {
+      const value = long[2] ?? args[++j] ?? '';
+      patterns.push(long[1].endsWith('file') ? '' : value);
+    } else if (key === 'jq' && /^--(?:arg|argjson|slurpfile|rawfile)$/.test(a)) j += 2;
+    else if (FILTER_VALUE_FLAGS[key].has(a) && a.startsWith('--')) j++;
+    else if (a[1] !== '-') {
+      const at = a.slice(1).search(FILTER_SHORT_VAL[key]);
+      if (at === -1) continue;
+      const value = a.slice(at + 2) || (args[++j] ?? '');
+      if (a[at + 1] === 'e') patterns.push(value);
+      else if (a[at + 1] === 'f') patterns.push('');
+    }
+  }
+  if (!patterns.length && files.length) patterns.push(files.shift());
+  return { patterns, files };
+}
+
+/** Whether a sed script cuts the value off and does not put it back with `&` or `\2`. */
+function sedMasks(script) {
+  const m = /(?:^|[\s;\d$,/])s([^\s\\\w])(?:(?!\1).)*=\\?\)?\.[*+](?:(?!\1).)*\1((?:(?!\1).)*)\1/.exec(script);
+  return Boolean(m) && !/&|\\[02-9]/.test(m[2]);
+}
 
 /** Whether this command's output keeps names or counts but no values. */
 function hidesValues(words) {
   const [prog, ...args] = words;
   const name = path.basename(prog || '');
   if (['wc', 'md5sum', 'sha256sum', 'sha1sum'].includes(name)) return true;
-  if (name === 'cut') return /(?:^| )-d ?= .*-f ?1(?: |$)/.test(`${args.join(' ')} `);
-  if (['grep', 'egrep', 'fgrep', 'rg'].includes(name)) {
-    if (shortFlag(args, 'cqlL') || args.some(a => /^--(?:count|quiet|files-with)/.test(a))) return true;
-    // `grep -o '^KEY='` prints the name; `grep -o 'KEY=.*'` prints the value.
-    return shortFlag(args, 'o') && args.some(a => /^\^[\w|^()[\]*+?\\-]+=?$/.test(a) || /^[\w^(][\w|^()[\]*+?\\-]*=$/.test(a));
+  if (name === 'cut') {
+    const joined = ` ${args.join(' ')} `;
+    return / -d ?= /.test(joined) && / -f ?1 /.test(joined);
   }
-  if (name === 'sed') return shortFlag(args, 'i') || args.some(a => /=\.[*+]/.test(a) || /=\)\.[*+]/.test(a));
-  if (name === 'awk') return args.some(a => /^-F=?=?$/.test(a)) && args.some(a => /print \$1\s*\}/.test(a));
+  if (['grep', 'egrep', 'fgrep', 'rg'].includes(name)) {
+    if (shortFlag(args, 'cqlL', FILTER_SHORT_VAL.grep) || args.some(a => /^--(?:count|quiet|files-with)/.test(a))) return true;
+    // `grep -o '^KEY='` prints the name; `grep -o 'KEY=.*'` prints the value.
+    const { patterns } = splitArgs(name, args);
+    return shortFlag(args, 'o', FILTER_SHORT_VAL.grep) && patterns.length > 0 && patterns.every(a => /^\^[\w|^()[\]*+?\\-]+=?$/.test(a) || /^[\w^(][\w|^()[\]*+?\\-]*=$/.test(a));
+  }
+  if (name === 'sed') {
+    return shortFlag(args, 'i', FILTER_SHORT_VAL.sed) || args.some(a => /^--in-place(?:=|$)/.test(a))
+      || splitArgs(name, args).patterns.some(sedMasks);
+  }
+  if (name === 'awk') {
+    return args.some((a, idx) => a === '-F=' || (a === '-F' && args[idx + 1] === '='))
+      && args.some(a => /print \$1\s*;?\s*\}/.test(a) && !/\$[02-9]|\$NF/.test(a));
+  }
   return false;
 }
 
@@ -186,8 +289,13 @@ const SECRET_VAR = /TOKEN|SECRET|PASSWORD|API_KEY|_KEY$|_PIN$/;
 function dumpsEnv(raw, words) {
   const name = path.basename(words[0] || '');
   const args = words.slice(1);
-  if (name === 'printenv') return args.length === 0 || args.some((a) => SECRET_VAR.test(a));
-  if (name === 'export' || name === 'declare') return args.length > 0 && args.every((a) => /^-[px]+$/.test(a));
+  if (name === 'printenv') {
+    return args.every((a) => a === '-0' || a === '--null') || args.some((a) => SECRET_VAR.test(a));
+  }
+  if (name === 'export' || name === 'declare') {
+    return args.every((a) => /^-[px]+$/.test(a))
+      || (name === 'declare' && shortFlag(args, 'p') && args.some((a) => SECRET_VAR.test(a)));
+  }
   if (name === 'set') return args.length === 0;
   if (name === 'echo' || name === 'printf') {
     return args.some((a) => [...a.matchAll(/\$\{?(\w+)/g)].some((m) => SECRET_VAR.test(m[1])));
@@ -205,8 +313,8 @@ function staysHidden(commands, from) {
     const stage = unwrap(commands[k].words);
     const name = path.basename(stage[0] || '');
     if (commands[k].toFile || hidesValues(stage)) return true;
-    // A program that consumes the value (node, curl) does not echo it.
-    if (k > from && !READERS.has(name) && !PASS_THROUGH.has(name)) return true;
+    // A program that consumes the value (node, curl) does not echo it; a bare `xargs` (no name left) does.
+    if (k > from && name && !READERS.has(name) && !PASS_THROUGH.has(name)) return true;
     if (!commands[k].pipedTo) return false;
   }
   return false;
@@ -222,17 +330,21 @@ export function checkShell(src, depth = 0) {
     const args = words.slice(1);
     if (depth < 3 && ['bash', 'sh', 'zsh'].includes(name)) {
       const c = args.findIndex((a) => /^-[a-z]*c$/.test(a));
-      const hit = c !== -1 && args[c + 1] && !commands[n].toFile && checkShell(args[c + 1], depth + 1);
+      const hit = c !== -1 && args[c + 1] && !staysHidden(commands, n) && checkShell(args[c + 1], depth + 1);
+      if (hit) return hit;
+    }
+    // Printing a captured value shows it after all.
+    if (depth < 3 && ['echo', 'printf'].includes(name) && !staysHidden(commands, n)) {
+      const hit = commands[n].captured.map((c) => checkShell(c, depth + 1)).find(Boolean);
       if (hit) return hit;
     }
     if (dumpsEnv(raw, words)) {
       if (!staysHidden(commands, n)) return finding('env-dump', name || 'env');
       continue;
     }
-    if (!READERS.has(name)) continue;
-    // The first plain argument of grep/sed/awk/jq is a pattern, not a file.
-    const plain = args.filter((a) => !a.startsWith('-'));
-    const files = FILTERS.has(name) || name === 'jq' ? plain.slice(1) : plain;
+    const isReader = READERS.has(name);
+    if (!isReader && !PASS_THROUGH.has(name)) continue;
+    const files = isReader ? [...splitArgs(name, args).files, ...commands[n].inputs] : commands[n].inputs;
     const secret = files.find(isSecretPath);
     if (secret && !staysHidden(commands, n)) return finding('secret-read', `${name} ${path.basename(secret)}`);
   }
@@ -269,7 +381,12 @@ export function registerToolGuard({ hooksPath, hookScript, nodeBin = process.exe
   doc[HOOK_NAME] = { ...current, PreToolUse: events };
   fs.mkdirSync(path.dirname(hooksPath), { recursive: true, mode: 0o700 });
   const tmp = `${hooksPath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, hooksPath);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, hooksPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
   return true;
 }
