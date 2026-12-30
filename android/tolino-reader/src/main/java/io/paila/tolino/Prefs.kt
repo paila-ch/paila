@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import io.paila.tolino.core.KeyConfig
 import io.paila.tolino.core.LearnedKey
 import io.paila.tolino.core.Paginator
+import io.paila.tolino.core.Slot
 import io.paila.tolino.eink.EinkRefresher
 
 class Prefs(context: Context) {
@@ -35,6 +36,11 @@ class Prefs(context: Context) {
     var fontSizeSp: Int
         get() = Paginator.normalizeFontSize(sp.getInt(KEY_FONT_SIZE_SP, Paginator.DEFAULT_FONT_SP))
         set(value) { sp.edit().putInt(KEY_FONT_SIZE_SP, Paginator.normalizeFontSize(value)).apply() }
+
+    /** The edition chosen on Home; null means the day's first one. */
+    var selectedSlot: Slot?
+        get() = Slot.fromId(sp.getString(KEY_SELECTED_SLOT, null))
+        set(value) { sp.edit().putString(KEY_SELECTED_SLOT, value?.id).apply() }
 
     var lastHandoffId: String?
         get() = sp.getString(KEY_LAST_HANDOFF_ID, null)
@@ -102,6 +108,7 @@ class Prefs(context: Context) {
         private const val KEY_FONT_SIZE_SP = "font_size_sp"
         private const val KEY_FONT_SCALE_VERSION = "font_scale_version"
         private const val FONT_SCALE_VERSION = 2
+        private const val KEY_SELECTED_SLOT = "selected_slot"
         private const val KEY_LAST_HANDOFF_ID = "last_handoff_id"
         private const val KEY_EINK_MODE = "eink_mode"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"

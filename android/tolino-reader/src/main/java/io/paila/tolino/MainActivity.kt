@@ -36,6 +36,7 @@ import io.paila.tolino.core.Paper
 import io.paila.tolino.core.ReadingNavigator
 import io.paila.tolino.core.ScreenKind
 import io.paila.tolino.core.ServerDiscoverer
+import io.paila.tolino.core.Slot
 import io.paila.tolino.core.SyncEngine
 import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.LanServerDiscovery
@@ -83,6 +84,8 @@ class MainActivity : Activity() {
     private var currentEdition: Edition? = null
     private var selectedPaperId: String? = null
     private var pendingHandoffCard: Handoff? = null
+    // A new day arrived while an article was open; the navigator still holds it.
+    private var canResumeReading = false
     private var currentScreen: ScreenKind = ScreenKind.HOME
     private var screenBeforeDevice: ScreenKind = ScreenKind.HOME
     private var audioArticleId: String? = null
@@ -130,14 +133,20 @@ class MainActivity : Activity() {
         player = ArticlePlayer { onPlayerChanged() }
         einkRefresher = EinkRefresher(prefs.einkMode)
 
-        // Cold start: promote any staged edition before loading.
-        if (EditionRepository.canAutoSwap(ScreenKind.COLD_START, 0L)) {
-            repository.promoteStaged()
-        }
-        currentEdition = repository.loadCurrent()
+        promoteStaged()
 
         homeScreen = HomeScreen(
             context = this,
+            onSlotSelected = { slot ->
+                markUserInput()
+                selectSlot(slot)
+            },
+            onResumeReading = {
+                markUserInput()
+                canResumeReading = false
+                showScreen(ScreenKind.READER)
+                renderReader()
+            },
             onPaperSelected = { paper ->
                 markUserInput()
                 openOverview(paper)
@@ -438,9 +447,7 @@ class MainActivity : Activity() {
 
         when (kind) {
             ScreenKind.HOME -> {
-                if (repository.hasStaged()) {
-                    repository.promoteStaged()?.let { currentEdition = it }
-                }
+                promoteStaged()
                 renderHome()
             }
             ScreenKind.CAREGIVER -> caregiverScreen.refresh()
@@ -486,24 +493,66 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Promotes a staged edition if the current screen allows it, then updates that screen. */
+    /** Takes over staged editions; a new day starts with its first one. */
+    private fun promoteStaged() {
+        if (repository.promoteStaged()) prefs.selectedSlot = null
+        currentEdition = shownSlot()?.let { repository.currentEditions()[it] }
+    }
+
+    private fun shownSlot(): Slot? {
+        val slots = repository.currentEditions().keys
+        return prefs.selectedSlot?.takeIf { it in slots } ?: slots.firstOrNull()
+    }
+
+    private fun selectSlot(slot: Slot) {
+        val edition = repository.currentEditions()[slot] ?: return
+        if (edition === currentEdition) return
+        prefs.selectedSlot = slot
+        currentEdition = edition
+        renderHome()
+        einkRefresher.fullRefresh(homeScreen)
+    }
+
+    /** Shows staged editions if the reader has just woken up on a screen that allows it. */
     private fun swapStagedIfAllowed(): Boolean {
-        // The idle time from before this resume counts until the reader touches the device.
-        val idleMs = if (hadInputSinceResume) 0L else idleAtResumeMs
-        if (!repository.hasStaged() || !EditionRepository.canAutoSwap(currentScreen, idleMs)) return false
-        currentEdition = repository.promoteStaged() ?: return false
+        if (!repository.hasStaged()) return false
+        if (!EditionRepository.canAutoSwap(currentScreen, idleAtResumeMs, hadInputSinceResume)) return false
         when (currentScreen) {
-            ScreenKind.READER -> showScreen(ScreenKind.HOME)
-            ScreenKind.HOME -> renderHome()
-            // Row taps resolve by index in currentEdition, so the list must match it.
-            ScreenKind.OVERVIEW -> returnToOverview()
-            else -> Unit
+            ScreenKind.HOME -> {
+                promoteStaged()
+                renderHome()
+            }
+            ScreenKind.CAREGIVER -> promoteStaged()
+            else -> {
+                val wasReading = currentScreen == ScreenKind.READER ||
+                    (currentScreen == ScreenKind.DEVICE && screenBeforeDevice == ScreenKind.READER)
+                canResumeReading = wasReading && navigator?.isEndPage == false
+                showScreen(ScreenKind.HOME)
+            }
         }
         return true
     }
 
+    /** After a sync: new days wait for the right moment, a new edition of today only gets its button. */
+    private fun showNewEditions() {
+        if (swapStagedIfAllowed()) return
+        if (currentEdition == null) {
+            promoteStaged()
+            if (currentScreen == ScreenKind.HOME) renderHome()
+        } else if (currentScreen == ScreenKind.HOME) {
+            homeScreen.showSlots(repository.currentEditions().keys, shownSlot())
+        }
+    }
+
     private fun renderHome() {
-        homeScreen.render(currentEdition, pendingHandoffCard, prefs.fontSizeSp)
+        homeScreen.render(
+            edition = currentEdition,
+            pendingHandoff = pendingHandoffCard,
+            resumeArticleTitle = if (canResumeReading) navigator?.currentArticle?.title else null,
+            availableSlots = repository.currentEditions().keys,
+            selectedSlot = shownSlot(),
+            fontSizeSp = prefs.fontSizeSp
+        )
     }
 
     private fun openOverview(paper: Paper) {
@@ -525,6 +574,7 @@ class MainActivity : Activity() {
 
     private fun openReaderArticle(articleIndex: Int) {
         val paper = selectedPaperId?.let { currentEdition?.findPaper(it) } ?: return
+        canResumeReading = false
         val nav = ensureNavigator(paper)
         nav.openArticle(articleIndex, 0)
         showScreen(ScreenKind.READER)
@@ -657,6 +707,7 @@ class MainActivity : Activity() {
         val baseUrl = prefs.baseUrl.ifBlank { prefs.fallbackUrl }
         val token = prefs.token
         val edition = currentEdition
+        val openArticle = navigator?.currentArticle
         if (baseUrl.isBlank() || token.isBlank() || edition == null) return
         val openKey = if (currentScreen == ScreenKind.READER) currentAudioKey() else null
         if (openKey != null && !audioStore.has(openKey)) {
@@ -673,9 +724,11 @@ class MainActivity : Activity() {
         if (!audioPrefetchQueued.compareAndSet(false, true)) return
         audioExecutor.execute {
             try {
-                val editions = listOfNotNull(edition, repository.loadStaged())
-                audioStore.prune(editions.flatMap { it.papers }.flatMap { it.articles }.map(AudioKey::of).toSet())
-                audioSync.prefetch(baseUrl, token, editions.last())
+                val staged = repository.stagedEditions().values
+                val articles = (repository.currentEditions().values + staged)
+                    .flatMap { it.papers }.flatMap { it.articles } + listOfNotNull(openArticle)
+                audioStore.prune(articles.map(AudioKey::of).toSet())
+                audioSync.prefetch(baseUrl, token, staged.firstOrNull() ?: edition)
             } finally {
                 audioPrefetchQueued.set(false)
             }
@@ -734,7 +787,9 @@ class MainActivity : Activity() {
                     else -> null
                 }
                 if (nextUrl != null) {
+                    val loadedBefore = result.editionUpdated
                     result = syncEngine.sync(nextUrl, token, force = true) ?: result
+                    result = result.copy(editionUpdated = result.editionUpdated || loadedBefore)
                 }
             }
             prefs.lastSyncStatus = result.message
@@ -746,7 +801,7 @@ class MainActivity : Activity() {
                     caregiverScreen.updateSyncStatus(result.message)
                 }
                 if (currentScreen == ScreenKind.DEVICE) deviceScreen.showPaila(result.message)
-                if (result.editionUpdated) swapStagedIfAllowed()
+                if (result.editionUpdated) showNewEditions()
                 if (!result.ok && !force && retryIndex < OFFLINE_RETRY_DELAYS_MS.size) {
                     val delay = OFFLINE_RETRY_DELAYS_MS[retryIndex++]
                     mainHandler.removeCallbacks(retrySyncRunnable)
@@ -788,7 +843,7 @@ class MainActivity : Activity() {
     }
 
     private fun handleIncomingHandoff(handoff: Handoff?) {
-        val available = handoff != null && repository.findArticleInAny(handoff.articleId) != null
+        val available = handoff != null && repository.findArticle(handoff.articleId) != null
         val onHomeOrNoInput = currentScreen == ScreenKind.HOME || !hadInputSinceResume
         val decision = HandoffPolicy.decide(
             handoff = handoff,
@@ -808,14 +863,14 @@ class MainActivity : Activity() {
     }
 
     private fun openHandoffArticle(handoff: Handoff) {
-        val found = repository.findArticleInAny(handoff.articleId) ?: return
-        val (_, isStaged) = found
-        if (isStaged) {
-            repository.promoteStaged()?.let { currentEdition = it }
-        }
-        val edition = currentEdition ?: return
+        val found = repository.findArticle(handoff.articleId, shownSlot()) ?: return
+        if (found.isStaged) promoteStaged()
+        val edition = repository.currentEditions()[found.slot] ?: return
         val (paper, _) = edition.findArticle(handoff.articleId) ?: return
+        prefs.selectedSlot = found.slot
+        currentEdition = edition
         selectedPaperId = paper.id
+        canResumeReading = false
         pendingHandoffCard = null
         prefs.lastHandoffId = handoff.id
         val nav = ensureNavigator(paper)

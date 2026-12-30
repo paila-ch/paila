@@ -449,14 +449,22 @@ export function resolveHandoffTarget({
   return null;
 }
 
+/** Tries the newest edition first, then the day's earlier ones. */
+export function resolveHandoffInDay(editionBuilder, request) {
+  for (const { edition } of (editionBuilder?.getEditions?.() || []).reverse()) {
+    const target = resolveHandoffTarget({ ...request, edition });
+    if (target) return target;
+  }
+  return null;
+}
+
 export function handleShowOnTolino({
   prompt,
   editionBuilder,
   handoffStore,
   newspaperStore,
 } = {}) {
-  const edition = editionBuilder?.getEdition?.() || null;
-  const target = resolveHandoffTarget({ prompt, edition, newspaperStore });
+  const target = resolveHandoffInDay(editionBuilder, { prompt, newspaperStore });
   if (!target) {
     const msg = 'Diesen Artikel habe ich heute nicht auf dem Tolino. Soll ich ihn dir vorlesen?';
     return { ok: true, isolated: true, text: msg, summary: msg };

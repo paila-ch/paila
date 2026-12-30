@@ -162,7 +162,12 @@ export function createBrainRuntime(
         timezone: cfg.tolino.timezone,
         editionTime: cfg.tolino.editionTime,
         onPublished: (edition) => {
-          tolinoHandoffStore?.remapToEdition?.(edition);
+          // An article waiting for the reader may be in any of today's editions.
+          const pendingId = tolinoHandoffStore?.getPending?.()?.articleId;
+          const holder = tolinoEditionBuilder.getEditions()
+            .map((e) => e.edition)
+            .findLast((e) => e.papers.some((p) => p.articles.some((a) => a.id === pendingId)));
+          tolinoHandoffStore?.remapToEdition?.(holder || edition);
           tolinoAudio?.refresh();
         },
       }).load()

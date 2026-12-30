@@ -9,7 +9,7 @@ Based on a read of the Brain and Android sources. Nothing was built, run or test
 |---|---|---|
 | D1 | Rotated Der Bund token goes in `<stateDir>/derbund-session.json`, never back into `paila.env` | `run-brain.sh` loads `paila.env` once, before its restart loop. A rewritten env file would not reach a restarted child. |
 | D2 | "Vorlesen" plays a saved recording on the Tolino itself (speaker or headphones), never on PAILA; no LLM, no order, no memory entry | Sound comes from the device in hand, works away from PAILA, and article text never reaches a model |
-| D3 | Handoffs have no ack endpoint. The server expires them; the Tolino remembers the last handled ID | Keeps the LAN API at exactly three endpoints |
+| D3 | Handoffs have no ack endpoint. The server expires them; the Tolino remembers the last handled ID | Keeps the LAN API small |
 | D4 | One handoff slot, latest wins | Matches the single "Von PAILA" card |
 | D5 | Home tile opens a paginated headline list per paper; "← Übersicht" returns to it | Lets Lucia choose an article without scrolling |
 | D6 | A progress bar shows the position within the current article | Only nearby articles need paginating, which saves RAM |
@@ -44,7 +44,7 @@ Based on a read of the Brain and Android sources. Nothing was built, run or test
 |---|---|---|
 | `TOLINO_LAN_PORT` | unset | 1024–65535. Not 8765, 8781 or the companion port. Recommended: 8782 |
 | `TOLINO_READER_TOKEN` | unset | At least 32 characters, must differ from `PAILA_BRIDGE_TOKEN` |
-| `TOLINO_EDITION_TIME` | `06:15` | `HH:MM`, 24 h |
+| `TOLINO_EDITION_TIME` | `06:15` | `HH:MM`, 24 h; time of the Morgen edition. Mittag (12:00) and Abend (18:00) are fixed |
 | `TOLINO_TIMEZONE` | `Europe/Zurich` | Valid IANA zone |
 | `TOLINO_AUDIO` | `off` | `off`: no recordings, earlier ones are deleted; `open`: only articles opened on the reader; `all`: also the first 10 of each paper ahead |
 
@@ -88,7 +88,7 @@ class DerbundSessionStore {
 - Serialize Der Bund requests through a promise-chain lock, held per article or homepage fetch. Parallel requests could otherwise race a rotation.
 - Extract feed loading into `async fetchFeedItems(source, { limit })`, which returns items and persists nothing. `refreshNewsSources` calls it and keeps its current behaviour.
 
-Add `derbund-session.json`, `tolino-edition.json`, `tolino-edition.prev.json` and `tolino-handoff.json` to all three protected-file lists.
+Add `derbund-session.json`, `tolino-edition.{morgen,mittag,abend}.json`, `tolino-edition.prev.json` and `tolino-handoff.json` to all three protected-file lists.
 
 ## 4. Edition builder
 
@@ -124,11 +124,15 @@ Add `derbund-session.json`, `tolino-edition.json`, `tolino-edition.prev.json` an
 
 ### 4.2 Build algorithm
 
+**Three editions a day:** `morgen`, `mittag` and `abend`, each in `tolino-edition.<slot>.json`. A build fills the slot of the current time and never touches the others. Once both papers are complete the edition is locked: neither the scheduler nor a plain refresh changes it, only `build({ force: true })`. Later news go into the next edition. A slot PAILA missed stays empty. `incompletePapers` in the edition JSON lists papers still to be retried; a retry fetches only those.
+
 ```js
 class TolinoEditionBuilder {
   constructor({ stateDir, newspaperStore, timezone, editionTime, now, onPublished })
-  load(); getEdition(); findArticle(editionId, articleId)  // searches current, then previous
-  build({ reason })    // single-flight: concurrent callers share one promise
+  load(); getEdition();         // newest
+  getEditions();                // newest day: [{ slot, edition }]
+  getHeldEditions(); findArticle(editionId, articleId)  // also older ones a reader may have open
+  isLocked(); build({ reason, force })    // single-flight: concurrent callers share one promise
   start(); stop(); getStatus()
 }
 ```
@@ -149,15 +153,15 @@ For each paper:
 Publishing:
 - No paper has content: keep the existing files and report failure.
 - Same `editionId`: write nothing.
-- Otherwise copy current to `tolino-edition.prev.json`, then atomically replace `tolino-edition.json` (both 0600). Then call `onPublished(edition)`.
+- Otherwise copy the slot's old file to `tolino-edition.prev.json`, then atomically replace it (both 0600). Then call `onPublished(edition)`.
 - Overall build deadline: 10 minutes, with the remaining time split evenly over the papers still to load. On expiry, publish what qualifies under the rules above.
 
 ### 4.3 Scheduler
 
 - Tick every 60 s with an `unref()`ed timer.
-- Build when local time is at or past `editionTime` **and** any paper's `date` is not today. This also catches up after downtime.
-- After an incomplete build, retry after 10, 20, then 40 minutes, up to 6 attempts per local day.
-- `getStatus()` returns only `{ building, editionId, date, generatedAt, lastError, papers: [{ id, date, usable, paywalled, failed, carriedForward }] }`. It never returns titles or text.
+- Build when the current slot has no edition of today or an incomplete one. Before `editionTime` there is no slot. This also catches up after downtime.
+- After an incomplete build, retry after 10, 20, then 40 minutes, up to 6 attempts per slot.
+- `getStatus()` returns only `{ building, editionId, date, generatedAt, editions: [{ slot, editionId, generatedAt, complete }], lastError, papers: [{ id, date, usable, paywalled, failed, carriedForward }] }`. It never returns titles or text.
 
 ## 5. LAN server (`TolinoEditionServer`)
 
@@ -173,7 +177,12 @@ Separate `http.Server` on `0.0.0.0:<TOLINO_LAN_PORT>`. It shares no router with 
 
 Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 
-### `GET /edition/latest`
+### `GET /editions`
+200 `{ "ok": true, "editions": [{ "slot": "morgen", "editionId": "…" }] }`: the newest day, Morgen first.
+
+### `GET /edition/<slot>` and `GET /edition/latest`
+`<slot>` is `morgen`, `mittag` or `abend`. `latest` serves reader versions without slot buttons: the day's first edition, so theirs does not change during the day either. Gzipped when the client accepts it (about 170 KB instead of 430 KB).
+
 | Case | Response |
 |---|---|
 | Edition available | 200, edition JSON, `ETag: "<editionId>"` |
@@ -262,7 +271,7 @@ Existing bridge token; 501 when Tolino is disabled.
 | Endpoint | Body | Response |
 |---|---|---|
 | `GET /tolino/status` | – | Builder status plus `{ serverRunning, port, configError, handoffPending }` |
-| `POST /tolino/refresh` | – | 202 `{ ok, started }`; `started: false` if already building |
+| `POST /tolino/refresh` | `{ force? }` | 202 `{ ok, started }`; `started: false` if already building, or with `locked: true` if the edition is complete. `force: true` replaces it |
 | `POST /tolino/handoff` | `{ prompt }` or `{ articleId, paragraph? }` | 200 `{ ok, handoff }`, or 404 `NOT_IN_EDITION` |
 
 Responses contain IDs only, never titles or text, because privileged `agy` may call these.
@@ -341,6 +350,8 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 - **Home**
   - Header with today's date. If the edition is older: „Zeitung von Freitag", or „Zeitung vom 18. Dezember" from 7 days on. No banner if the device clock is behind the edition date.
+  - Three buttons „Morgen", „Mittag", „Abend" directly below the header: white on black for the edition shown, black on white if available, gray and inactive if missing. Paper order, article count and layout are the same in every edition.
+  - „Weiterlesen" card with the article title if a new day arrived while an article was open (not together with the „Von PAILA" card).
   - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
@@ -354,7 +365,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 **Vorlesen:** plays the saved recording from the first paragraph visible on the page, through whatever output Android has active (speaker, wired, USB or Bluetooth headphones), and never on PAILA. While it plays the label is „Stopp" and the screen stays awake; leaving the article or the app stops it. Without a saved recording the button is gray: „Ton wird geladen" while PAILA prepares it, „Vorlesen nicht aktiv" if PAILA has none (recordings off or failed), „Noch kein Ton" if PAILA cannot be reached. Bluetooth headphones are paired from the caregiver screen.
 
-**Saved audio:** `files/audio/<key>.aac` plus `.idx` (paragraph start times). The open article is fetched first, then the first 10 of each paper, at every sync and handoff poll. Recordings of articles no longer in the active or staged edition are deleted.
+**Saved audio:** `files/audio/<key>.aac` plus `.idx` (paragraph start times). The open article is fetched first, then the first 10 of each paper, at every sync and handoff poll. Recordings of articles that are in none of the stored editions and not open are deleted.
 
 ### 7.6 Input
 
@@ -379,14 +390,16 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 **Triggers:** `onResume`, `SCREEN_ON`, network available, and manual sync, deduplicated within 10 s. If offline after wake, retry after 2, 5, 10 and 20 s. While the activity is resumed, poll `/handoff/pending` every 30 s.
 
 **Flow** on a single background thread (connect timeout 3 s, read timeout 10 s, redirects disabled):
-1. `GET /edition/latest` with the staged or current `editionId` as ETag.
-2. On 200: write a temp file (max 2 MB), parse, validate, fsync, rename to `staged.json`. Invalid data is discarded.
+1. `GET /editions`, then `GET /edition/<slot>` only for editions not stored yet.
+2. Parse and validate (max 2 MB), write a temp file, fsync, rename. Invalid data is discarded. An edition for an empty slot of the day on display goes to `editions/current/` and only turns its button black. Everything that would change what is shown (a new day, a replaced edition) waits in `editions/next/`.
 3. `GET /handoff/pending`.
 
-**Swapping `staged.json` to `current.json`**
-- Allowed on Home or Overview, at cold start, or when opening a handoff that needs the staged edition.
-- Also allowed on resume after at least 4 h without input. Go to Home, so yesterday's open article does not hide today's paper.
-- Never otherwise while the Reader is open.
+**No surprise changes: showing `next/`**
+- At cold start, and on Home as the reader wakes up, until the first touch.
+- On any other screen only after at least 4 h without input, before the first touch. It leads to Home, with „Weiterlesen" for an open article.
+- When someone goes back to Home, or opens a handoff that needs a waiting edition.
+- Never on a visible page, list or Home someone has touched since waking up.
+- A new day starts with its first edition; within a day the chosen one stays selected.
 
 **Handoff policy**
 - Already handled or expired: ignore.

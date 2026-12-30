@@ -142,6 +142,20 @@ object EditionParser {
         return Edition(schemaVersion, editionId, date, generatedAt, papers)
     }
 
+    /** The day's editions on PAILA: slot to edition ID. Unknown slots are skipped. */
+    fun parseIndex(json: String): List<Pair<Slot, String>> {
+        val obj = StrictJson.parse(json) as? Map<*, *>
+            ?: throw EditionValidationException("Edition index must be an object")
+        val raw = obj["editions"] as? List<*>
+            ?: throw EditionValidationException("editions must be an array")
+        return raw.mapNotNull { item ->
+            val entry = item as? Map<*, *> ?: throw EditionValidationException("Each edition must be an object")
+            val editionId = requireNonBlankString(entry, "editionId")
+            if (!EDITION_ID_REGEX.matches(editionId)) throw EditionValidationException("Invalid editionId format")
+            Slot.fromId(requireNonBlankString(entry, "slot"))?.to(editionId)
+        }
+    }
+
     fun parseHandoffResponse(json: String): Handoff? {
         val root = StrictJson.parse(json)
         val obj = root as? Map<*, *> ?: throw EditionValidationException("Handoff response must be an object")

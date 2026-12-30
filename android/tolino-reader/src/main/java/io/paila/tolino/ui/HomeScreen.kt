@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -13,12 +14,15 @@ import io.paila.tolino.core.Edition
 import io.paila.tolino.core.Handoff
 import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
+import io.paila.tolino.core.Slot
 import io.paila.tolino.core.StaleBanner
 import java.time.LocalDate
 
 class HomeScreen(
     context: Context,
+    private val onSlotSelected: (Slot) -> Unit,
     private val onPaperSelected: (Paper) -> Unit,
+    private val onResumeReading: () -> Unit,
     private val onOpenHandoff: (Handoff) -> Unit,
     private val onOpenCaregiver: () -> Unit,
     private val onFontSmaller: () -> Unit,
@@ -26,6 +30,10 @@ class HomeScreen(
 ) : LinearLayout(context) {
 
     private val dateHeader: TextView
+    private val slotButtons: Map<Slot, TextView>
+    private val resumeCard: LinearLayout
+    private val resumeTitle: TextView
+    private val resumeSubtitle: TextView
     private val bannerView: TextView
     private val handoffCard: LinearLayout
     private val handoffTitle: TextView
@@ -62,6 +70,22 @@ class HomeScreen(
             setPadding(padH, UiStyle.dp(context, 8), padH, padB)
         }
 
+        val slotRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+        slotButtons = Slot.values().associateWith { slot ->
+            UiStyle.plainButton(context, slot.label, textSizeSp = 30f).apply {
+                setOnClickListener { onSlotSelected(slot) }
+            }
+        }
+        slotButtons.values.forEachIndexed { index, button ->
+            slotRow.addView(
+                button,
+                LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (index > 0) marginStart = UiStyle.dp(context, 12)
+                }
+            )
+        }
+        body.addView(slotRow, LayoutParams(LayoutParams.MATCH_PARENT, UiStyle.dp(context, UiStyle.MIN_TOUCH_DP + 8)))
+
         bannerView = UiStyle.plainLabel(context, "", textSizeSp = 24f, bold = true).apply {
             background = UiStyle.borderedBox(context)
             val bPad = UiStyle.dp(context, 14)
@@ -71,7 +95,7 @@ class HomeScreen(
         body.addView(
             bannerView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 8)
+                topMargin = UiStyle.dp(context, 16)
             }
         )
 
@@ -102,6 +126,29 @@ class HomeScreen(
             }
         )
 
+        resumeCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            background = UiStyle.borderedBox(context)
+            val cPad = UiStyle.dp(context, 20)
+            setPadding(cPad, cPad, cPad, cPad)
+            minimumHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
+            visibility = View.GONE
+            setOnClickListener { onResumeReading() }
+        }
+        resumeTitle = UiStyle.plainLabel(context, "Weiterlesen", textSizeSp = 32f, bold = true)
+        resumeCard.addView(resumeTitle, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        resumeSubtitle = UiStyle.plainLabel(context, "", textSizeSp = 22f).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        resumeCard.addView(resumeSubtitle, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        body.addView(
+            resumeCard,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = UiStyle.dp(context, 16)
+            }
+        )
+
         tilesContainer = LinearLayout(context).apply {
             orientation = VERTICAL
         }
@@ -123,6 +170,9 @@ class HomeScreen(
     fun render(
         edition: Edition?,
         pendingHandoff: Handoff?,
+        resumeArticleTitle: String?,
+        availableSlots: Set<Slot>,
+        selectedSlot: Slot?,
         fontSizeSp: Int = this.fontSizeSp,
         today: LocalDate = LocalDate.now()
     ) {
@@ -133,6 +183,13 @@ class HomeScreen(
         handoffTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (38f * scale).coerceIn(28f, 50f))
         handoffSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (28f * scale).coerceIn(22f, 38f))
         emptyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, (36f * scale).coerceIn(28f, 50f))
+
+        resumeTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (38f * scale).coerceIn(28f, 50f))
+        resumeSubtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, (28f * scale).coerceIn(22f, 38f))
+        resumeSubtitle.text = resumeArticleTitle.orEmpty()
+        // One card at a time keeps the paper tiles at a readable size.
+        resumeCard.visibility = if (resumeArticleTitle != null && pendingHandoff == null) View.VISIBLE else View.GONE
+        showSlots(availableSlots, selectedSlot)
 
         dateHeader.text = StaleBanner.todayHeader(today)
 
@@ -166,6 +223,27 @@ class HomeScreen(
                 if (index > 0) topMargin = UiStyle.dp(context, 20)
             }
             tilesContainer.addView(tile, lp)
+        }
+    }
+
+    /** Only colours change, so an edition arriving while Home is open moves nothing. */
+    fun showSlots(available: Set<Slot>, selected: Slot?) {
+        for ((slot, button) in slotButtons) {
+            val present = slot in available
+            val chosen = present && slot == selected
+            button.isEnabled = present
+            button.setTextColor(
+                when {
+                    chosen -> Color.WHITE
+                    present -> Color.BLACK
+                    else -> UiStyle.DISABLED_GRAY
+                }
+            )
+            button.background = UiStyle.borderedBox(
+                context,
+                bgColor = if (chosen) Color.BLACK else Color.WHITE,
+                borderColor = if (present) Color.BLACK else UiStyle.DISABLED_GRAY
+            )
         }
     }
 

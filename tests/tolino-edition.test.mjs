@@ -267,10 +267,10 @@ test('TolinoEditionBuilder: filters, caps at 50, sorts newest first, stable edit
     assert.equal(JSON.stringify(ed).includes('https://'), false);
 
     // Unchanged edition is not rewritten
-    const mtimeBefore = fs.statSync(builder.editionPath).mtimeMs;
+    const mtimeBefore = fs.statSync(builder.slotPath('morgen')).mtimeMs;
     const r3 = await builder.build({ reason: 'repeat' });
     assert.equal(r3.unchanged, true);
-    assert.equal(fs.statSync(builder.editionPath).mtimeMs, mtimeBefore);
+    assert.equal(fs.statSync(builder.slotPath('morgen')).mtimeMs, mtimeBefore);
 
     // Next day, 20min fails -> carry forward previous 20min with OLD date
     nowMs = Date.parse('2026-12-28T07:00:00.000Z');
@@ -295,7 +295,7 @@ test('TolinoEditionBuilder: filters, caps at 50, sorts newest first, stable edit
     assert.equal(builder.getStatus().papers[1].carriedForward, true);
 
     // File permissions 0600
-    assert.equal(fs.statSync(builder.editionPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(builder.slotPath('morgen')).mode & 0o777, 0o600);
     assert.equal(fs.statSync(builder.prevPath).mode & 0o777, 0o600);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -571,6 +571,82 @@ test('makeRss & make20MinHtml smoke check for feed parsing', async () => {
     const art = await store.fetchArticleText(items[0].url);
     assert.equal(art.paywalled, false);
     assert.ok(art.text.includes('Bundesplatz'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('TolinoEditionBuilder: three locked editions a day, retries only fill gaps, force replaces', async () => {
+  const dir = makeTmpDir();
+  try {
+    let nowMs = Date.parse('2026-12-30T05:20:00.000Z'); // 06:20 in Zurich
+    let minDown = true;
+    let wave = 'a';
+    const calls = [];
+    const make = () => new TolinoEditionBuilder({
+      stateDir: dir,
+      now: () => nowMs,
+      newspaperStore: {
+        async fetchFeedItems(source) {
+          calls.push(source);
+          if (source === '20min' && minDown) throw new Error('feed down');
+          const host = source === '20min' ? 'www.20min.ch' : 'www.derbund.ch';
+          return Array.from({ length: 4 }, (_, i) => ({ title: `Artikel ${wave}${i}`, url: `https://${host}/${wave}-${i}` }));
+        },
+        async fetchArticleText() {
+          return { paywalled: false, text: `${LONG_P1}\n\n${LONG_P2}` };
+        },
+      },
+    });
+    const builder = make();
+    const titles = (slot) => builder.getEditions().find((e) => e.slot === slot).edition.papers
+      .map((p) => p.articles[0]?.title);
+
+    assert.equal((await builder.build()).incomplete, true);
+    // The retry adds 20 Minuten and leaves Der Bund as it was.
+    minDown = false;
+    wave = 'b';
+    calls.length = 0;
+    nowMs += 11 * 60_000;
+    assert.equal(builder.shouldBuildNow(), true);
+    assert.equal((await builder.build()).incomplete, false);
+    assert.deepEqual(calls, ['20min']);
+    assert.deepEqual(titles('morgen'), ['Artikel a0', 'Artikel b0']);
+
+    // Complete means locked, for the scheduler and for a plain manual build.
+    wave = 'c';
+    calls.length = 0;
+    nowMs += 60 * 60_000;
+    assert.equal(builder.isLocked(), true);
+    assert.equal(builder.shouldBuildNow(), false);
+    assert.equal((await builder.build()).locked, true);
+    assert.deepEqual(calls, []);
+
+    // Noon and evening add editions instead of replacing Morgen.
+    nowMs = Date.parse('2026-12-30T11:00:00.000Z');
+    assert.equal(builder.shouldBuildNow(), true);
+    await builder.build();
+    wave = 'd';
+    nowMs = Date.parse('2026-12-30T17:00:00.000Z');
+    await builder.build();
+    assert.deepEqual(builder.getEditions().map((e) => e.slot), ['morgen', 'mittag', 'abend']);
+    assert.deepEqual(titles('morgen'), ['Artikel a0', 'Artikel b0']);
+    assert.deepEqual(titles('mittag'), ['Artikel c0', 'Artikel c0']);
+    assert.deepEqual(make().load().getEditions(), builder.getEditions());
+
+    wave = 'e';
+    assert.equal((await builder.build({ force: true })).unchanged, false);
+    assert.deepEqual(titles('abend'), ['Artikel e0', 'Artikel e0']);
+
+    // Before the first edition of the next day nothing changes; then only Morgen exists.
+    nowMs = Date.parse('2026-12-31T05:00:00.000Z');
+    assert.equal(builder.shouldBuildNow(), false);
+    nowMs = Date.parse('2026-12-31T05:15:00.000Z');
+    await builder.build();
+    assert.deepEqual(builder.getEditions().map((e) => e.slot), ['morgen']);
+    // Yesterday's articles are still known while a reader has them open.
+    const old = computeArticleId('derbund', 'https://www.derbund.ch/c-0');
+    assert.equal(builder.findArticle('', old).edition.date, '2026-12-30');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

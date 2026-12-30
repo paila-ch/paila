@@ -32,7 +32,7 @@ function setup({ mode = 'all', count = 2, battery = { batteryPct: 80, charging: 
     mode,
     stateDir: dir,
     retryMs: 5,
-    editionBuilder: { getEdition: () => state.edition, getPreviousEdition: () => null },
+    editionBuilder: { getEdition: () => state.edition, getHeldEditions: () => [state.edition].filter(Boolean) },
     bridgeClient: {
       async callTool(name, args) {
         tools.add(name);

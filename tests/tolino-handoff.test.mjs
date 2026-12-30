@@ -207,7 +207,7 @@ test('resolveHandoffTarget covers Artikel N, title overlap, bookmark, and missin
   try {
     const ho = handleShowOnTolino({
       prompt: 'Zeig Artikel 9 aus Der Bund auf dem Tolino',
-      editionBuilder: { getEdition: () => edition },
+      editionBuilder: { getEditions: () => [{ slot: 'morgen', edition }] },
       handoffStore: new TolinoHandoffStore({ stateDir: dir }),
       newspaperStore,
     });

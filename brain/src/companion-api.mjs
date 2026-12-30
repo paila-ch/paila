@@ -5,7 +5,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import { isValidPaperId } from './newspaper-store.mjs';
 import { answerPaperQuestion } from './newspaper-reader.mjs';
-import { resolveHandoffTarget } from './tolino-handoff.mjs';
+import { resolveHandoffInDay } from './tolino-handoff.mjs';
 import { ARTICLE_ID_RE } from './tolino-edition-builder.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -1254,7 +1254,12 @@ export class CompanionApiServer {
       if (alreadyBuilding) {
         return sendJson(res, 202, { ok: true, started: false });
       }
-      this.#tolinoEditionBuilder.build({ reason: 'manual' }).catch((err) => {
+      // Replacing an edition someone may be reading takes an explicit `force`.
+      const { force } = await readJsonBody(req);
+      if (force !== true && this.#tolinoEditionBuilder.isLocked()) {
+        return sendJson(res, 202, { ok: true, started: false, locked: true });
+      }
+      this.#tolinoEditionBuilder.build({ reason: 'manual', force: force === true }).catch((err) => {
         console.error(`[paila-tolino] manual refresh failed: ${err?.message || err}`);
       });
       return sendJson(res, 202, { ok: true, started: true });
@@ -1278,12 +1283,10 @@ export class CompanionApiServer {
       if (articleId && !ARTICLE_ID_RE.test(articleId)) {
         return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
       }
-      const edition = this.#tolinoEditionBuilder.getEdition();
-      const target = resolveHandoffTarget({
+      const target = resolveHandoffInDay(this.#tolinoEditionBuilder, {
         prompt: typeof body.prompt === 'string' ? body.prompt : '',
         articleId,
         paragraph: body.paragraph,
-        edition,
         newspaperStore: this.#newspaperStore,
       });
       if (!target) {

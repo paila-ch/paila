@@ -107,7 +107,7 @@ export class TolinoAudio {
 
   #articles() {
     const out = new Map();
-    for (const edition of [this.#editionBuilder.getEdition(), this.#editionBuilder.getPreviousEdition()]) {
+    for (const edition of this.#editionBuilder.getHeldEditions()) {
       for (const paper of edition?.papers || []) {
         for (const article of paper.articles || []) out.set(audioKey(article), article);
       }

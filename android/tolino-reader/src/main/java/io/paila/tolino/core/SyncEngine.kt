@@ -57,58 +57,46 @@ class SyncEngine(
             return SyncResult(false, false, false, null, "Kein Token konfiguriert", now)
         }
 
-        val authHeaders = HashMap<String, String>()
-        authHeaders["Authorization"] = "Bearer $token"
-
-        val etag = repository.activeEtag()
-        val editionHeaders = HashMap<String, String>(authHeaders)
-        if (etag != null) {
-            editionHeaders["If-None-Match"] = "\"$etag\""
-        }
-
+        val headers = mapOf("Authorization" to "Bearer $token")
         var editionUpdated = false
-        var notModified = false
-        var ok = false
-        var message: String
+        var ok = true
+        var message = "Verbunden, Zeitungen sind aktuell"
 
         try {
-            val resp = transport.get("$validatedUrl/edition/latest", editionHeaders)
-            when (resp.status) {
-                200 -> {
-                    val staged = repository.stageEdition(resp.body)
-                    if (staged.isSuccess) {
-                        ok = true
+            val index = transport.get("$validatedUrl/editions", headers)
+            if (index.status == 401) return SyncResult(false, false, false, null, "Token falsch", now)
+            if (index.status != 200) {
+                ok = false
+                message = "Serverfehler (${index.status})"
+            } else {
+                val available = EditionParser.parseIndex(String(index.body, StandardCharsets.UTF_8))
+                if (available.isEmpty()) message = "Verbunden, noch keine Zeitungen"
+                // Only editions this device does not hold yet are downloaded.
+                for ((slot, editionId) in available) {
+                    if (repository.has(slot, editionId)) continue
+                    val resp = transport.get("$validatedUrl/edition/${slot.id}", headers)
+                    val stored = if (resp.status == 200) repository.store(slot, resp.body) else null
+                    if (stored?.isSuccess == true) {
                         editionUpdated = true
-                        message = "Verbunden, neue Zeitungen geladen"
+                        if (ok) message = "Verbunden, neue Zeitungen geladen"
                     } else {
                         ok = false
-                        message = "Ausgabe ungültig (${staged.exceptionOrNull()?.javaClass?.simpleName ?: "Fehler"})"
+                        message = if (stored == null) {
+                            "Serverfehler (${resp.status})"
+                        } else {
+                            "Ausgabe ungültig (${stored.exceptionOrNull()?.javaClass?.simpleName ?: "Fehler"})"
+                        }
                     }
-                }
-                304 -> {
-                    ok = true
-                    notModified = true
-                    message = "Verbunden, Zeitungen sind aktuell"
-                }
-                404 -> {
-                    ok = true
-                    message = "Verbunden, noch keine Zeitungen"
-                }
-                401 -> {
-                    return SyncResult(false, false, false, null, "Token falsch", now)
-                }
-                else -> {
-                    message = "Serverfehler (${resp.status})"
                 }
             }
         } catch (_: IOException) {
-            return SyncResult(false, false, false, null, "Nicht erreichbar", now)
+            return SyncResult(false, editionUpdated, false, null, "Nicht erreichbar", now)
         } catch (_: Exception) {
-            return SyncResult(false, false, false, null, "Synchronisation fehlgeschlagen", now)
+            return SyncResult(false, editionUpdated, false, null, "Synchronisation fehlgeschlagen", now)
         }
 
         val handoff = pollHandoffInternal(validatedUrl, token)
-        return SyncResult(ok, editionUpdated, notModified, handoff, message, now)
+        return SyncResult(ok, editionUpdated, ok && !editionUpdated, handoff, message, now)
     }
 
     fun pollHandoff(baseUrl: String, token: String): Handoff? {

@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import http from 'node:http';
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { isPrivateIpv4 } from './lan-setup-server.mjs';
-import { ARTICLE_ID_RE, EDITION_ID_RE } from './tolino-edition-builder.mjs';
+import { ARTICLE_ID_RE, EDITION_ID_RE, EDITION_SLOTS } from './tolino-edition-builder.mjs';
 import { AUDIO_KEY_PATTERN } from './tolino-audio.mjs';
 
 const MAX_BODY_BYTES = 1024;
@@ -26,6 +28,8 @@ export function computeDiscoveryProof(readerToken, nonce) {
     .digest('hex');
 }
 
+const gzip = promisify(zlib.gzip);
+const EDITION_ROUTE_RE = new RegExp(`^/edition/(latest|${EDITION_SLOTS.join('|')})$`);
 const AUDIO_ROUTE_RE = new RegExp(`^/audio/(${AUDIO_KEY_PATTERN})(\\?now=1)?$`);
 
 function normalizeRemoteIp(rawAddr) {
@@ -81,6 +85,30 @@ async function readLimitedBody(req, maxBytes = MAX_BODY_BYTES) {
   return { ok: true, text: Buffer.concat(chunks).toString('utf8') };
 }
 
+async function sendEdition(req, res, edition) {
+  const headers = {
+    ETag: `"${edition.editionId}"`,
+    'Cache-Control': 'private, no-cache',
+    Vary: 'Accept-Encoding',
+  };
+  if (etagMatches(req.headers['if-none-match'], edition.editionId)) {
+    res.writeHead(304, headers);
+    res.end();
+    return;
+  }
+  let payload = Buffer.from(JSON.stringify(edition), 'utf8');
+  if (/\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''))) {
+    payload = await gzip(payload);
+    headers['Content-Encoding'] = 'gzip';
+  }
+  res.writeHead(200, {
+    ...headers,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': payload.length,
+  });
+  res.end(payload);
+}
+
 function etagMatches(headerValue, editionId) {
   if (!headerValue || !editionId) return false;
   const target = String(editionId);
@@ -96,7 +124,7 @@ function etagMatches(headerValue, editionId) {
 
 /**
  * Read-only LAN HTTP server for the Tolino Vision 6 reader.
- * Strictly isolated from CompanionApiServer: exposes exactly four routes,
+ * Strictly isolated from CompanionApiServer: exposes only the edition, handoff and audio routes,
  * all authenticated with the dedicated TOLINO_READER_TOKEN.
  */
 export class TolinoEditionServer {
@@ -333,21 +361,21 @@ export class TolinoEditionServer {
     const method = (req.method || 'GET').toUpperCase();
     const rawUrl = String(req.url || '/');
 
-    if (method === 'GET' && rawUrl === '/edition/latest') {
-      const edition = this.#editionBuilder?.getEdition?.() || null;
-      if (!edition) {
-        return sendJson(res, 404, { ok: false, code: 'NO_EDITION' });
-      }
-      const etag = `"${edition.editionId}"`;
-      if (etagMatches(req.headers['if-none-match'], edition.editionId)) {
-        res.writeHead(304, {
-          ETag: etag,
-          'Cache-Control': 'private, no-cache',
-        });
-        res.end();
-        return;
-      }
-      return sendJson(res, 200, edition, { ETag: etag });
+    if (method === 'GET' && rawUrl === '/editions') {
+      const editions = (this.#editionBuilder?.getEditions?.() || [])
+        .map(({ slot, edition }) => ({ slot, editionId: edition.editionId }));
+      return sendJson(res, 200, { ok: true, editions });
+    }
+
+    const editionMatch = method === 'GET' ? EDITION_ROUTE_RE.exec(rawUrl) : null;
+    if (editionMatch) {
+      const editions = this.#editionBuilder?.getEditions?.() || [];
+      // Readers without slot buttons use `latest`: the day's first edition, so theirs never changes either.
+      const found = editionMatch[1] === 'latest'
+        ? editions[0]
+        : editions.find(({ slot }) => slot === editionMatch[1]);
+      if (!found) return sendJson(res, 404, { ok: false, code: 'NO_EDITION' });
+      return sendEdition(req, res, found.edition);
     }
 
     if (method === 'GET' && rawUrl === '/handoff/pending') {

@@ -551,6 +551,9 @@ export class GoogleAccountManager {
       'paila.env',
       'derbund-session.json',
       'tolino-edition.json',
+      'tolino-edition.morgen.json',
+      'tolino-edition.mittag.json',
+      'tolino-edition.abend.json',
       'tolino-edition.prev.json',
       'tolino-handoff.json',
     ]);

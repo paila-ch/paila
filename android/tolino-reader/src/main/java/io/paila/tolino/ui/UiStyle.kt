@@ -13,6 +13,7 @@ import android.widget.TextView
 internal object UiStyle {
     const val MIN_TOUCH_DP = 72
     const val BORDER_DP = 2
+    val DISABLED_GRAY: Int = Color.rgb(0xA0, 0xA0, 0xA0)
 
     fun dp(context: Context, value: Int): Int {
         return TypedValue.applyDimension(
@@ -22,11 +23,11 @@ internal object UiStyle {
         ).toInt()
     }
 
-    fun borderedBox(context: Context, bgColor: Int = Color.WHITE, borderDp: Int = BORDER_DP): GradientDrawable {
+    fun borderedBox(context: Context, bgColor: Int = Color.WHITE, borderDp: Int = BORDER_DP, borderColor: Int = Color.BLACK): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(bgColor)
-            setStroke(dp(context, borderDp).coerceAtLeast(1), Color.BLACK)
+            setStroke(dp(context, borderDp).coerceAtLeast(1), borderColor)
         }
     }
 

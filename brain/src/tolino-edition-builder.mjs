@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export const TOLINO_EDITION_FILE = 'tolino-edition.json';
+// Three editions a day. Once complete, an edition stays as it is; newer news go into the next one.
+export const EDITION_SLOTS = Object.freeze(['morgen', 'mittag', 'abend']);
+const LATER_SLOT_TIMES = Object.freeze({ mittag: '12:00', abend: '18:00' });
 export const TOLINO_EDITION_PREV_FILE = 'tolino-edition.prev.json';
 
 export const PAPER_DEFS = Object.freeze([
@@ -23,7 +25,7 @@ const SPLIT_TARGET_CHARS = 900;
 const BUILD_DEADLINE_MS = 10 * 60 * 1000;
 const SCHEDULER_TICK_MS = 60_000;
 const RETRY_BACKOFF_MINUTES = Object.freeze([10, 20, 40]);
-const MAX_ATTEMPTS_PER_DAY = 6;
+const MAX_ATTEMPTS_PER_SLOT = 6;
 
 export const ARTICLE_ID_RE = /^(derbund|20min)-[0-9a-f]{12}$/;
 export const EDITION_ID_RE = /^\d{4}-\d{2}-\d{2}-[0-9a-f]{12}$/;
@@ -214,21 +216,20 @@ function readJsonFile(filePath) {
 
 export class TolinoEditionBuilder {
   #stateDir;
-  #editionPath;
   #prevPath;
   #newspaperStore;
   #timezone;
-  #editionTime;
+  #slotTimes;
   #now;
   #onPublished;
-  #current = null;
+  #slots = {};
   #previous = null;
   #inFlight = null;
   #timer = null;
   #lastError = '';
   #lastPaperStats = [];
-  #attemptDate = '';
-  #attemptsToday = 0;
+  #attemptKey = '';
+  #attempts = 0;
   #nextRetryAt = 0;
 
   constructor({
@@ -241,17 +242,22 @@ export class TolinoEditionBuilder {
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
-    this.#editionPath = path.join(stateDir, TOLINO_EDITION_FILE);
     this.#prevPath = path.join(stateDir, TOLINO_EDITION_PREV_FILE);
     this.#newspaperStore = newspaperStore;
     this.#timezone = timezone || 'Europe/Zurich';
-    this.#editionTime = editionTime || '06:15';
+    const first = editionTime || '06:15';
+    this.#slotTimes = [
+      { slot: 'morgen', time: first },
+      ...EDITION_SLOTS.slice(1)
+        .map((slot) => ({ slot, time: LATER_SLOT_TIMES[slot] }))
+        .filter(({ time }) => time > first),
+    ];
     this.#now = typeof now === 'function' ? now : () => Date.now();
     this.#onPublished = typeof onPublished === 'function' ? onPublished : null;
   }
 
-  get editionPath() {
-    return this.#editionPath;
+  slotPath(slot) {
+    return path.join(this.#stateDir, `tolino-edition.${slot}.json`);
   }
 
   get prevPath() {
@@ -259,25 +265,67 @@ export class TolinoEditionBuilder {
   }
 
   load() {
-    this.#current = readJsonFile(this.#editionPath);
+    this.#slots = {};
+    for (const slot of EDITION_SLOTS) {
+      const edition = readJsonFile(this.slotPath(slot));
+      if (edition) this.#slots[slot] = edition;
+    }
     this.#previous = readJsonFile(this.#prevPath);
     return this;
   }
 
-  getEdition() {
-    return this.#current ? structuredClone(this.#current) : null;
+  /** Editions of the newest day in slot order. */
+  #dayEditions() {
+    const held = EDITION_SLOTS.map((slot) => this.#slots[slot]).filter(Boolean);
+    const day = held.reduce((max, e) => (e.date > max ? e.date : max), '');
+    return held.filter((e) => e.date === day);
   }
 
-  getPreviousEdition() {
-    return this.#previous ? structuredClone(this.#previous) : null;
+  #newest() {
+    return this.#dayEditions().at(-1) || null;
+  }
+
+  #slotAt(nowMs) {
+    const hhmm = formatLocalTimeHHMM(nowMs, this.#timezone);
+    return this.#slotTimes.filter(({ time }) => time <= hhmm).at(-1)?.slot || '';
+  }
+
+  #lockedEdition(nowMs) {
+    const existing = this.#slots[this.#slotAt(nowMs) || EDITION_SLOTS[0]];
+    const complete = existing?.date === formatLocalDate(nowMs, this.#timezone) && !existing.incompletePapers?.length;
+    return complete ? existing : null;
+  }
+
+  /** True when the current slot's edition is complete and only a forced build replaces it. */
+  isLocked() {
+    return Boolean(this.#lockedEdition(this.#now()));
+  }
+
+  /** The newest edition. */
+  getEdition() {
+    return structuredClone(this.#newest());
+  }
+
+  /** The newest day's editions, Morgen first: [{ slot, edition }]. */
+  getEditions() {
+    const day = this.#dayEditions();
+    return EDITION_SLOTS
+      .filter((slot) => day.includes(this.#slots[slot]))
+      .map((slot) => ({ slot, edition: structuredClone(this.#slots[slot]) }));
+  }
+
+  /** Everything a reader may still have open, newest first. */
+  getHeldEditions() {
+    const day = this.#dayEditions().reverse();
+    const older = EDITION_SLOTS.map((slot) => this.#slots[slot]).filter((e) => e && !day.includes(e));
+    return structuredClone([...day, ...older, this.#previous].filter(Boolean));
   }
 
   findArticle(editionId, articleId) {
     const cleanArticleId = String(articleId || '').trim();
     if (!cleanArticleId) return null;
     const cleanEditionId = String(editionId || '').trim();
-    const candidates = [this.#current, this.#previous].filter(Boolean);
-    for (const edition of candidates) {
+    for (const edition of this.getHeldEditions()) {
       if (cleanEditionId && edition.editionId !== cleanEditionId) continue;
       for (const paper of edition.papers || []) {
         const article = (paper.articles || []).find((a) => a.id === cleanArticleId);
@@ -290,10 +338,11 @@ export class TolinoEditionBuilder {
   }
 
   getStatus() {
+    const newest = this.#newest();
     const statsById = new Map(this.#lastPaperStats.map((s) => [s.id, s]));
     const papers = PAPER_DEFS.map((def) => {
       const stat = statsById.get(def.id);
-      const currentPaper = this.#current?.papers?.find((p) => p.id === def.id);
+      const currentPaper = newest?.papers?.find((p) => p.id === def.id);
       return {
         id: def.id,
         date: currentPaper?.date || stat?.date || '',
@@ -305,19 +354,26 @@ export class TolinoEditionBuilder {
     });
     return {
       building: Boolean(this.#inFlight),
-      editionId: this.#current?.editionId || '',
-      date: this.#current?.date || '',
-      generatedAt: this.#current?.generatedAt || '',
+      editionId: newest?.editionId || '',
+      date: newest?.date || '',
+      generatedAt: newest?.generatedAt || '',
+      editions: this.getEditions().map(({ slot, edition }) => ({
+        slot,
+        editionId: edition.editionId,
+        generatedAt: edition.generatedAt,
+        complete: !edition.incompletePapers?.length,
+      })),
       lastError: this.#lastError,
       papers,
     };
   }
 
-  build({ reason = 'manual' } = {}) {
+  /** Fills the current slot. A complete edition is only replaced with `force`. */
+  build({ reason = 'manual', force = false } = {}) {
     if (this.#inFlight) {
       return this.#inFlight;
     }
-    this.#inFlight = this.#runBuild({ reason }).finally(() => {
+    this.#inFlight = this.#runBuild({ reason, force }).finally(() => {
       this.#inFlight = null;
     });
     return this.#inFlight;
@@ -333,7 +389,7 @@ export class TolinoEditionBuilder {
       carriedForward: false,
     };
 
-    const prevPaper = this.#current?.papers?.find((p) => p.id === def.id) || null;
+    const prevPaper = this.#newest()?.papers?.find((p) => p.id === def.id) || null;
     let candidates = [];
     try {
       candidates = await this.#newspaperStore.fetchFeedItems(def.id, { limit: MAX_CANDIDATES });
@@ -454,23 +510,37 @@ export class TolinoEditionBuilder {
     };
   }
 
-  async #runBuild({ reason }) {
+  async #runBuild({ reason, force }) {
     const startMs = this.#now();
     const today = formatLocalDate(startMs, this.#timezone);
     const deadlineMs = startMs + BUILD_DEADLINE_MS;
 
-    if (this.#attemptDate !== today) {
-      this.#attemptDate = today;
-      this.#attemptsToday = 0;
-      this.#nextRetryAt = 0;
+    const slot = this.#slotAt(startMs) || EDITION_SLOTS[0];
+    const locked = this.#lockedEdition(startMs);
+    if (locked && !force) {
+      return { ok: true, reason, slot, unchanged: true, locked: true, editionId: locked.editionId, incomplete: false };
     }
-    this.#attemptsToday += 1;
+    const existing = this.#slots[slot]?.date === today ? this.#slots[slot] : null;
+    const missing = existing?.incompletePapers || [];
+
+    this.#trackAttempts(today, slot);
+    this.#attempts += 1;
 
     const papers = [];
     const stats = [];
-    let anyIncomplete = false;
+    const incompletePapers = [];
 
     for (const [i, def] of PAPER_DEFS.entries()) {
+      // A retry only fills gaps; papers that already arrived stay untouched.
+      const kept = existing && !force && !missing.includes(def.id)
+        ? existing.papers.find((p) => p.id === def.id)
+        : null;
+      if (kept) {
+        papers.push(kept);
+        stats.push(this.#lastPaperStats.find((s) => s.id === def.id)
+          || { id: def.id, date: kept.date, usable: kept.articles.length, paywalled: 0, failed: 0, carriedForward: false });
+        continue;
+      }
       // Split the remaining time so a slow first paper cannot starve the following ones.
       const nowMs = this.#now();
       const paperDeadlineMs = nowMs + (deadlineMs - nowMs) / (PAPER_DEFS.length - i);
@@ -478,10 +548,11 @@ export class TolinoEditionBuilder {
       papers.push(result.paper);
       stats.push(result.stat);
       if (result.incomplete || result.paper.date !== today) {
-        anyIncomplete = true;
+        incompletePapers.push(def.id);
       }
     }
 
+    const anyIncomplete = incompletePapers.length > 0;
     this.#lastPaperStats = stats;
 
     const hasAnyContent = papers.some((p) => p.articles.length > 0);
@@ -497,6 +568,7 @@ export class TolinoEditionBuilder {
       date: today,
       generatedAt: new Date(this.#now()).toISOString(),
       papers,
+      incompletePapers,
     };
 
     const serialized = enforceEditionSizeCap(edition);
@@ -508,17 +580,21 @@ export class TolinoEditionBuilder {
       this.#nextRetryAt = 0;
     }
 
-    if (this.#current && this.#current.editionId === edition.editionId) {
-      return { ok: true, reason, unchanged: true, editionId: edition.editionId, incomplete: anyIncomplete };
+    if (existing?.editionId === edition.editionId) {
+      if (missing.join() !== incompletePapers.join()) {
+        atomicWriteWithFsync(this.slotPath(slot), serialized);
+        this.#slots[slot] = JSON.parse(serialized);
+      }
+      return { ok: true, reason, slot, unchanged: true, editionId: edition.editionId, incomplete: anyIncomplete };
     }
 
-    if (this.#current && fs.existsSync(this.#editionPath)) {
-      const prevContent = fs.readFileSync(this.#editionPath, 'utf8');
-      atomicWriteWithFsync(this.#prevPath, prevContent);
-      this.#previous = structuredClone(this.#current);
+    const replaced = this.#slots[slot];
+    if (replaced) {
+      atomicWriteWithFsync(this.#prevPath, JSON.stringify(replaced));
+      this.#previous = replaced;
     }
-    atomicWriteWithFsync(this.#editionPath, serialized);
-    this.#current = JSON.parse(serialized);
+    atomicWriteWithFsync(this.slotPath(slot), serialized);
+    this.#slots[slot] = JSON.parse(serialized);
 
     if (this.#onPublished) {
       try {
@@ -528,40 +604,37 @@ export class TolinoEditionBuilder {
       }
     }
 
-    return { ok: true, reason, unchanged: false, editionId: edition.editionId, incomplete: anyIncomplete };
+    return { ok: true, reason, slot, unchanged: false, editionId: edition.editionId, incomplete: anyIncomplete };
+  }
+
+  #trackAttempts(today, slot) {
+    const key = `${today}:${slot}`;
+    if (this.#attemptKey === key) return;
+    this.#attemptKey = key;
+    this.#attempts = 0;
+    this.#nextRetryAt = 0;
   }
 
   #scheduleRetry(nowMs) {
-    if (this.#attemptsToday >= MAX_ATTEMPTS_PER_DAY) {
+    if (this.#attempts >= MAX_ATTEMPTS_PER_SLOT) {
       this.#nextRetryAt = 0;
       return;
     }
-    const idx = Math.min(this.#attemptsToday - 1, RETRY_BACKOFF_MINUTES.length - 1);
+    const idx = Math.min(this.#attempts - 1, RETRY_BACKOFF_MINUTES.length - 1);
     this.#nextRetryAt = nowMs + RETRY_BACKOFF_MINUTES[idx] * 60_000;
   }
 
   shouldBuildNow(nowMs = this.#now()) {
     if (this.#inFlight) return false;
     const today = formatLocalDate(nowMs, this.#timezone);
-    const localHHMM = formatLocalTimeHHMM(nowMs, this.#timezone);
-    if (localHHMM < this.#editionTime) return false;
+    const slot = this.#slotAt(nowMs);
+    if (!slot) return false;
 
-    if (this.#attemptDate !== today) {
-      this.#attemptDate = today;
-      this.#attemptsToday = 0;
-      this.#nextRetryAt = 0;
-    }
-
-    if (this.#attemptsToday >= MAX_ATTEMPTS_PER_DAY) return false;
+    this.#trackAttempts(today, slot);
+    if (this.#attempts >= MAX_ATTEMPTS_PER_SLOT) return false;
     if (this.#nextRetryAt > 0 && nowMs < this.#nextRetryAt) return false;
 
-    const papers = this.#current?.papers || [];
-    if (papers.length < PAPER_DEFS.length) return true;
-    return PAPER_DEFS.some((def) => {
-      const p = papers.find((x) => x.id === def.id);
-      // A sparse paper without a predecessor to carry forward is dated today but incomplete.
-      return !p || p.date !== today || p.articles.length < MIN_USABLE_FOR_PUBLISH;
-    });
+    return !this.#lockedEdition(nowMs);
   }
 
   tick() {

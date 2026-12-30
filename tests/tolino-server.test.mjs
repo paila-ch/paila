@@ -87,6 +87,8 @@ test('TolinoEditionServer: auth on every path, cross-token rejection, ETag 304, 
     // 401 on every path without token
     for (const [method, p] of [
       ['GET', '/edition/latest'],
+      ['GET', '/editions'],
+      ['GET', '/edition/morgen'],
       ['GET', '/handoff/pending'],
       ['POST', '/handoff/read-aloud'],
       ['GET', '/orders'],
@@ -124,6 +126,22 @@ test('TolinoEditionServer: auth on every path, cross-token rejection, ETag 304, 
       headers: { Authorization: `Bearer ${READER_TOKEN}`, 'If-None-Match': etag },
     });
     assert.equal(notMod.status, 304);
+
+    // The index lists what exists; a slot without an edition is a 404.
+    const get = (p, headers = {}) => fetch(`${ctx.baseUrl}${p}`, {
+      headers: { Authorization: `Bearer ${READER_TOKEN}`, ...headers },
+    });
+    const { slot } = ctx.editionBuilder.getEditions()[0];
+    assert.deepEqual(await (await get('/editions')).json(), {
+      ok: true,
+      editions: [{ slot, editionId: edition.editionId }],
+    });
+    const slotRes = await get(`/edition/${slot}`, { 'Accept-Encoding': 'gzip' });
+    assert.equal(slotRes.headers.get('content-encoding'), 'gzip');
+    assert.deepEqual(await slotRes.json(), edition);
+    assert.equal((await get(`/edition/${slot}`, { 'Accept-Encoding': 'identity' })).headers.get('content-encoding'), null);
+    const other = ['morgen', 'mittag', 'abend'].find((s) => s !== slot);
+    assert.equal((await get(`/edition/${other}`)).status, 404);
 
     // GET /handoff/pending -> null initially
     const pendingRes = await fetch(`${ctx.baseUrl}/handoff/pending`, {
