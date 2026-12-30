@@ -99,6 +99,8 @@ class MainActivity : Activity() {
     private var stockTolinoOpened = false
     private var idleAtResumeMs = 0L
     private var retryIndex = 0
+    /** The last sync failed on the connection; the handoff poll repeats it once PAILA answers. */
+    private var syncOwed = false
     private var pendingKeyUpCodes = HashSet<Int>()
 
     private var screenOnReceiver: BroadcastReceiver? = null
@@ -765,6 +767,7 @@ class MainActivity : Activity() {
                     prefs.lastSyncTimeMs = now
                     mainHandler.post {
                         if (isDestroyed) return@post
+                        syncOwed = true
                         if (currentScreen == ScreenKind.CAREGIVER) caregiverScreen.updateSyncStatus(msg)
                         if (currentScreen == ScreenKind.DEVICE) deviceScreen.showPaila(msg)
                         if (!force && retryIndex < OFFLINE_RETRY_DELAYS_MS.size) {
@@ -796,6 +799,7 @@ class MainActivity : Activity() {
             prefs.lastSyncTimeMs = result.timestampMs
             mainHandler.post {
                 if (isDestroyed) return@post
+                syncOwed = result.retryWhenReachable
                 requestAudio()
                 if (currentScreen == ScreenKind.CAREGIVER) {
                     caregiverScreen.updateSyncStatus(result.message)
@@ -837,7 +841,13 @@ class MainActivity : Activity() {
                 }
             }
             mainHandler.post {
-                if (!isDestroyed) handleIncomingHandoff(poll.handoff)
+                if (isDestroyed) return@post
+                handleIncomingHandoff(poll.handoff)
+                if (poll.reachable && syncOwed && isResumed) {
+                    syncOwed = false
+                    mainHandler.removeCallbacks(retrySyncRunnable)
+                    triggerSync(force = false, fromRetry = true)
+                }
             }
         }
     }

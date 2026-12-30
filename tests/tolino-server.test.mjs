@@ -237,7 +237,7 @@ test('TolinoEditionServer: validates read-aloud body strictly and enforces TOO_F
   }
 });
 
-test('TolinoEditionServer: auth failure rate limit returns 429 after 10 failures', async () => {
+test('TolinoEditionServer: auth failure rate limit returns 429 after 10 failures but never blocks a valid token', async () => {
   const ctx = await setupServer();
   try {
     for (let i = 0; i < 11; i++) {
@@ -246,10 +246,11 @@ test('TolinoEditionServer: auth failure rate limit returns 429 after 10 failures
       });
       assert.equal(r.status, 401);
     }
-    const blocked = await fetch(`${ctx.baseUrl}/edition/latest`, {
-      headers: { Authorization: `Bearer ${READER_TOKEN}` },
-    });
-    assert.equal(blocked.status, 429);
+    const get = (token) => fetch(`${ctx.baseUrl}/editions`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.equal((await get('wrong')).status, 429);
+    // The reader shares its IP with everyone behind the relay and must still get in.
+    assert.equal((await get(READER_TOKEN)).status, 200);
+    assert.equal((await get('wrong')).status, 429);
   } finally {
     await ctx.cleanup();
   }

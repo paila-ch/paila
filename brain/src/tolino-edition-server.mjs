@@ -345,14 +345,14 @@ export class TolinoEditionServer {
     const ip = normalizeRemoteIp(remoteAddr);
     const nowMs = this.#now();
 
-    // 2. Auth failure rate limit (> 10 / min per IP -> 429)
-    if (this.#isRateLimited(ip, nowMs)) {
-      return sendJson(res, 429, { ok: false, code: 'TOO_MANY_ATTEMPTS' });
-    }
-
-    // 3. Constant-time Bearer token check on EVERY path
+    // 2. Constant-time Bearer token check on EVERY path
     const token = extractBearerToken(req.headers.authorization);
     if (!safeTokenMatch(token, this.#readerToken)) {
+      // 3. Failed logins are limited (> 10 / min per IP -> 429). Everyone behind the relay shares
+      // one IP, so a valid token is never blocked by other people's failures.
+      if (this.#isRateLimited(ip, nowMs)) {
+        return sendJson(res, 429, { ok: false, code: 'TOO_MANY_ATTEMPTS' });
+      }
       this.#recordAuthFailure(ip, nowMs);
       return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED' });
     }

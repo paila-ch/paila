@@ -185,6 +185,33 @@ class EditionRepositoryAndSyncTest {
     }
 
     @Test
+    fun onlyConnectionFailuresAskForAnotherSync() {
+        val repo = EditionRepository(tempFolder.newFolder())
+        var index: () -> HttpResponse = { throw java.io.IOException("offline") }
+        var edition = HttpResponse(500, ByteArray(0))
+        val transport = object : HttpTransport {
+            override fun get(url: String, headers: Map<String, String>): HttpResponse =
+                if (url.endsWith("/editions")) index() else edition
+        }
+        val engine = SyncEngine(transport, repo)
+        fun retry() = engine.sync("http://192.168.1.10:8782", "t".repeat(32), force = true)!!.retryWhenReachable
+        assertTrue(retry())
+        index = { HttpResponse(429, ByteArray(0)) }
+        assertTrue(retry())
+        index = { HttpResponse(401, ByteArray(0)) }
+        assertFalse(retry())
+        index = {
+            HttpResponse(200, "{\"ok\":true,\"editions\":[{\"slot\":\"morgen\",\"editionId\":\"$DAY1_A\"}]}".toByteArray())
+        }
+        assertTrue(retry())
+        edition = HttpResponse(200, "broken".toByteArray())
+        assertFalse(retry())
+        edition = HttpResponse(200, bytes(DAY1_A))
+        assertFalse(retry())
+        assertEquals(setOf(Slot.MORGEN), repo.currentEditions().keys)
+    }
+
+    @Test
     fun pollReportsReachabilitySeparatelyFromHandoff() {
         val repo = EditionRepository(tempFolder.newFolder("poll"))
         var respond: () -> HttpResponse = {

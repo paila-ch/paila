@@ -182,8 +182,8 @@ Separate `http.Server` on `0.0.0.0:<TOLINO_LAN_PORT>`. It shares no router with 
 
 **Request pipeline, in order**
 1. Remote address must be loopback or RFC1918, after unwrapping `::ffff:`. Otherwise destroy the socket.
-2. More than 10 failed logins per minute from one IP: 429. Cap the tracking map at 256 entries.
-3. Constant-time Bearer check. Failure: 401 for **every** path, so there is no open health endpoint.
+2. Constant-time Bearer check. Failure: 401 for **every** path, so there is no open health endpoint.
+3. More than 10 failed logins per minute from one IP: further failures get 429. A valid token always passes, because all clients behind the relay share one IP. Cap the tracking map at 256 entries.
 4. Exact method and path match. Otherwise 404.
 
 **Limits:** headers timeout 5 s, request timeout 10 s, `maxConnections` 8, POST body 1 KB. No CORS headers and no upgrades. All responses send `Cache-Control: private, no-cache`.
@@ -400,7 +400,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 
 ### 7.8 Sync and offline cache
 
-**Triggers:** `onResume`, `SCREEN_ON`, network available, and manual sync, deduplicated within 10 s. If offline after wake, retry after 2, 5, 10 and 20 s. While the activity is resumed, poll `/handoff/pending` every 30 s.
+**Triggers:** `onResume`, `SCREEN_ON`, network available, and manual sync, deduplicated within 10 s. If offline after wake, retry after 2, 5, 10 and 20 s. While the activity is resumed, poll `/handoff/pending` every 30 s. If the last sync failed on the connection, the first poll that gets through starts it again; a broken edition or wrong token does not.
 
 **Flow** on a single background thread (connect timeout 3 s, read timeout 10 s, redirects disabled):
 1. `GET /editions`, then `GET /edition/<slot>` only for editions not stored yet.

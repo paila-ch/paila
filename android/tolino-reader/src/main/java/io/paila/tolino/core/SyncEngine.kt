@@ -24,7 +24,9 @@ data class SyncResult(
     val notModified: Boolean,
     val handoff: Handoff?,
     val message: String,
-    val timestampMs: Long
+    val timestampMs: Long,
+    /** The server was unreachable or refused; worth another sync once it answers again. */
+    val retryWhenReachable: Boolean = false
 )
 
 data class PollResult(
@@ -60,6 +62,7 @@ class SyncEngine(
         val headers = mapOf("Authorization" to "Bearer $token")
         var editionUpdated = false
         var ok = true
+        var retryLater = false
         var message = "Verbunden, Zeitungen sind aktuell"
 
         try {
@@ -67,6 +70,7 @@ class SyncEngine(
             if (index.status == 401) return SyncResult(false, false, false, null, "Token falsch", now)
             if (index.status != 200) {
                 ok = false
+                retryLater = true
                 message = "Serverfehler (${index.status})"
             } else {
                 val available = EditionParser.parseIndex(String(index.body, StandardCharsets.UTF_8))
@@ -81,6 +85,8 @@ class SyncEngine(
                         if (ok) message = "Verbunden, neue Zeitungen geladen"
                     } else {
                         ok = false
+                        // A broken edition would only be downloaded again, so it does not count.
+                        if (stored == null) retryLater = true
                         message = if (stored == null) {
                             "Serverfehler (${resp.status})"
                         } else {
@@ -90,13 +96,13 @@ class SyncEngine(
                 }
             }
         } catch (_: IOException) {
-            return SyncResult(false, editionUpdated, false, null, "Nicht erreichbar", now)
+            return SyncResult(false, editionUpdated, false, null, "Nicht erreichbar", now, retryWhenReachable = true)
         } catch (_: Exception) {
             return SyncResult(false, editionUpdated, false, null, "Synchronisation fehlgeschlagen", now)
         }
 
         val handoff = pollHandoffInternal(validatedUrl, token)
-        return SyncResult(ok, editionUpdated, ok && !editionUpdated, handoff, message, now)
+        return SyncResult(ok, editionUpdated, ok && !editionUpdated, handoff, message, now, retryLater)
     }
 
     fun pollHandoff(baseUrl: String, token: String): Handoff? {
