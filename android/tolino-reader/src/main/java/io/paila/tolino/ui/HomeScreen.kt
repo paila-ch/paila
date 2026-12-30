@@ -217,10 +217,12 @@ class HomeScreen(
         tilesContainer.visibility = View.VISIBLE
         tilesContainer.removeAllViews()
 
+        // Three papers share the height that two have.
+        val compact = edition.papers.size > 2
         for ((index, paper) in edition.papers.withIndex()) {
-            val tile = buildPaperTile(paper, editionDate)
+            val tile = buildPaperTile(paper, editionDate, compact)
             val lp = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                if (index > 0) topMargin = UiStyle.dp(context, 20)
+                if (index > 0) topMargin = UiStyle.dp(context, if (compact) 12 else 20)
             }
             tilesContainer.addView(tile, lp)
         }
@@ -247,18 +249,18 @@ class HomeScreen(
         }
     }
 
-    private fun buildPaperTile(paper: Paper, editionDate: LocalDate): View {
+    private fun buildPaperTile(paper: Paper, editionDate: LocalDate, compact: Boolean): View {
         val tile = LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER
             background = UiStyle.borderedBox(context)
             minimumHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-            val tPad = UiStyle.dp(context, 24)
+            val tPad = UiStyle.dp(context, if (compact) 10 else 24)
             setPadding(tPad, tPad, tPad, tPad)
             setOnClickListener { onPaperSelected(paper) }
         }
         tile.addView(
-            buildPaperLogo(paper),
+            buildPaperLogo(paper, compact),
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)
         )
 
@@ -272,21 +274,22 @@ class HomeScreen(
         val subtitle = UiStyle.plainLabel(
             context,
             subtitleText,
-            textSizeSp = (32f * scale).coerceIn(24f, 46f)
+            textSizeSp = if (compact) (26f * scale).coerceIn(22f, 34f) else (32f * scale).coerceIn(24f, 46f)
         ).apply {
             gravity = Gravity.CENTER
         }
         tile.addView(
             subtitle,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = UiStyle.dp(context, 18)
+                topMargin = UiStyle.dp(context, if (compact) 6 else 18)
             }
         )
         return tile
     }
 
-    private fun buildPaperLogo(paper: Paper): View {
-        val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.30f)
+    private fun buildPaperLogo(paper: Paper, compact: Boolean): View {
+        val scale = (fontSizeSp.toFloat() / Paginator.DEFAULT_FONT_SP.toFloat()).coerceIn(0.75f, 1.30f) *
+            (if (compact) 0.8f else 1f)
         return when (paper.id) {
             "derbund" -> {
                 LinearLayout(context).apply {
@@ -328,38 +331,8 @@ class HomeScreen(
                     )
                 }
             }
-            "20min" -> {
-                LinearLayout(context).apply {
-                    orientation = HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    val badgeSize = UiStyle.dp(context, (84 * scale).toInt().coerceIn(66, 108))
-                    val badge = TextView(context).apply {
-                        text = "20"
-                        setTextColor(Color.WHITE)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, (46f * scale).coerceIn(34f, 58f))
-                        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
-                        gravity = Gravity.CENTER
-                        background = GradientDrawable().apply {
-                            setColor(Color.BLACK)
-                            cornerRadius = UiStyle.dp(context, 10).toFloat()
-                        }
-                    }
-                    addView(badge, LayoutParams(badgeSize, badgeSize))
-                    val wordmark = TextView(context).apply {
-                        text = "minuten"
-                        setTextColor(Color.BLACK)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, (46f * scale).coerceIn(34f, 58f))
-                        setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    addView(
-                        wordmark,
-                        LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                            marginStart = UiStyle.dp(context, 14)
-                        }
-                    )
-                }
-            }
+            "20min" -> badgeLogo("20", "minuten", scale)
+            "linkedin" -> badgeLogo("in", paper.label.removeSuffix(" auf LinkedIn"), scale)
             else -> TextView(context).apply {
                 text = paper.label
                 setTextColor(Color.BLACK)
@@ -369,4 +342,38 @@ class HomeScreen(
             }
         }
     }
+
+    private fun badgeLogo(badgeText: String, wordmarkText: String, scale: Float): View =
+        LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val badgeSize = UiStyle.dp(context, (84 * scale).toInt().coerceIn(66, 108))
+            val textSize = (46f * scale).coerceIn(34f, 58f)
+            val badge = TextView(context).apply {
+                text = badgeText
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSize)
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    setColor(Color.BLACK)
+                    cornerRadius = UiStyle.dp(context, 10).toFloat()
+                }
+            }
+            addView(badge, LayoutParams(badgeSize, badgeSize))
+            val wordmark = TextView(context).apply {
+                text = wordmarkText
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSize)
+                setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+                gravity = Gravity.CENTER_VERTICAL
+                maxLines = 1
+            }
+            addView(
+                wordmark,
+                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = UiStyle.dp(context, 14)
+                }
+            )
+        }
 }

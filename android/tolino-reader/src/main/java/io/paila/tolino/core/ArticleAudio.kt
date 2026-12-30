@@ -5,7 +5,7 @@ import java.io.IOException
 import java.security.MessageDigest
 
 object AudioKey {
-    val REGEX = Regex("^(derbund|20min)-[0-9a-f]{12}-[0-9a-f]{12}$")
+    val REGEX = Regex("^(derbund|20min|linkedin)-[0-9a-f]{12}-[0-9a-f]{12}$")
 
     /** Article id plus a hash of the exact text, so audio never belongs to an older version of the article. */
     fun of(article: Article): String {

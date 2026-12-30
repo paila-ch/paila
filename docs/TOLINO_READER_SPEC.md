@@ -13,7 +13,7 @@ Based on a read of the Brain and Android sources. Nothing was built, run or test
 | D4 | One handoff slot, latest wins | Matches the single "Von PAILA" card |
 | D5 | Home tile opens a paginated headline list per paper; "← Übersicht" returns to it | Lets Lucia choose an article without scrolling |
 | D6 | A progress bar shows the position within the current article | Only nearby articles need paginating, which saves RAM |
-| D7 | Edition uses only the `derbund` and `20min` feeds, not ingested PDFs | PDF sections are not clean articles |
+| D7 | Edition uses only the `derbund` and `20min` feeds plus optional LinkedIn posts (4.4), not ingested PDFs | PDF sections are not clean articles |
 | D8 | Brain tests stay on `node --test` | This is the repo's existing runner |
 
 ## 1. Files
@@ -115,12 +115,12 @@ Add `derbund-session.json`, `tolino-edition.{morgen,mittag,abend}.json`, `tolino
 ```
 
 - `articleId` = `<paperId>-` + first 12 hex characters of `sha256(origin + pathname)`. Query and fragment are ignored.
-  - Pattern: `^(derbund|20min)-[0-9a-f]{12}$`
+  - Pattern: `^(derbund|20min|linkedin)-[0-9a-f]{12}$`
 - `editionId` = `<date>-` + first 12 hex characters of `sha256(JSON.stringify({ date, papers }))`.
   - Pattern: `^\d{4}-\d{2}-\d{2}-[0-9a-f]{12}$`
 - Article URLs are not included.
 - `date` is computed with `Intl.DateTimeFormat` in the configured timezone. Do not reuse the store's `paper.date`, which is UTC.
-- Paper order is always `derbund`, then `20min`.
+- Paper order is always `derbund`, `20min`, then `linkedin` if present.
 
 ### 4.2 Build algorithm
 
@@ -162,6 +162,19 @@ Publishing:
 - Build when the current slot has no edition of today or an incomplete one. Before `editionTime` there is no slot. This also catches up after downtime.
 - After an incomplete build, retry after 10, 20, then 40 minutes, up to 6 attempts per slot.
 - `getStatus()` returns only `{ building, editionId, date, generatedAt, editions: [{ slot, editionId, generatedAt, complete }], lastError, papers: [{ id, date, usable, paywalled, failed, carriedForward }] }`. It never returns titles or text.
+
+### 4.4 LinkedIn posts (optional third paper)
+
+If `<stateDir>/tolino-linkedin.json` exists, each edition gets a third paper:
+
+```json
+{ "label": "Stephan auf LinkedIn", "posts": [{ "key": "urn:li:share:…", "publishedAt": "…", "text": "…" }] }
+```
+
+- PAILA never contacts LinkedIn and holds no login. Another machine writes the file (atomically, 0600) with posts that are already public.
+- The first line becomes the headline; links and lines of hashtags are dropped; newest 50 posts.
+- New posts appear with the next edition. If the file arrives after an edition was completed, only the missing paper is added.
+- Without the file there is no third paper. `GET /edition/latest` leaves it out, because older readers reject papers they do not know.
 
 ## 5. LAN server (`TolinoEditionServer`)
 
@@ -352,7 +365,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - Header with today's date. If the edition is older: „Zeitung von Freitag", or „Zeitung vom 18. Dezember" from 7 days on. No banner if the device clock is behind the edition date.
   - Three buttons „Morgen", „Mittag", „Abend" directly below the header: white on black for the edition shown, black on white if available, gray and inactive if missing. Paper order, article count and layout are the same in every edition.
   - „Weiterlesen" card with the article title if a new day arrived while an article was open (not together with the „Von PAILA" card).
-  - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten; other papers show their label). If one paper is older than the edition, its tile shows its own date.
+  - „Von PAILA" card when a handoff is waiting; one large tile per paper with its logo (Der Bund, 20 Minuten, LinkedIn; more compact from three papers on; other papers show their label). If one paper is older than the edition, its tile shows its own date.
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
 - **Page gestures (article and overview):** swipe up or left is next, swipe down or right is previous; a tap on the left 35 % goes back, elsewhere forward.

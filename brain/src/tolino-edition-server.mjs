@@ -6,7 +6,7 @@ import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { isPrivateIpv4 } from './lan-setup-server.mjs';
-import { ARTICLE_ID_RE, EDITION_ID_RE, EDITION_SLOTS } from './tolino-edition-builder.mjs';
+import { ARTICLE_ID_RE, EDITION_ID_RE, EDITION_SLOTS, PAPER_DEFS } from './tolino-edition-builder.mjs';
 import { AUDIO_KEY_PATTERN } from './tolino-audio.mjs';
 
 const MAX_BODY_BYTES = 1024;
@@ -375,7 +375,12 @@ export class TolinoEditionServer {
         ? editions[0]
         : editions.find(({ slot }) => slot === editionMatch[1]);
       if (!found) return sendJson(res, 404, { ok: false, code: 'NO_EDITION' });
-      return sendEdition(req, res, found.edition);
+      const { edition } = found;
+      if (editionMatch[1] === 'latest') {
+        // Those readers reject an edition with a paper they do not know.
+        edition.papers = edition.papers.filter((p) => PAPER_DEFS.some((def) => def.id === p.id));
+      }
+      return sendEdition(req, res, edition);
     }
 
     if (method === 'GET' && rawUrl === '/handoff/pending') {

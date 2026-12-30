@@ -899,6 +899,7 @@ export class TelegramChannel {
       'llm.json',
       'paila.env',
       'derbund-session.json',
+      'tolino-linkedin.json',
       'tolino-edition.json',
       'tolino-edition.morgen.json',
       'tolino-edition.mittag.json',

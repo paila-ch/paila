@@ -10,6 +10,9 @@ import {
   computeArticleId,
   formatLocalDate,
   normalizeParagraphs,
+  ARTICLE_ID_RE,
+  LINKEDIN_POSTS_FILE,
+  linkedinArticles,
 } from '../brain/src/tolino-edition-builder.mjs';
 import { loadConfig, redactConfig } from '../brain/src/config.mjs';
 
@@ -647,6 +650,68 @@ test('TolinoEditionBuilder: three locked editions a day, retries only fill gaps,
     // Yesterday's articles are still known while a reader has them open.
     const old = computeArticleId('derbund', 'https://www.derbund.ch/c-0');
     assert.equal(builder.findArticle('', old).edition.date, '2026-12-30');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('linkedinArticles: headline, text, links and hashtags', () => {
+  const long = `${'Wort '.repeat(50)}Ende.`;
+  const arts = linkedinArticles([
+    { key: 'a', publishedAt: '2026-12-28T08:00:00.000Z', text: 'Alter Titel\n\nEin Satz https://lnkd.in/abc hier.\n#KI #Schweiz' },
+    { key: 'b', publishedAt: '2026-12-30T08:00:00.000Z', text: `Kurzer erster Satz steht hier. ${long}\nZeile zwei` },
+    { key: 'b', publishedAt: '2026-12-30T08:00:00.000Z', text: 'doppelt' },
+    { key: 'c', publishedAt: '2026-12-29T08:00:00.000Z', text: 'Nur eine Zeile' },
+    { key: 'd', text: 'https://example.org/x\n#nur' },
+    { key: 1, text: 'ungültig' }, null,
+  ]);
+  assert.deepEqual(arts.map((a) => a.title), ['Kurzer erster Satz steht hier.', 'Nur eine Zeile', 'Alter Titel']);
+  assert.deepEqual(arts[2].paragraphs, ['Ein Satz hier.']);
+  assert.equal(arts[0].paragraphs.length, 2);
+  assert.ok(arts[0].paragraphs[0].startsWith('Kurzer erster Satz'));
+  assert.deepEqual(arts[1].paragraphs, ['Nur eine Zeile']);
+  assert.ok(arts.every((a) => ARTICLE_ID_RE.test(a.id)));
+});
+
+test('TolinoEditionBuilder: LinkedIn joins as third paper without touching the others', async () => {
+  const dir = makeTmpDir();
+  try {
+    const calls = [];
+    const builder = new TolinoEditionBuilder({
+      stateDir: dir,
+      now: () => Date.parse('2026-12-30T07:00:00.000Z'),
+      newspaperStore: {
+        async fetchFeedItems(source) {
+          calls.push(source);
+          const host = source === '20min' ? 'www.20min.ch' : 'www.derbund.ch';
+          return Array.from({ length: 4 }, (_, i) => ({ title: `Artikel ${i}`, url: `https://${host}/${i}` }));
+        },
+        async fetchArticleText() {
+          return { paywalled: false, text: `${LONG_P1}\n\n${LONG_P2}` };
+        },
+      },
+    });
+    await builder.build();
+    const before = builder.getEdition().papers;
+    assert.equal(builder.shouldBuildNow(), false);
+
+    calls.length = 0;
+    fs.writeFileSync(path.join(dir, LINKEDIN_POSTS_FILE), JSON.stringify({
+      label: 'Stephan auf LinkedIn', posts: [{ key: 'x', publishedAt: '2026-12-30T06:00:00Z', text: 'Titel\nText' }],
+    }));
+    assert.equal(builder.shouldBuildNow(), true);
+    await builder.build();
+    const { papers } = builder.getEdition();
+    assert.deepEqual(calls, []);
+    assert.deepEqual(papers.slice(0, 2), before);
+    assert.equal(papers[2].label, 'Stephan auf LinkedIn');
+    assert.equal(papers[2].articles[0].title, 'Titel');
+    assert.equal(builder.shouldBuildNow(), false);
+    assert.equal(builder.getStatus().papers[2].usable, 1);
+
+    // Later posts wait for the next edition.
+    fs.writeFileSync(path.join(dir, LINKEDIN_POSTS_FILE), JSON.stringify({ posts: [{ key: 'y', text: 'Neu' }] }));
+    assert.equal((await builder.build()).locked, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -54,8 +54,8 @@ object EditionParser {
     const val SUPPORTED_SCHEMA_VERSION = 1
     const val MAX_EDITION_BYTES = 2 * 1024 * 1024
 
-    private val ALLOWED_PAPER_IDS = setOf("derbund", "20min")
-    private val ARTICLE_ID_REGEX = Regex("^(derbund|20min)-[0-9a-f]{12}$")
+    private val ALLOWED_PAPER_IDS = setOf("derbund", "20min", "linkedin")
+    private val ARTICLE_ID_REGEX = Regex("^(derbund|20min|linkedin)-[0-9a-f]{12}$")
     private val EDITION_ID_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}-[0-9a-f]{12}$")
     private val DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val HANDOFF_ID_REGEX = Regex("^h_[0-9a-f]{8,32}$")
@@ -88,9 +88,8 @@ object EditionParser {
             val paperObj = rawPaper as? Map<*, *>
                 ?: throw EditionValidationException("Each paper must be an object")
             val paperId = requireNonBlankString(paperObj, "id")
-            if (paperId !in ALLOWED_PAPER_IDS) {
-                throw EditionValidationException("Unsupported paper id: $paperId")
-            }
+            // A paper this version does not know must not cost the reader the others.
+            if (paperId !in ALLOWED_PAPER_IDS) continue
             if (!seenPaperIds.add(paperId)) {
                 throw EditionValidationException("Duplicate paper id: $paperId")
             }

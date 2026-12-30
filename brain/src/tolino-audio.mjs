@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const AUDIO_KEY_PATTERN = '(?:derbund|20min)-[0-9a-f]{12}-[0-9a-f]{12}';
+export const AUDIO_KEY_PATTERN = '(?:derbund|20min|linkedin)-[0-9a-f]{12}-[0-9a-f]{12}';
 const ARTICLES_PER_PAPER = 10;
 const MAX_FAILURES = 3;
 const RETRY_MS = 60_000;

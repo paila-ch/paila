@@ -12,6 +12,10 @@ export const PAPER_DEFS = Object.freeze([
   Object.freeze({ id: '20min', label: '20 Minuten', concurrency: 2 }),
 ]);
 
+// Optional third paper: someone's own LinkedIn posts, put into the state directory from outside.
+export const LINKEDIN_PAPER_ID = 'linkedin';
+export const LINKEDIN_POSTS_FILE = 'tolino-linkedin.json';
+
 const MAX_CANDIDATES = 80;
 const MAX_ARTICLES_PER_PAPER = 50;
 const MIN_PARAGRAPHS = 2;
@@ -27,7 +31,7 @@ const SCHEDULER_TICK_MS = 60_000;
 const RETRY_BACKOFF_MINUTES = Object.freeze([10, 20, 40]);
 const MAX_ATTEMPTS_PER_SLOT = 6;
 
-export const ARTICLE_ID_RE = /^(derbund|20min)-[0-9a-f]{12}$/;
+export const ARTICLE_ID_RE = /^(derbund|20min|linkedin)-[0-9a-f]{12}$/;
 export const EDITION_ID_RE = /^\d{4}-\d{2}-\d{2}-[0-9a-f]{12}$/;
 
 function sha256Hex(input) {
@@ -137,6 +141,45 @@ export function normalizeParagraphs(rawText, title = '') {
     }
   }
   return paragraphs;
+}
+
+const MAX_POST_TITLE_CHARS = 160;
+
+/** First line as headline; a long one is cut there and kept in full in the text. */
+function postTitle(line) {
+  if (line.length <= MAX_POST_TITLE_CHARS) return line;
+  const sentence = line.match(/^.{20,}?[.!?…](?=\s)/)?.[0] || '';
+  if (sentence && sentence.length <= MAX_POST_TITLE_CHARS) return sentence;
+  return `${line.slice(0, MAX_POST_TITLE_CHARS).replace(/\s+\S*$/, '')} …`;
+}
+
+/** Turns posts into articles, newest first; links and hashtag lines are left out. */
+export function linkedinArticles(posts) {
+  const out = [];
+  const seen = new Set();
+  for (const post of Array.isArray(posts) ? posts : []) {
+    if (typeof post?.key !== 'string' || !post.key || typeof post.text !== 'string') continue;
+    const id = `${LINKEDIN_PAPER_ID}-${sha256Hex(post.key).slice(0, 12)}`;
+    if (seen.has(id)) continue;
+    const lines = post.text
+      .replace(/https?:\/\/\S+/g, '')
+      .split(/\r?\n/)
+      .map(stripControlAndBidi)
+      .filter((line) => /[\p{L}\p{N}]/u.test(line) && !/^(?:#[\p{L}\p{N}_]+\s*)+$/u.test(line));
+    if (lines.length === 0) continue;
+    seen.add(id);
+    const title = postTitle(lines[0]);
+    const body = capArticleParagraphs(normalizeParagraphs(lines.join('\n\n'), title));
+    const { publishedAt, publishedMs } = normalizePublishedAt(post.publishedAt);
+    out.push({
+      publishedMs: publishedMs ?? 0,
+      article: { id, title, publishedAt, paragraphs: body.length > 0 ? body : [title] },
+    });
+  }
+  return out
+    .sort((a, b) => b.publishedMs - a.publishedMs)
+    .slice(0, MAX_ARTICLES_PER_PAPER)
+    .map(({ article }) => article);
 }
 
 const VALID_PUBLISHED_DATE_RE = /^(?:\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?|(?:[A-Za-z]{3},\s+)?\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}(?::\d{2})?\s+(?:GMT|UTC|CET|CEST|UT|[+-]\d{4}))$/;
@@ -290,9 +333,29 @@ export class TolinoEditionBuilder {
     return this.#slotTimes.filter(({ time }) => time <= hhmm).at(-1)?.slot || '';
   }
 
+  #paperDefs() {
+    const hasPosts = fs.existsSync(path.join(this.#stateDir, LINKEDIN_POSTS_FILE));
+    return hasPosts ? [...PAPER_DEFS, { id: LINKEDIN_PAPER_ID }] : PAPER_DEFS;
+  }
+
+  #linkedinPaper(today) {
+    let file = null;
+    try {
+      file = JSON.parse(fs.readFileSync(path.join(this.#stateDir, LINKEDIN_POSTS_FILE), 'utf8'));
+    } catch {
+      return null;
+    }
+    const articles = linkedinArticles(file?.posts);
+    if (articles.length === 0) return null;
+    const label = stripControlAndBidi(file.label).slice(0, 60) || 'LinkedIn';
+    return { id: LINKEDIN_PAPER_ID, label, date: today, articles };
+  }
+
   #lockedEdition(nowMs) {
     const existing = this.#slots[this.#slotAt(nowMs) || EDITION_SLOTS[0]];
-    const complete = existing?.date === formatLocalDate(nowMs, this.#timezone) && !existing.incompletePapers?.length;
+    const complete = existing?.date === formatLocalDate(nowMs, this.#timezone)
+      && !existing.incompletePapers?.length
+      && this.#paperDefs().every((def) => existing.papers.some((p) => p.id === def.id));
     return complete ? existing : null;
   }
 
@@ -340,7 +403,7 @@ export class TolinoEditionBuilder {
   getStatus() {
     const newest = this.#newest();
     const statsById = new Map(this.#lastPaperStats.map((s) => [s.id, s]));
-    const papers = PAPER_DEFS.map((def) => {
+    const papers = this.#paperDefs().map((def) => {
       const stat = statsById.get(def.id);
       const currentPaper = newest?.papers?.find((p) => p.id === def.id);
       return {
@@ -530,7 +593,7 @@ export class TolinoEditionBuilder {
     const stats = [];
     const incompletePapers = [];
 
-    for (const [i, def] of PAPER_DEFS.entries()) {
+    for (const [i, def] of this.#paperDefs().entries()) {
       // A retry only fills gaps; papers that already arrived stay untouched.
       const kept = existing && !force && !missing.includes(def.id)
         ? existing.papers.find((p) => p.id === def.id)
@@ -539,6 +602,14 @@ export class TolinoEditionBuilder {
         papers.push(kept);
         stats.push(this.#lastPaperStats.find((s) => s.id === def.id)
           || { id: def.id, date: kept.date, usable: kept.articles.length, paywalled: 0, failed: 0, carriedForward: false });
+        continue;
+      }
+      if (def.id === LINKEDIN_PAPER_ID) {
+        const paper = this.#linkedinPaper(today);
+        if (paper) {
+          papers.push(paper);
+          stats.push({ id: def.id, date: today, usable: paper.articles.length, paywalled: 0, failed: 0, carriedForward: false });
+        }
         continue;
       }
       // Split the remaining time so a slow first paper cannot starve the following ones.

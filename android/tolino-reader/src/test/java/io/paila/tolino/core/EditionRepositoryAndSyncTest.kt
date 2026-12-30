@@ -68,6 +68,15 @@ class EditionRepositoryAndSyncTest {
     }
 
     @Test
+    fun linkedinIsKnownAndUnknownPapersAreSkipped() {
+        val json = sampleEditionJson()
+        val linkedin = EditionParser.parseEdition(json.replace("20min", "linkedin"))
+        assertEquals(listOf("derbund", "linkedin"), linkedin.papers.map { it.id })
+        val unknown = EditionParser.parseEdition(json.replace("20min", "neu"))
+        assertEquals(listOf("derbund"), unknown.papers.map { it.id })
+    }
+
+    @Test
     fun laterEditionsFillTheirSlotWhileChangesWait() {
         val dir = tempFolder.newFolder("slots")
         val repo = EditionRepository(dir)
