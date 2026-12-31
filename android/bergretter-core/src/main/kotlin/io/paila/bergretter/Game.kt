@@ -43,17 +43,17 @@ data class Game(
     val storm: Int = 0,
     val jokersUsed: Int = 0,
     /** Fields dug without success. */
-    val dug: Int = 0,
+    val dug: Long = 0,
     /** Fields ruled out by the guide's binoculars. */
-    val ruledOut: Int = 0,
+    val ruledOut: Long = 0,
     val selected: Int = -1,
     /** Where the game waiting behind the title page goes on. */
     val paused: Phase? = null
 ) {
-    val puzzle: Puzzle by lazy { Puzzle.create(seed, level, round) }
+    val puzzle: Puzzle get() = Puzzle.create(seed, level, round)
 
-    fun isDug(field: Int): Boolean = dug shr field and 1 == 1
-    fun isRuledOut(field: Int): Boolean = ruledOut shr field and 1 == 1
+    fun isDug(field: Int): Boolean = dug shr field and 1L == 1L
+    fun isRuledOut(field: Int): Boolean = ruledOut shr field and 1L == 1L
     fun isOpen(field: Int): Boolean = field != puzzle.camp && !isDug(field) && !isRuledOut(field)
 
     fun canUse(joker: Role): Boolean = phase == Phase.MAP && jokersUsed shr joker.ordinal and 1 == 0 &&
@@ -82,7 +82,7 @@ data class Game(
             else -> this
         }
         is Action.Select ->
-            if (phase == Phase.MAP && action.field in 0 until Puzzle.FIELDS && isOpen(action.field)) {
+            if (phase == Phase.MAP && action.field in puzzle.fields.indices && isOpen(action.field)) {
                 copy(selected = action.field)
             } else {
                 this
@@ -116,9 +116,9 @@ data class Game(
         phase != Phase.MAP || selected < 0 -> this
         selected == puzzle.target -> copy(phase = Phase.FOUND)
         else -> copy(
-            phase = if (storm + 1 >= MAX_STORM) Phase.LOST else Phase.MAP,
+            phase = if (storm + 1 >= level.maxStorm) Phase.LOST else Phase.MAP,
             storm = storm + 1,
-            dug = dug or (1 shl selected),
+            dug = dug or (1L shl selected),
             selected = -1
         )
     }
@@ -128,12 +128,12 @@ data class Game(
         return when (joker) {
             Role.DOG -> used.copy(storm = storm - 1)
             Role.GUIDE -> {
-                val gone = (0 until Puzzle.FIELDS)
+                val gone = puzzle.fields.indices
                     .filter { isOpen(it) && it != puzzle.target }
                     .shuffled(Random(seed + round))
                     .take(BINOCULAR_FIELDS)
-                    .fold(0) { set, field -> set or (1 shl field) }
-                val keep = selected >= 0 && gone shr selected and 1 == 0
+                    .fold(0L) { set, field -> set or (1L shl field) }
+                val keep = selected >= 0 && gone shr selected and 1L == 0L
                 used.copy(ruledOut = ruledOut or gone, selected = if (keep) selected else -1)
             }
             Role.RADIO -> used.copy(phase = Phase.PASS, role = Role.DOG)
@@ -141,35 +141,38 @@ data class Game(
     }
 
     fun save(): String =
-        listOf(1, phase.ordinal, level.ordinal, seed, round, role.ordinal, storm, jokersUsed, dug, ruledOut, selected, paused?.ordinal ?: -1)
+        listOf<Any>(SAVE_VERSION, phase.ordinal, level.ordinal, seed, round, role.ordinal, storm, jokersUsed, dug, ruledOut, selected, paused?.ordinal ?: -1)
             .joinToString(",")
 
     companion object {
         const val ROUNDS = 3
-        const val MAX_STORM = 5
+        /** 2: maps by level; the same seed gave another map before, so older games start over. */
+        private const val SAVE_VERSION = 2
         const val BINOCULAR_FIELDS = 8
 
         /** Anything unreadable starts at the title. */
         fun load(text: String?): Game {
-            val v = text?.split(",")?.map { it.toIntOrNull() ?: return Game() } ?: return Game()
-            // Games saved before the main menu could interrupt them have 11 values.
-            if (v.size !in 11..12 || v[0] != 1) return Game()
-            val allFields = (1 shl Puzzle.FIELDS) - 1
-            if (v[4] !in 0 until ROUNDS || v[6] !in 0..MAX_STORM || v[7] !in 0..7 ||
-                v[8] !in 0..allFields || v[9] !in 0..allFields || v[10] !in -1 until Puzzle.FIELDS
+            val v = text?.split(",")?.map { it.toLongOrNull() ?: return Game() } ?: return Game()
+            if (v.size != 12 || v[0] != SAVE_VERSION.toLong()) return Game()
+            fun int(index: Int) = v[index].toInt()
+            val level = Level.values().getOrNull(int(2)) ?: return Game()
+            val fields = level.size * level.size
+            val allFields = (1L shl fields) - 1
+            if (v[4] !in 0 until ROUNDS || v[6] !in 0..level.maxStorm || v[7] !in 0..7 ||
+                v[8] !in 0..allFields || v[9] !in 0..allFields || v[10] !in -1 until fields
             ) return Game()
             return Game(
-                phase = Phase.values().getOrNull(v[1]) ?: return Game(),
-                level = Level.values().getOrNull(v[2]) ?: return Game(),
-                seed = v[3],
-                round = v[4],
-                role = Role.values().getOrNull(v[5]) ?: return Game(),
-                storm = v[6],
-                jokersUsed = v[7],
+                phase = Phase.values().getOrNull(int(1)) ?: return Game(),
+                level = level,
+                seed = int(3),
+                round = int(4),
+                role = Role.values().getOrNull(int(5)) ?: return Game(),
+                storm = int(6),
+                jokersUsed = int(7),
                 dug = v[8],
                 ruledOut = v[9],
-                selected = v[10],
-                paused = v.getOrNull(11)?.let { Phase.values().getOrNull(it) }?.takeIf { it.isPlaying }
+                selected = int(10),
+                paused = Phase.values().getOrNull(int(11))?.takeIf { it.isPlaying }
             )
         }
     }

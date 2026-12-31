@@ -11,7 +11,7 @@ class BergretterTest {
     private fun start(level: Level = Level.EASY, seed: Int = 7) = Game().reduce(Action.Start(level)) { seed }
     private fun Game.then(vararg actions: Action) = actions.fold(this) { g, a -> g.reduce(a) { error("no new seed") } }
     private fun Game.toMap(): Game { var g = this; while (g.phase != Phase.MAP) g = g.then(Action.Next); return g }
-    private fun Game.wrongField() = (0 until Puzzle.FIELDS).first { isOpen(it) && it != puzzle.target }
+    private fun Game.wrongField() = puzzle.fields.indices.first { isOpen(it) && it != puzzle.target }
     private fun Game.digWrong() = then(Action.Select(wrongField()), Action.Dig)
     private fun Game.digRight() = then(Action.Select(puzzle.target), Action.Dig)
 
@@ -19,7 +19,8 @@ class BergretterTest {
     fun `every puzzle needs all three clues and calculates to the right distance`() {
         for (level in Level.values()) for (seed in 0 until 300) for (round in 0 until Game.ROUNDS) {
             val puzzle = Puzzle.create(seed, level, round)
-            assertTrue("$level $seed $round", puzzle.isFair())
+            assertTrue("$level $seed $round", puzzle.isFair(level.openWithoutOne))
+            assertEquals(level.size * level.size, puzzle.fields.size)
             assertEquals(1, puzzle.fields.count { it == null })
             val n = Regex("\\d+").findAll(puzzle.calculation).map { it.value.toInt() }.toList()
             val result = when (level) {
@@ -33,7 +34,7 @@ class BergretterTest {
 
     @Test
     fun `codes can be read back`() {
-        assertEquals(listOf("E", "E", "S"), Codes.encode("SEE", Cipher.REVERSED))
+        assertEquals(listOf("H", "C", "A", "B"), Codes.encode("BACH", Cipher.REVERSED))
         assertEquals(listOf("X", "B", "M", "E"), Codes.encode("WALD", Cipher.SHIFT_1))
         assertEquals(listOf("Z", "D", "O", "G"), Codes.encode("WALD", Cipher.SHIFT_3))
         for (terrain in Terrain.values()) {
@@ -45,8 +46,8 @@ class BergretterTest {
     @Test
     fun `the example narrows down as the help pages say`() {
         val puzzle = Puzzle.EXAMPLE
-        val fields = 0 until Puzzle.FIELDS
-        assertTrue(puzzle.isFair())
+        val fields = puzzle.fields.indices
+        assertTrue(puzzle.isFair(2))
         assertEquals(12, puzzle.camp)
         assertEquals("5 − 3" to 2, puzzle.calculation to puzzle.steps)
         assertEquals(Terrain.WALD, puzzle.ground)
@@ -100,9 +101,29 @@ class BergretterTest {
     }
 
     @Test
-    fun `games saved before the menu existed still load`() {
-        val map = start().toMap()
-        assertEquals(map, Game.load(map.save().substringBeforeLast(",")))
+    fun `the storm comes sooner on harder levels`() {
+        for (level in Level.values()) {
+            var game = start(level).toMap()
+            repeat(level.maxStorm - 1) { game = game.digWrong() }
+            assertEquals(Phase.MAP, game.phase)
+            assertEquals(Phase.LOST, game.digWrong().phase)
+            assertEquals(game.digWrong(), Game.load(game.digWrong().save()))
+        }
+    }
+
+    @Test
+    fun `coded words give nothing away by their looks`() {
+        assertEquals(setOf(4), Terrain.values().map { it.name.length }.toSet())
+        for (terrain in Terrain.values()) assertEquals(4, terrain.name.toSet().size)
+    }
+
+    @Test
+    fun `the last field of the big map can be dug and saved`() {
+        val map = start(Level.HARD).toMap()
+        val last = map.puzzle.fields.lastIndex
+        val game = map.copy(dug = 1L shl last, ruledOut = 1L shl last - 1)
+        assertFalse(game.isOpen(last))
+        assertEquals(game, Game.load(game.save()))
     }
 
     @Test
@@ -126,13 +147,13 @@ class BergretterTest {
     }
 
     @Test
-    fun `five wrong digs lose and the storm stays between hikers`() {
+    fun `the last wrong dig loses and the storm stays between hikers`() {
         var game = start().toMap().digWrong().digWrong()
         assertEquals(2, game.storm)
         game = game.digRight().then(Action.Next).toMap()
         assertEquals(2, game.storm)
         assertEquals(0, game.dug)
-        game = game.digWrong().digWrong()
+        game = game.digWrong()
         assertEquals(Phase.MAP, game.phase)
         assertEquals(Phase.LOST, game.digWrong().phase)
     }
@@ -146,7 +167,7 @@ class BergretterTest {
         assertFalse(calm.digWrong().canUse(Role.DOG))
 
         val seen = fresh.then(Action.Select(fresh.wrongField()), Action.Joker(Role.GUIDE))
-        assertEquals(Game.BINOCULAR_FIELDS, Integer.bitCount(seen.ruledOut))
+        assertEquals(Game.BINOCULAR_FIELDS, java.lang.Long.bitCount(seen.ruledOut))
         assertTrue(seen.isOpen(seen.puzzle.target))
         assertTrue(seen.selected < 0 || seen.isOpen(seen.selected))
         assertEquals(seen, seen.then(Action.Joker(Role.GUIDE)))
@@ -184,7 +205,7 @@ class BergretterTest {
         assertEquals(map, map.then(Action.Next))
         assertEquals(map, map.then(Action.Select(map.puzzle.camp)))
         val dug = map.digWrong()
-        val field = Integer.numberOfTrailingZeros(dug.dug)
+        val field = java.lang.Long.numberOfTrailingZeros(dug.dug)
         assertEquals(dug, dug.then(Action.Select(field), Action.Dig))
     }
 
@@ -193,7 +214,7 @@ class BergretterTest {
         val game = start(Level.HARD, -123456).toMap().digWrong().then(Action.Joker(Role.GUIDE))
         assertEquals(game, Game.load(game.save()))
         assertEquals(game.puzzle.target, Game.load(game.save()).puzzle.target)
-        for (bad in listOf(null, "", "x", "1,2", "2,0,0,0,0,0,0,0,0,0,-1", "1,99,0,0,0,0,0,0,0,0,-1", "1,3,0,0,9,0,0,0,0,0,-1", "1,3,0,0,0,0,0,0,0,0,25")) {
+        for (bad in listOf(null, "", "x", "1,2", "1,3,0,7,0,0,0,0,0,0,-1", "1,3,0,7,0,0,0,0,0,0,-1,-1", "2,99,0,0,0,0,0,0,0,0,-1,-1", "2,3,0,0,9,0,0,0,0,0,-1,-1", "2,3,0,0,0,0,0,0,0,0,25,-1", "2,3,2,0,0,0,3,0,0,0,-1,-1")) {
             assertEquals(bad, Game(), Game.load(bad))
         }
     }

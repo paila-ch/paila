@@ -117,9 +117,9 @@ class Screens(private val pen: Pen) {
         val puzzle = Puzzle.EXAMPLE
         val code = Codes.encode(puzzle.beside.name, puzzle.cipher).joinToString("")
         pictures.role(Role.RADIO, 90f, 90f, 120f)
-        pen.text("$code = ${puzzle.beside.name}", 265f, 105f, 38f, BLACK, true)
-        text("Der Funker liest rückwärts: SEE.", 195f, 34f, bold = true)
-        text("Direkt neben dem Wanderer ist ein See.", 235f, 28f)
+        pen.text("$code = ${puzzle.beside.name}", 275f, 105f, 32f, BLACK, true)
+        text("Der Funker liest rückwärts: BACH.", 195f, 34f, bold = true)
+        text("Direkt neben dem Wanderer ist ein Bach.", 235f, 28f)
         helpMap(marked = puzzle.target) {
             puzzle.matchesDog(it) && puzzle.matchesGuide(it) && puzzle.matchesRadio(it)
         }
@@ -129,10 +129,11 @@ class Screens(private val pen: Pen) {
 
     private fun helpStorm() {
         text("Gut zu wissen", 165f, 50f, bold = true)
-        pictures.storm(110f, 270f, 110f, BLACK)
-        leftText("Falsch gegraben?", 190f, 245f, 30f, bold = true)
-        leftText("Der Sturm kommt näher.", 190f, 283f, 28f)
-        leftText("Beim 5. Mal ist das Spiel vorbei.", 190f, 319f, 28f)
+        pictures.storm(110f, 265f, 110f, BLACK)
+        leftText("Falsch gegraben? Der Sturm kommt!", 190f, 225f, 28f, bold = true)
+        Level.values().forEachIndexed { index, level ->
+            leftText("${level.label}: Beim ${level.maxStorm}. Mal ist Schluss.", 190f, 262f + index * 34f, 27f)
+        }
         text("Diese Hilfen gibt es je 1-mal pro Spiel:", 400f, 30f, bold = true)
         listOf(
             Triple(Role.DOG, "Sturm weg", "Barry vertreibt 1 Sturmwolke."),
@@ -149,9 +150,9 @@ class Screens(private val pen: Pen) {
 
     /** The example map; fields that no longer fit are crossed out. */
     private fun helpMap(marked: Int = -1, fits: (Int) -> Boolean) {
-        for (field in 0 until Puzzle.FIELDS) {
-            val x = MID + (field % Puzzle.SIZE - Puzzle.SIZE / 2f) * HELP_CELL
-            val y = 262f + field / Puzzle.SIZE * HELP_CELL
+        for (field in Puzzle.EXAMPLE.fields.indices) {
+            val x = MID + (field % Puzzle.EXAMPLE.size - Puzzle.EXAMPLE.size / 2f) * HELP_CELL
+            val y = 262f + field / Puzzle.EXAMPLE.size * HELP_CELL
             mapField(Puzzle.EXAMPLE.fields[field], x, y, HELP_CELL, fits(field), field == marked)
         }
     }
@@ -212,10 +213,10 @@ class Screens(private val pen: Pen) {
             Cipher.MORSE -> {
                 text("Morse: kurz und lang", 405f, 30f)
                 Codes.MORSE.entries.forEachIndexed { index, (letter, signs) ->
-                    val x = 77f + index % 3 * 185f
-                    val y = 455f + index / 3 * 60f
+                    val x = 37f + index % 4 * 156f
+                    val y = 452f + index / 4 * 48f
                     pen.text("$letter", x + 15f, y + 12f, 36f, BLACK, true)
-                    morse(signs, x + 45f, y, 9f)
+                    morse(signs, x + 42f, y, 8f)
                 }
             }
             else -> {
@@ -235,21 +236,23 @@ class Screens(private val pen: Pen) {
 
     private fun map(game: Game) {
         val puzzle = game.puzzle
-        for (i in 0 until Game.MAX_STORM) {
+        for (i in 0 until game.level.maxStorm) {
             pictures.storm(105f + i * 62f, 143f, 56f, if (i < game.storm) BLACK else GRAY)
         }
         for (i in 0 until Game.ROUNDS) {
             pictures.hiker(470f + i * 52f, 143f, 60f, if (i < game.round) BLACK else GRAY)
         }
-        for (field in 0 until Puzzle.FIELDS) {
-            val x = MAP_X + field % Puzzle.SIZE * CELL
-            val y = MAP_Y + field / Puzzle.SIZE * CELL
-            mapField(puzzle.fields[field], x, y, CELL, game.isOpen(field), field == game.selected)
-            if (game.isOpen(field)) hits += Hit(x, y, CELL, CELL, Action.Select(field))
+        val cell = (MAP / puzzle.size).toInt().toFloat()
+        val left = MID - cell * puzzle.size / 2
+        for (field in puzzle.fields.indices) {
+            val x = left + field % puzzle.size * cell
+            val y = MAP_Y + field / puzzle.size * cell
+            mapField(puzzle.fields[field], x, y, cell, game.isOpen(field), field == game.selected)
+            if (game.isOpen(field)) hits += Hit(x, y, cell, cell, Action.Select(field))
         }
         val hint = when {
             game.selected >= 0 -> "Seid ihr euch alle einig?"
-            game.dug != 0 -> "Hier war niemand. Der Sturm kommt näher!"
+            game.dug != 0L -> "Hier war niemand. Der Sturm kommt näher!"
             else -> "Redet miteinander: Wo ist der Wanderer?"
         }
         text(hint, 718f, 27f)
@@ -375,9 +378,9 @@ class Screens(private val pen: Pen) {
         const val WIDTH = 674f
         const val HEIGHT = 896f
         private const val MID = WIDTH / 2
-        private const val CELL = 100f
+        /** Side of the whole map; seven fields are still wide enough for a finger. */
+        private const val MAP = 500f
         private const val HELP_CELL = 82f
-        private const val MAP_X = (WIDTH - CELL * Puzzle.SIZE) / 2
         private const val MAP_Y = 188f
     }
 }

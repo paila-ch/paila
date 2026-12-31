@@ -1,17 +1,28 @@
 package io.paila.bergretter
 
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlin.random.Random
 
-/** Short words without umlauts, because the radio operator deciphers them letter by letter. */
-enum class Terrain { WALD, SEE, FELS, ALP, EIS }
+/** Four different letters each, so that neither length nor double letters give a coded word away. */
+enum class Terrain { WALD, BACH, FELS, HAUS, GRAS }
 
-enum class Level(val label: String) { EASY("Leicht"), MEDIUM("Mittel"), HARD("Schwer") }
+/**
+ * @property size fields along each side of the map
+ * @property maxStorm the wrong dig that ends the game
+ * @property openWithoutOne fields that any two clues leave open at least, so that nobody can be skipped
+ */
+enum class Level(val label: String, val size: Int, val maxStorm: Int, val openWithoutOne: Int) {
+    EASY("Leicht", 5, 4, 2),
+    MEDIUM("Mittel", 6, 3, 3),
+    HARD("Schwer", 7, 2, 4)
+}
 
 enum class Cipher { REVERSED, SHIFT_1, SHIFT_2, SHIFT_3, MORSE }
 
 /**
- * One lost hiker on a 5×5 map. Three clues point at the hiker's field, and only all three
+ * One lost hiker on a square map. Three clues point at the hiker's field, and only all three
  * together leave a single field, so nobody can solve it alone or for the others.
  */
 class Puzzle(
@@ -24,6 +35,7 @@ class Puzzle(
     val calculation: String,
     val cipher: Cipher
 ) {
+    val size: Int = sqrt(fields.size.toDouble()).roundToInt()
     val camp: Int = fields.indexOf(null)
     val ground: Terrain = requireNotNull(fields[target])
     val steps: Int = distance(camp, target)
@@ -32,58 +44,110 @@ class Puzzle(
     fun matchesGuide(field: Int): Boolean = field != camp && distance(camp, field) == steps
     fun matchesRadio(field: Int): Boolean = field != camp && neighbours(field).any { fields[it] == beside }
 
-    fun isFair(): Boolean {
-        val all = fields.indices
-        return all.count { matchesDog(it) && matchesGuide(it) && matchesRadio(it) } == 1 &&
-            all.count { matchesDog(it) && matchesGuide(it) } > 1 &&
-            all.count { matchesDog(it) && matchesRadio(it) } > 1 &&
-            all.count { matchesGuide(it) && matchesRadio(it) } > 1
+    private fun distance(a: Int, b: Int): Int = abs(a / size - b / size) + abs(a % size - b % size)
+
+    fun neighbours(field: Int): List<Int> = listOfNotNull(
+        (field - size).takeIf { it >= 0 },
+        (field - 1).takeIf { field % size > 0 },
+        (field + 1).takeIf { it % size > 0 },
+        (field + size).takeIf { it < fields.size }
+    )
+
+    /** All three clues leave one field, any two at least [openWithoutOne]. */
+    fun isFair(openWithoutOne: Int): Boolean {
+        var all = 0
+        var noRadio = 0
+        var noGuide = 0
+        var noDog = 0
+        for (field in fields.indices) {
+            val dog = matchesDog(field)
+            val guide = matchesGuide(field)
+            if (!dog && !guide) continue
+            val radio = matchesRadio(field)
+            if (dog && guide && radio) all++
+            if (dog && guide) noRadio++
+            if (dog && radio) noGuide++
+            if (guide && radio) noDog++
+        }
+        return all == 1 && minOf(noRadio, noGuide, noDog) >= openWithoutOne
     }
 
     companion object {
-        const val SIZE = 5
-        const val FIELDS = SIZE * SIZE
+        /** The last puzzle: every state of a game asks for it again, and the Tolino is slow. */
+        @Volatile
+        private var latest: Pair<Triple<Int, Level, Int>, Puzzle>? = null
 
-        /** Solved step by step on the help pages: forest, two steps from the camp, beside a lake. */
+        /** Solved step by step on the help pages: forest, two steps from the camp, beside a stream. */
         val EXAMPLE: Puzzle = Puzzle(
-            fields = "WFASE AWEWS EF.AF SAEFW FEWAS".filter { it != ' ' }.map { letter ->
+            fields = "WFHBG HWGWB GF.HF BHGFW FGWHB".filter { it != ' ' }.map { letter ->
                 when (letter) {
                     'W' -> Terrain.WALD
-                    'S' -> Terrain.SEE
+                    'B' -> Terrain.BACH
                     'F' -> Terrain.FELS
-                    'A' -> Terrain.ALP
-                    'E' -> Terrain.EIS
+                    'H' -> Terrain.HAUS
+                    'G' -> Terrain.GRAS
                     else -> null
                 }
             },
             target = 8,
-            beside = Terrain.SEE,
+            beside = Terrain.BACH,
             calculation = "5 − 3",
             cipher = Cipher.REVERSED
         )
 
-        fun distance(a: Int, b: Int): Int = abs(a / SIZE - b / SIZE) + abs(a % SIZE - b % SIZE)
-
-        fun neighbours(field: Int): List<Int> = (0 until FIELDS).filter { distance(field, it) == 1 }
-
         /** The same arguments always give the same puzzle, so a saved game needs only the seed. */
         fun create(seed: Int, level: Level, round: Int): Puzzle {
+            val key = Triple(seed, level, round)
+            latest?.let { (known, puzzle) -> if (known == key) return puzzle }
+            return generate(seed, level, round).also { latest = key to it }
+        }
+
+        private fun generate(seed: Int, level: Level, round: Int): Puzzle {
             val random = Random(seed * 31 + round)
+            val count = level.size * level.size
             while (true) {
-                val fields = List(FIELDS - 1) { Terrain.values()[it % Terrain.values().size] }
+                val fields = List(count - 1) { Terrain.values()[it % Terrain.values().size] }
                     .shuffled(random)
                     .toMutableList<Terrain?>()
-                    .apply { add(random.nextInt(FIELDS), null) }
-                val camp = fields.indexOf(null)
-                val candidates = (0 until FIELDS).filter { it != camp }.shuffled(random).flatMap { target ->
-                    neighbours(target).mapNotNull { fields[it] }.distinct().map { target to it }
-                }
-                for ((target, beside) in candidates) {
-                    val calculation = calculation(distance(camp, target), level, random)
-                    val puzzle = Puzzle(fields, target, beside, calculation, cipher(level, round))
-                    if (puzzle.isFair()) return puzzle
+                    .apply { add(random.nextInt(count), null) }
+                val (target, beside) = findClues(fields, level, random) ?: continue
+                val steps = Puzzle(fields, target, beside, "", cipher(level, round)).steps
+                return Puzzle(fields, target, beside, calculation(steps, level, random), cipher(level, round))
+            }
+        }
+
+        /** Same rule as [isFair], but on bit sets: a big map needs thousands of tries. */
+        private fun findClues(fields: List<Terrain?>, level: Level, random: Random): Pair<Int, Terrain>? {
+            val size = level.size
+            val camp = fields.indexOf(null)
+            val ground = LongArray(Terrain.values().size)
+            val ring = LongArray(2 * size)
+            var leftColumn = 0L
+            for (field in fields.indices) {
+                val bit = 1L shl field
+                if (field % size == 0) leftColumn = leftColumn or bit
+                val terrain = fields[field] ?: continue
+                ground[terrain.ordinal] = ground[terrain.ordinal] or bit
+                val steps = abs(field / size - camp / size) + abs(field % size - camp % size)
+                ring[steps] = ring[steps] or bit
+            }
+            val land = ground.fold(0L) { all, some -> all or some }
+            val besides = Terrain.values().toList().shuffled(random)
+            for (target in fields.indices.shuffled(random)) {
+                val dog = ground[(fields[target] ?: continue).ordinal]
+                val guide = ring.first { it shr target and 1L == 1L }
+                for (beside in besides) {
+                    val g = ground[beside.ordinal]
+                    val radio = land and
+                        (g shl size or (g shr size) or (g shr 1 and (leftColumn shr 1).inv()) or (g shl 1 and leftColumn.inv()))
+                    if (dog and guide and radio == 1L shl target &&
+                        java.lang.Long.bitCount(dog and guide) >= level.openWithoutOne &&
+                        java.lang.Long.bitCount(dog and radio) >= level.openWithoutOne &&
+                        java.lang.Long.bitCount(guide and radio) >= level.openWithoutOne
+                    ) return target to beside
                 }
             }
+            return null
         }
 
         private fun calculation(result: Int, level: Level, random: Random): String = when (level) {
@@ -106,8 +170,8 @@ class Puzzle(
 
 object Codes {
     val MORSE: Map<Char, String> = linkedMapOf(
-        'A' to ".-", 'D' to "-..", 'E' to ".", 'F' to "..-.", 'I' to "..",
-        'L' to ".-..", 'P' to ".--.", 'S' to "...", 'W' to ".--"
+        'A' to ".-", 'B' to "-...", 'C' to "-.-.", 'D' to "-..", 'E' to ".", 'F' to "..-.", 'G' to "--.",
+        'H' to "....", 'L' to ".-..", 'R' to ".-.", 'S' to "...", 'U' to "..-", 'W' to ".--"
     )
 
     fun shiftOf(cipher: Cipher): Int = when (cipher) {

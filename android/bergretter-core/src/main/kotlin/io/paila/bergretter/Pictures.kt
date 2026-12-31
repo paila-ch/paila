@@ -36,7 +36,7 @@ class Pictures(private val pen: Pen) {
                 shape(BLACK, x, top + 14f, x - 21f, top + 50f, x + 21f, top + 50f)
                 shape(BLACK, x, top + 30f, x - 25f, 78f, x + 25f, 78f)
             }
-            Terrain.SEE -> for (y in listOf(28f, 50f, 72f)) {
+            Terrain.BACH -> for (y in listOf(28f, 50f, 72f)) {
                 for (i in 0 until 4) {
                     val x = 10f + i * 20f
                     line(x, y + 6f, x + 10f, y - 6f, 6f)
@@ -48,23 +48,18 @@ class Pictures(private val pen: Pen) {
                 shape(WHITE, 40f, 24f, 31f, 44f, 38f, 40f, 43f, 47f, 49f, 41f)
                 line(58f, 80f, 68f, 56f, 4f, WHITE)
             }
-            Terrain.ALP -> {
+            Terrain.HAUS -> {
                 shape(BLACK, 8f, 48f, 50f, 14f, 92f, 48f)
                 rect(18f, 48f, 64f, 38f)
                 rect(43f, 60f, 16f, 26f, WHITE)
                 rect(25f, 56f, 11f, 11f, WHITE)
                 rect(66f, 56f, 11f, 11f, WHITE)
             }
-            Terrain.EIS -> {
-                line(50f, 10f, 50f, 90f, 6f)
-                line(15f, 30f, 85f, 70f, 6f)
-                line(15f, 70f, 85f, 30f, 6f)
-                line(50f, 26f, 38f, 14f); line(50f, 26f, 62f, 14f)
-                line(50f, 74f, 38f, 86f); line(50f, 74f, 62f, 86f)
-                line(29f, 38f, 14f, 43f); line(29f, 38f, 25f, 22f)
-                line(71f, 62f, 86f, 57f); line(71f, 62f, 75f, 78f)
-                line(29f, 62f, 14f, 57f); line(29f, 62f, 25f, 78f)
-                line(71f, 38f, 86f, 43f); line(71f, 38f, 75f, 22f)
+            // Three tufts of grass.
+            Terrain.GRAS -> for ((x, bottom) in listOf(26f to 52f, 74f to 52f, 50f to 94f)) {
+                shape(BLACK, x - 15f, bottom, x - 25f, bottom - 30f, x, bottom)
+                shape(BLACK, x - 9f, bottom, x, bottom - 44f, x + 9f, bottom)
+                shape(BLACK, x, bottom, x + 25f, bottom - 30f, x + 15f, bottom)
             }
         }
     }
