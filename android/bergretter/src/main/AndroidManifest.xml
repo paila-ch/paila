@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- No permissions: the game works offline and knows nothing about the players. -->
+    <!-- No permissions: the game works offline and keeps only daily counts. -->
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_launcher"
@@ -21,6 +21,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Answers only apps with the same signature. -->
+        <provider
+            android:name=".CountsProvider"
+            android:authorities="io.paila.bergretter.usage"
+            android:exported="true" />
 
     </application>
 

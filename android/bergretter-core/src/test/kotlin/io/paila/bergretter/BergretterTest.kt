@@ -94,6 +94,27 @@ class BergretterTest {
     }
 
     @Test
+    fun `a game is counted without a trace of who played`() {
+        val total = mutableMapOf<String, Int>()
+        var game = Game()
+        fun play(action: Action) {
+            val next = game.reduce(action) { 7 }
+            GameStats.changes(game, next).forEach { (name, n) -> total[name] = (total[name] ?: 0) + n }
+            game = next
+        }
+        play(Action.Start(Level.MEDIUM))
+        while (game.phase != Phase.WON) {
+            if (game.phase != Phase.MAP) { play(Action.Next); continue }
+            if (game.round == 0) {
+                play(Action.Select(game.wrongField())); play(Action.Dig); play(Action.Joker(Role.DOG))
+            }
+            play(Action.Select(game.puzzle.target)); play(Action.Dig)
+        }
+        play(Action.ToTitle)
+        assertEquals(mapOf("game.medium" to 1, "game.wrong" to 1, "game.joker" to 1, "game.won" to 1), total)
+    }
+
+    @Test
     fun `taps that do not fit change nothing`() {
         val map = start().toMap()
         assertEquals(map, map.then(Action.Dig))

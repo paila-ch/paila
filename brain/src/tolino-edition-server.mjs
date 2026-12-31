@@ -8,8 +8,10 @@ import { pipeline } from 'node:stream/promises';
 import { isPrivateIpv4 } from './lan-setup-server.mjs';
 import { ARTICLE_ID_RE, EDITION_ID_RE, EDITION_SLOTS, PAPER_DEFS } from './tolino-edition-builder.mjs';
 import { AUDIO_KEY_PATTERN } from './tolino-audio.mjs';
+import { parseUsageUpload } from './tolino-usage.mjs';
 
 const MAX_BODY_BYTES = 1024;
+const MAX_USAGE_BYTES = 8 * 1024;
 const MAX_AUTH_FAILURES_PER_MIN = 10;
 const AUTH_FAILURE_WINDOW_MS = 60_000;
 const MAX_TRACKED_IPS = 256;
@@ -123,8 +125,8 @@ function etagMatches(headerValue, editionId) {
 }
 
 /**
- * Read-only LAN HTTP server for the Tolino Vision 6 reader.
- * Strictly isolated from CompanionApiServer: exposes only the edition, handoff and audio routes,
+ * LAN HTTP server for the Tolino Vision 6 reader.
+ * Strictly isolated from CompanionApiServer: exposes only the edition, handoff, audio and usage routes,
  * all authenticated with the dedicated TOLINO_READER_TOKEN.
  */
 export class TolinoEditionServer {
@@ -136,6 +138,7 @@ export class TolinoEditionServer {
   #handoffStore;
   #onReadAloud;
   #audio;
+  #usageStore;
   #now;
   #server = null;
   #discoverySocket = null;
@@ -153,6 +156,7 @@ export class TolinoEditionServer {
     handoffStore = null,
     onReadAloud = null,
     audio = null,
+    usageStore = null,
     now = () => Date.now(),
   } = {}) {
     this.#host = String(host || '0.0.0.0').trim();
@@ -169,6 +173,7 @@ export class TolinoEditionServer {
     this.#handoffStore = handoffStore;
     this.#onReadAloud = typeof onReadAloud === 'function' ? onReadAloud : null;
     this.#audio = audio;
+    this.#usageStore = usageStore;
     this.#now = typeof now === 'function' ? now : () => Date.now();
   }
 
@@ -408,6 +413,19 @@ export class TolinoEditionServer {
         await file.close();
       }
       return;
+    }
+
+    if (method === 'POST' && rawUrl === '/usage' && this.#usageStore) {
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.includes('application/json')) return sendJson(res, 415, { ok: false, code: 'INVALID_REQUEST' });
+      const rawBody = await readLimitedBody(req, MAX_USAGE_BYTES);
+      let days = null;
+      try {
+        days = rawBody.ok ? parseUsageUpload(JSON.parse(rawBody.text)) : null;
+      } catch { /* not JSON */ }
+      if (!days) return sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST' });
+      this.#usageStore.record(days);
+      return sendJson(res, 200, { ok: true });
     }
 
     // Kept for reader versions that still ask PAILA to speak; current ones play saved audio themselves.

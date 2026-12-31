@@ -9,6 +9,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -16,7 +18,9 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -35,11 +39,14 @@ import io.paila.tolino.core.PageTurnDebounce
 import io.paila.tolino.core.Paginator
 import io.paila.tolino.core.Paper
 import io.paila.tolino.core.ReadingNavigator
+import io.paila.tolino.core.ReadingUsage
 import io.paila.tolino.core.ScreenKind
 import io.paila.tolino.core.ServerDiscoverer
 import io.paila.tolino.core.Slot
 import io.paila.tolino.core.SyncEngine
 import io.paila.tolino.core.TapSequence
+import io.paila.tolino.core.TapUsage
+import io.paila.tolino.core.UsageLog
 import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.LanServerDiscovery
 import io.paila.tolino.net.UrlConnectionTransport
@@ -50,9 +57,11 @@ import io.paila.tolino.ui.HomeScreen
 import io.paila.tolino.ui.OverviewScreen
 import io.paila.tolino.ui.ReadAloudState
 import io.paila.tolino.ui.ReaderScreen
+import io.paila.tolino.ui.UiStyle
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 class MainActivity : Activity() {
 
@@ -63,6 +72,15 @@ class MainActivity : Activity() {
     private lateinit var einkRefresher: EinkRefresher
     private val debounce = PageTurnDebounce(120L)
     private val gameTaps = TapSequence()
+    private lateinit var usage: UsageLog
+    private lateinit var readingUsage: ReadingUsage
+    private lateinit var tapUsage: TapUsage
+    /** Counts everything a touch can set off, to find taps that do nothing. */
+    private var actionsDone = 0
+    private var actionsAtDown = 0
+    private var tapDownX = 0f
+    private var tapDownY = 0f
+    private var lastUsageUploadMs = 0L
     private val executor = Executors.newSingleThreadExecutor()
     // Audio downloads take longer than syncs and must not hold them up.
     private val audioExecutor = Executors.newSingleThreadExecutor()
@@ -137,6 +155,10 @@ class MainActivity : Activity() {
         audioSync = AudioSync(transport, audioStore)
         player = ArticlePlayer { onPlayerChanged() }
         einkRefresher = EinkRefresher(prefs.einkMode)
+        usage = UsageLog(File(filesDir, "usage.txt"))
+        readingUsage = ReadingUsage(usage, SystemClock::elapsedRealtime)
+        tapUsage = TapUsage(usage, UiStyle.dp(this, 40).toFloat())
+        countCrashes(usage)
 
         promoteStaged()
 
@@ -165,6 +187,7 @@ class MainActivity : Activity() {
                 showScreen(ScreenKind.CAREGIVER)
             },
             onDateTap = {
+                actionsDone++
                 if (gameTaps.tap(SystemClock.elapsedRealtime())) openGame()
             },
             onFontSmaller = {
@@ -187,6 +210,7 @@ class MainActivity : Activity() {
                 openReaderArticle(articleIndex)
             },
             onPageChanged = {
+                actionsDone++
                 einkRefresher.recordPageTurn(overviewScreen)
             },
             onFontSmaller = {
@@ -218,10 +242,12 @@ class MainActivity : Activity() {
             },
             onPagePrev = {
                 markUserInput()
+                usage.add("turn.touch")
                 turnReaderPage(next = false)
             },
             onPageNext = {
                 markUserInput()
+                usage.add("turn.touch")
                 turnReaderPage(next = true)
             },
             onLayoutReady = { w, h, pGap, tGap, flowGap ->
@@ -320,6 +346,7 @@ class MainActivity : Activity() {
         isAway = false
         stockTolinoOpened = false
         returnButton.hide()
+        importGameUsage()
     }
 
     override fun onStop() {
@@ -360,6 +387,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         isResumed = false
+        readingUsage.pause()
+        usage.save()
         player.stop()
         deviceStatus.stop()
         mainHandler.removeCallbacks(pollRunnable)
@@ -395,9 +424,36 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                actionsAtDown = actionsDone
+                tapDownX = event.x
+                tapDownY = event.y
+            }
+            MotionEvent.ACTION_UP -> {
+                val slop = ViewConfiguration.get(this).scaledTouchSlop
+                val isTap = event.eventTime - event.downTime < MAX_TAP_MS &&
+                    abs(event.x - tapDownX) <= slop && abs(event.y - tapDownY) <= slop
+                val counted = currentScreen == ScreenKind.HOME || currentScreen == ScreenKind.OVERVIEW ||
+                    currentScreen == ScreenKind.READER
+                if (isTap && counted) {
+                    val before = actionsAtDown
+                    val x = event.x
+                    val y = event.y
+                    val time = event.eventTime
+                    // Android runs click listeners after this event.
+                    mainHandler.postDelayed({ tapUsage.tap(x, y, time, actionsDone != before) }, CLICK_DELAY_MS)
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val keyCode = event.keyCode
         val scanCode = event.scanCode
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) usage.addButton(keyCode, scanCode)
 
         if (currentScreen == ScreenKind.CAREGIVER && caregiverScreen.learnTarget != CaregiverScreen.LearnTarget.NONE) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -417,6 +473,7 @@ class MainActivity : Activity() {
                     if (event.repeatCount == 0 && debounce.allow(event.eventTime)) {
                         markUserInput()
                         pendingKeyUpCodes.add(keyCode)
+                        usage.add("turn.key")
                         if (currentScreen == ScreenKind.READER) {
                             turnReaderPage(next = action == KeyAction.NEXT)
                         } else {
@@ -440,12 +497,14 @@ class MainActivity : Activity() {
     }
 
     private fun markUserInput() {
+        actionsDone++
         hadInputSinceResume = true
         prefs.lastInputTimeMs = System.currentTimeMillis()
     }
 
     private fun showScreen(kind: ScreenKind) {
         player.stop()
+        readingUsage.pause()
         currentScreen = kind
         homeScreen.visibility = if (kind == ScreenKind.HOME) View.VISIBLE else View.GONE
         overviewScreen.visibility = if (kind == ScreenKind.OVERVIEW) View.VISIBLE else View.GONE
@@ -570,6 +629,7 @@ class MainActivity : Activity() {
     }
 
     private fun returnToOverview() {
+        if (currentScreen == ScreenKind.READER) readingUsage.backToOverview()
         val edition = currentEdition
         val paper = selectedPaperId?.let { edition?.findPaper(it) } ?: edition?.papers?.firstOrNull()
         if (paper != null) {
@@ -586,6 +646,7 @@ class MainActivity : Activity() {
         val nav = ensureNavigator(paper)
         nav.openArticle(articleIndex, 0)
         showScreen(ScreenKind.READER)
+        readingUsage.articleOpened()
         renderReader()
     }
 
@@ -614,6 +675,7 @@ class MainActivity : Activity() {
     private fun renderReader() {
         val nav = navigator ?: return
         if (nav.isEndPage) {
+            readingUsage.pause()
             player.stop()
             readerScreen.showEndPage(nav.endPageText())
             return
@@ -631,6 +693,9 @@ class MainActivity : Activity() {
             canGoBack = nav.articleIndex > 0 || nav.pageIndex > 0,
             paperProgress = nav.overallProgress
         )
+        if (currentScreen == ScreenKind.READER) {
+            readingUsage.pageShown(nav.currentPaper.id, shownSlot(), article.id, lastPage = nav.pageIndex + 1 >= total)
+        }
         nav.warmNeighbours()
         if (article.id != audioArticleId) {
             audioArticleId = article.id
@@ -649,6 +714,7 @@ class MainActivity : Activity() {
     }
 
     private fun changeFontSize(newSizeSp: Int) {
+        if (newSizeSp != prefs.fontSizeSp) usage.add("font.change")
         prefs.fontSizeSp = newSizeSp
         navigator?.setFontSize(newSizeSp)
         when (currentScreen) {
@@ -683,7 +749,11 @@ class MainActivity : Activity() {
         }
         // A page showing the headline starts with the headline.
         val paragraph = if (page.anchor.paragraph < 0) 0 else page.firstVisibleParagraph()
-        if (!player.play(audioStore.audioFile(key), audioStore.startMs(key, paragraph))) updateReadAloudState()
+        if (player.play(audioStore.audioFile(key), audioStore.startMs(key, paragraph))) {
+            usage.add("read.aloud")
+        } else {
+            updateReadAloudState()
+        }
     }
 
     private fun onPlayerChanged() {
@@ -771,6 +841,7 @@ class MainActivity : Activity() {
                     val msg = "PAILA im WLAN nicht gefunden"
                     prefs.lastSyncStatus = msg
                     prefs.lastSyncTimeMs = now
+                    usage.add("sync.fail")
                     mainHandler.post {
                         if (isDestroyed) return@post
                         syncOwed = true
@@ -803,6 +874,8 @@ class MainActivity : Activity() {
             }
             prefs.lastSyncStatus = result.message
             prefs.lastSyncTimeMs = result.timestampMs
+            usage.add(if (result.ok) "sync.ok" else "sync.fail")
+            if (result.ok) uploadUsage(token)
             mainHandler.post {
                 if (isDestroyed) return@post
                 syncOwed = result.retryWhenReachable
@@ -821,6 +894,42 @@ class MainActivity : Activity() {
                 }
                 handleIncomingHandoff(result.handoff)
             }
+        }
+    }
+
+    /** On the sync thread, after PAILA answered. */
+    private fun uploadUsage(token: String) {
+        lastUsageUploadMs = SystemClock.elapsedRealtime()
+        val battery = getSystemService(BatteryManager::class.java)
+        usage.set("battery", battery.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+        usage.set("font.size", prefs.fontSizeSp)
+        usage.set("version", packageManager.getPackageInfo(packageName, 0).versionCode)
+        val urls = listOf(prefs.baseUrl, prefs.fallbackUrl).filter { it.isNotBlank() }.distinct()
+        usage.upload { json -> urls.any { syncEngine.uploadUsage(it, token, json) } }
+    }
+
+    /** Bergretter stays offline and only hands its daily counts to this app. */
+    private fun importGameUsage() {
+        executor.execute {
+            try {
+                val counts = contentResolver.call(Uri.parse("content://$GAME_PACKAGE.usage"), "counts", null, null)
+                    ?: return@execute
+                for (key in counts.keySet()) {
+                    val (date, name) = key.split(' ').takeIf { it.size == 2 } ?: continue
+                    usage.put(date, name, counts.getInt(key))
+                }
+            } catch (_: RuntimeException) {
+                // Not installed, or it could not start.
+            }
+        }
+    }
+
+    private fun countCrashes(log: UsageLog) {
+        val system = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            log.add("crash.reader")
+            log.save()
+            system?.uncaughtException(thread, error)
         }
     }
 
@@ -845,6 +954,9 @@ class MainActivity : Activity() {
                 if (nextUrl != null) {
                     poll = syncEngine.pollHandoffWithStatus(nextUrl, token)
                 }
+            }
+            if (poll.reachable && SystemClock.elapsedRealtime() - lastUsageUploadMs >= USAGE_UPLOAD_INTERVAL_MS) {
+                uploadUsage(token)
             }
             mainHandler.post {
                 if (isDestroyed) return@post
@@ -999,6 +1111,9 @@ class MainActivity : Activity() {
         private const val STOCK_TOLINO_PACKAGE = "de.telekom.epub"
         private const val GAME_PACKAGE = "io.paila.bergretter"
         private const val HANDOFF_POLL_INTERVAL_MS = 30_000L
+        private const val USAGE_UPLOAD_INTERVAL_MS = 5 * 60_000L
+        private const val MAX_TAP_MS = 300L
+        private const val CLICK_DELAY_MS = 100L
         private val OFFLINE_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L)
     }
 }

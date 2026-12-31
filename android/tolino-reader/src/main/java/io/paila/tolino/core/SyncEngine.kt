@@ -11,6 +11,9 @@ data class HttpResponse(
 
 interface HttpTransport {
     fun get(url: String, headers: Map<String, String>): HttpResponse
+
+    fun postJson(url: String, headers: Map<String, String>, json: String): HttpResponse =
+        throw IOException("POST is not supported")
 }
 
 fun interface FileTransport {
@@ -114,6 +117,17 @@ class SyncEngine(
             ?: return PollResult(reachable = false, handoff = null)
         if (token.isBlank()) return PollResult(reachable = false, handoff = null)
         return pollHandoffInternalWithStatus(validatedUrl, token)
+    }
+
+    /** Returns false if PAILA did not store them, also when it is an older version without this route. */
+    fun uploadUsage(baseUrl: String, token: String, json: String): Boolean {
+        val url = (ServerUrl.validate(baseUrl) as? ServerUrl.ValidationResult.Ok)?.normalized ?: return false
+        if (token.isBlank()) return false
+        return try {
+            transport.postJson("$url/usage", mapOf("Authorization" to "Bearer $token"), json).status == 200
+        } catch (_: IOException) {
+            false
+        }
     }
 
     private fun pollHandoffInternal(normalizedUrl: String, token: String): Handoff? {

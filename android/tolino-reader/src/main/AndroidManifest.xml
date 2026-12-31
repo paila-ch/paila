@@ -16,6 +16,7 @@
 
     <queries>
         <package android:name="de.telekom.epub" />
+        <package android:name="io.paila.bergretter" />
     </queries>
 
     <application

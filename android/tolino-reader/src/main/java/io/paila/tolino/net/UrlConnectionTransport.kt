@@ -27,6 +27,19 @@ class UrlConnectionTransport(
         }
     }
 
+    override fun postJson(url: String, headers: Map<String, String>, json: String): HttpResponse {
+        val conn = openConnection(url, "POST", headers + ("Content-Type" to "application/json"))
+        return try {
+            val body = json.toByteArray()
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(body.size)
+            conn.outputStream.use { it.write(body) }
+            readResponse(conn)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     override fun download(url: String, headers: Map<String, String>, dest: File, maxBytes: Long): HttpResponse {
         val conn = openConnection(url, "GET", headers)
         try {

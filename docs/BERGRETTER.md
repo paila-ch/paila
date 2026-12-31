@@ -25,3 +25,4 @@ Each role has one joker per game: Barry drives back one storm cloud, the Bergfü
 - See every screen without a device: `BERGRETTER_PREVIEW=<existing folder> ./gradlew :bergretter-core:test`.
 - A black page is shown briefly between pages, so that no E-Ink trace gives a clue away.
 - The game is saved after every tap. Waking the Tolino leads back to the newspaper; the five taps continue the game. The screen stays on for 10 minutes after the last tap.
+- Counts per day (games by level, won, lost, wrong digs, jokers, playing time, crashes) stay on the device. Only an app with the same signature can read them: PAILA Zeitung adds them to its own daily counters (`POST /usage` in `TOLINO_READER_SPEC.md`). No names and no answers.

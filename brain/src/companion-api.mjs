@@ -193,6 +193,7 @@ export class CompanionApiServer {
   #tolinoEditionBuilder;
   #tolinoHandoffStore;
   #tolinoEditionServer;
+  #tolinoUsageStore;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -224,6 +225,7 @@ export class CompanionApiServer {
     tolinoEditionBuilder = null,
     tolinoHandoffStore = null,
     tolinoEditionServer = null,
+    tolinoUsageStore = null,
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -257,6 +259,7 @@ export class CompanionApiServer {
     this.#tolinoEditionBuilder = tolinoEditionBuilder;
     this.#tolinoHandoffStore = tolinoHandoffStore;
     this.#tolinoEditionServer = tolinoEditionServer;
+    this.#tolinoUsageStore = tolinoUsageStore;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -1243,6 +1246,7 @@ export class CompanionApiServer {
         port: this.#tolinoEditionServer?.getPort?.() ?? this.#tolinoConfig.port ?? null,
         configError: this.#tolinoConfig.configError || '',
         handoffPending: Boolean(this.#tolinoHandoffStore?.getPending?.()),
+        usage: this.#tolinoUsageStore?.getRecent() ?? null,
       });
     }
 

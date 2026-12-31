@@ -33,6 +33,7 @@ import { DerbundSessionStore } from './derbund-session-store.mjs';
 import { TolinoEditionBuilder } from './tolino-edition-builder.mjs';
 import { TolinoEditionServer } from './tolino-edition-server.mjs';
 import { TolinoAudio } from './tolino-audio.mjs';
+import { TolinoUsageStore } from './tolino-usage.mjs';
 import {
   TolinoHandoffStore,
   createReadAloudHandler,
@@ -154,6 +155,7 @@ export function createBrainRuntime(
   const tolinoHandoffStore = tolinoEnabled
     ? new TolinoHandoffStore({ stateDir: cfg.stateDir }).load()
     : null;
+  const tolinoUsageStore = tolinoEnabled ? new TolinoUsageStore({ stateDir: cfg.stateDir }) : null;
   let tolinoAudio = null;
   const tolinoEditionBuilder = tolinoEnabled
     ? new TolinoEditionBuilder({
@@ -941,6 +943,7 @@ export function createBrainRuntime(
         handoffStore: tolinoHandoffStore,
         onReadAloud: tolinoReadAloud,
         audio: tolinoAudio,
+        usageStore: tolinoUsageStore,
       })
     : null;
 
@@ -956,6 +959,7 @@ export function createBrainRuntime(
     tolinoEditionBuilder,
     tolinoHandoffStore,
     tolinoEditionServer,
+    tolinoUsageStore,
     agyRunner: runner,
     httpRunner: httpAgent,
     runnerBackend,

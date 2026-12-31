@@ -88,7 +88,7 @@ class DerbundSessionStore {
 - Serialize Der Bund requests through a promise-chain lock, held per article or homepage fetch. Parallel requests could otherwise race a rotation.
 - Extract feed loading into `async fetchFeedItems(source, { limit })`, which returns items and persists nothing. `refreshNewsSources` calls it and keeps its current behaviour.
 
-Add `derbund-session.json`, `tolino-edition.{morgen,mittag,abend}.json`, `tolino-edition.prev.json` and `tolino-handoff.json` to all three protected-file lists.
+Add `derbund-session.json`, `tolino-edition.{morgen,mittag,abend}.json`, `tolino-edition.prev.json`, `tolino-handoff.json` and `tolino-usage.json` to all three protected-file lists.
 
 ## 4. Edition builder
 
@@ -186,7 +186,7 @@ Separate `http.Server` on `0.0.0.0:<TOLINO_LAN_PORT>`. It shares no router with 
 3. More than 10 failed logins per minute from one IP: further failures get 429. A valid token always passes, because all clients behind the relay share one IP. Cap the tracking map at 256 entries.
 4. Exact method and path match. Otherwise 404.
 
-**Limits:** headers timeout 5 s, request timeout 10 s, `maxConnections` 8, POST body 1 KB. No CORS headers and no upgrades. All responses send `Cache-Control: private, no-cache`.
+**Limits:** headers timeout 5 s, request timeout 10 s, `maxConnections` 8, POST body 1 KB (`/usage`: 8 KB). No CORS headers and no upgrades. All responses send `Cache-Control: private, no-cache`.
 
 Errors have the form `{ "ok": false, "code": "…" }`, with no exception text.
 
@@ -236,6 +236,24 @@ Only for reader versions before local playback; the current app never calls it.
 | 429 | `TOO_FAST` | Less than 3 s since the last accepted request |
 | 503 | `SPEAK_UNAVAILABLE` | Bridge failed, is paused, or took over 8 s |
 
+### `POST /usage`
+
+Daily counters, so that quirks of the reader show up without asking its user. **Counts only:** no titles, article IDs or times of day.
+```json
+{ "days": { "2026-12-31": { "open.derbund": 8, "read.seconds": 1380, "quirk.dead": 3 } } }
+```
+- At most 7 days. An unknown name, a value outside 0 to 1,000,000 or any extra key: 400, and nothing is stored. The list of names is in `brain/src/tolino-usage.mjs`.
+- An upload replaces the days it contains, so repeating it adds nothing. `<stateDir>/tolino-usage.json` keeps 35 days.
+
+| Counter | Meaning |
+|---|---|
+| `open.*`, `finished.*`, `edition.*` | Articles opened and read to the last page, per paper; opened per edition slot |
+| `read.seconds`, `read.aloud` | Reading time (a page counts 5 minutes at most), recordings started |
+| `turn.touch`, `turn.key`, `button.<key>_<scan>` | How pages are turned; codes of the hardware buttons, which are not documented |
+| `quirk.dead`, `quirk.repeat`, `quirk.bounce` | Taps without effect, three quick taps on one spot, article left within 5 s |
+| `sync.*`, `crash.reader`, `battery`, `version`, `font.*` | State of device and app |
+| `game.*` | Counters of [Bergretter](BERGRETTER.md) |
+
 ## 6. Handoffs
 
 ### 6.1 Tolino → PAILA
@@ -283,11 +301,11 @@ Existing bridge token; 501 when Tolino is disabled.
 
 | Endpoint | Body | Response |
 |---|---|---|
-| `GET /tolino/status` | – | Builder status plus `{ serverRunning, port, configError, handoffPending }` |
+| `GET /tolino/status` | – | Builder status plus `{ serverRunning, port, configError, handoffPending, usage }`; `usage` is `{ updatedAt, days }` with the last 8 days of counters |
 | `POST /tolino/refresh` | `{ force? }` | 202 `{ ok, started }`; `started: false` if already building, or with `locked: true` if the edition is complete. `force: true` replaces it |
 | `POST /tolino/handoff` | `{ prompt }` or `{ articleId, paragraph? }` | 200 `{ ok, handoff }`, or 404 `NOT_IN_EDITION` |
 
-Responses contain IDs only, never titles or text, because privileged `agy` may call these.
+Responses contain IDs and counts only, never titles or text, because privileged `agy` may call these.
 
 ### 6.4 Lifecycle in `index.mjs`
 
@@ -406,6 +424,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
 1. `GET /editions`, then `GET /edition/<slot>` only for editions not stored yet.
 2. Parse and validate (max 2 MB), write a temp file, fsync, rename. Invalid data is discarded. An edition for an empty slot of the day on display goes to `editions/current/` and only turns its button black. Everything that would change what is shown (a new day, a replaced edition) waits in `editions/next/`.
 3. `GET /handoff/pending`.
+4. `POST /usage` with the counters of the last 7 days (`UsageLog`). A failure is ignored; the next sync sends them again.
 
 **No surprise changes: showing `next/`**
 - At cold start, and on Home as the reader wakes up, until the first touch.
@@ -459,9 +478,9 @@ Either extra may be sent alone. The receiver replies `OK`, `INVALID_URL` or `INV
 ## 9. Security invariants
 
 1. `CompanionApiServer` stays loopback-only; its host check is unchanged.
-2. The LAN server exposes exactly four routes, all requiring the reader token. The bridge token is rejected there, and the reader token is rejected on 8780.
+2. The LAN server exposes only the routes in section 5, all requiring the reader token. The bridge token is rejected there, and the reader token is rejected on 8780.
 3. The LAN server has no reference to orders, Gmail, Telegram, setup, devops, skills or any runner.
-4. The Tolino sends IDs only. Spoken text always comes from Brain-side files.
+4. The Tolino sends IDs and daily counts only, never what was read. Spoken text always comes from Brain-side files.
 5. `DERBUND_REFRESH_TOKEN`, the entitlement token, cookies and article URLs never appear in LAN responses, status output or logs.
 6. Article text and headlines never reach `agy`. The skill document must forbid reading `tolino-edition*.json`.
 7. All new state files are 0600 and written atomically.
