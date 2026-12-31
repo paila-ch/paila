@@ -10,7 +10,7 @@ private const val HOLD_MS = 3_000L
 
 /** Runs [action] after the view was held for 3 s; moving the finger or letting go cancels it. A short touch is [onTap]. */
 @SuppressLint("ClickableViewAccessibility")
-internal fun View.onHold(onTap: () -> Unit = {}, action: () -> Unit) {
+internal fun View.onHold(action: () -> Unit, onTap: () -> Unit = {}) {
     val slop = ViewConfiguration.get(context).scaledTouchSlop
     var pending = false
     val fire = Runnable {

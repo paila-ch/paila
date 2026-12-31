@@ -53,7 +53,7 @@ class HomeScreen(
         dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-            onHold(onTap = onDateTap, action = onOpenCaregiver)
+            onHold(onOpenCaregiver, onTap = onDateTap)
         }
         val topBar = UiStyle.topBarWithFontButtons(
             context = context,
