@@ -44,6 +44,24 @@ class Puzzle(
         const val SIZE = 5
         const val FIELDS = SIZE * SIZE
 
+        /** Solved step by step on the help pages: forest, two steps from the camp, beside a lake. */
+        val EXAMPLE: Puzzle = Puzzle(
+            fields = "WFASE AWEWS EF.AF SAEFW FEWAS".filter { it != ' ' }.map { letter ->
+                when (letter) {
+                    'W' -> Terrain.WALD
+                    'S' -> Terrain.SEE
+                    'F' -> Terrain.FELS
+                    'A' -> Terrain.ALP
+                    'E' -> Terrain.EIS
+                    else -> null
+                }
+            },
+            target = 8,
+            beside = Terrain.SEE,
+            calculation = "5 − 3",
+            cipher = Cipher.REVERSED
+        )
+
         fun distance(a: Int, b: Int): Int = abs(a / SIZE - b / SIZE) + abs(a % SIZE - b % SIZE)
 
         fun neighbours(field: Int): List<Int> = (0 until FIELDS).filter { distance(field, it) == 1 }

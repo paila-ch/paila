@@ -18,6 +18,8 @@ Then they agree on a field and dig. Only all three clues together leave one fiel
 
 Each role has one joker per game: Barry drives back one storm cloud, the Bergführer rules out 8 wrong fields, the Funker shows all clues again. «Leicht», «Mittel» and «Schwer» change the arithmetic and the code.
 
+«So geht’s» on the title page explains this in five pages: the rules, one example solved clue by clue on a map (`Puzzle.EXAMPLE`), then the storm and the jokers.
+
 ## Code
 
 - `android/bergretter-core`: rules, puzzles and drawing against the small `Pen` interface; plain JVM, no Android.

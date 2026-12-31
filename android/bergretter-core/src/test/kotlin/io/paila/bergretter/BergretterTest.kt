@@ -43,6 +43,40 @@ class BergretterTest {
     }
 
     @Test
+    fun `the example narrows down as the help pages say`() {
+        val puzzle = Puzzle.EXAMPLE
+        val fields = 0 until Puzzle.FIELDS
+        assertTrue(puzzle.isFair())
+        assertEquals(12, puzzle.camp)
+        assertEquals("5 − 3" to 2, puzzle.calculation to puzzle.steps)
+        assertEquals(Terrain.WALD, puzzle.ground)
+        assertEquals(5, fields.count { puzzle.matchesDog(it) })
+        assertEquals(3, fields.count { puzzle.matchesDog(it) && puzzle.matchesGuide(it) })
+        assertEquals(
+            listOf(puzzle.target),
+            fields.filter { puzzle.matchesDog(it) && puzzle.matchesGuide(it) && puzzle.matchesRadio(it) }
+        )
+    }
+
+    @Test
+    fun `help leads through its pages and back to the title`() {
+        val help = Phase.values().filter { it.isHelp }
+        var game = Game().then(Action.Help)
+        for (phase in help) {
+            assertEquals(phase, game.phase)
+            assertEquals(game, Game.load(game.save()))
+            assertEquals(emptyMap<String, Int>(), GameStats.changes(game, game.then(Action.Next)))
+            game = game.then(Action.Next)
+        }
+        assertEquals(Game(), game)
+        game = Game(phase = help.last())
+        repeat(help.size) { game = game.then(Action.Back) }
+        assertEquals(Game(), game)
+        val map = start().toMap()
+        assertEquals(map, map.then(Action.Help, Action.Back))
+    }
+
+    @Test
     fun `everyone looks once, then three finds win`() {
         var game = start()
         for (role in Role.values()) {
@@ -157,6 +191,7 @@ class BergretterTest {
             preview?.let { ImageIO.write(pen.image, "png", File(it, "$name.png")) }
         }
         check("01-title", Game())
+        for (phase in Phase.values().filter { it.isHelp }) check("02-$phase", Game(phase = phase))
         for (level in Level.values()) for (round in 0 until Game.ROUNDS) {
             val game = start(level).copy(round = round)
             for (role in Role.values()) {

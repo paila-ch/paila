@@ -31,6 +31,11 @@ class Screens(private val pen: Pen) {
             Phase.FOUND -> found(game)
             Phase.WON -> won()
             Phase.LOST -> lost(game)
+            Phase.HELP_RULES -> helpRules()
+            Phase.HELP_DOG -> helpDog()
+            Phase.HELP_GUIDE -> helpGuide()
+            Phase.HELP_RADIO -> helpRadio()
+            Phase.HELP_STORM -> helpStorm()
         }
         return hits.toList()
     }
@@ -43,7 +48,98 @@ class Screens(private val pen: Pen) {
         Level.values().forEachIndexed { index, level ->
             button(level.label, 137f, 510f + index * 94f, 400f, 80f, Action.Start(level), size = 36f)
         }
-        button("Zurück zur Zeitung", 187f, 812f, 300f, 64f, Action.Leave, size = 24f, bold = false)
+        button("So geht’s", 57f, 812f, 270f, 64f, Action.Help, size = 30f)
+        button("Zurück zur Zeitung", 347f, 812f, 270f, 64f, Action.Leave, size = 24f, bold = false)
+    }
+
+    private fun helpRules() {
+        text("So geht’s", 165f, 54f, bold = true)
+        text("Findet drei Wanderer. Das geht nur zusammen!", 215f, 28f)
+        Role.values().forEachIndexed { index, role ->
+            val x = MID + (index - 1) * 200f
+            pictures.role(role, x, 315f, 130f)
+            pen.text(role.label, x, 415f, 28f, BLACK, true)
+        }
+        listOf(
+            "1." to listOf("Gebt den Tolino reihum."),
+            "2." to listOf("Jeder schaut allein seinen Hinweis an", "und merkt ihn sich."),
+            "3." to listOf("Redet miteinander: Welches Feld", "passt zu allen drei Hinweisen?"),
+            "4." to listOf("Tippt auf das Feld und grabt.")
+        ).fold(480f) { y, (number, lines) ->
+            leftText(number, 57f, y, 30f, bold = true)
+            lines.forEachIndexed { index, line -> leftText(line, 102f, y + index * 36f, 30f) }
+            y + lines.size * 36f + 14f
+        }
+        helpButtons("Zum Beispiel")
+    }
+
+    private fun helpDog() {
+        pictures.role(Role.DOG, 90f, 90f, 120f)
+        pictures.terrain(Puzzle.EXAMPLE.ground, 230f, 90f, 100f)
+        text("Beispiel: Barry riecht Wald.", 195f, 34f, bold = true)
+        text("Der Wanderer steht also auf einem Waldfeld.", 235f, 28f)
+        helpMap { Puzzle.EXAMPLE.matchesDog(it) }
+        text("5 Felder passen. Das reicht noch nicht.", 710f, 30f)
+        helpButtons("Weiter")
+    }
+
+    private fun helpGuide() {
+        val puzzle = Puzzle.EXAMPLE
+        pictures.role(Role.GUIDE, 90f, 90f, 120f)
+        pen.text("${puzzle.calculation} = ${puzzle.steps}", 265f, 105f, 42f, BLACK, true)
+        text("Der Bergführer rechnet: 2 Schritte vom Zelt.", 195f, 34f, bold = true)
+        text("Nach oben, unten, links, rechts. Nie schräg!", 235f, 28f)
+        helpMap { puzzle.matchesDog(it) && puzzle.matchesGuide(it) }
+        text("Jetzt passen noch 3 Felder.", 710f, 30f)
+        helpButtons("Weiter")
+    }
+
+    private fun helpRadio() {
+        val puzzle = Puzzle.EXAMPLE
+        val code = Codes.encode(puzzle.beside.name, puzzle.cipher).joinToString("")
+        pictures.role(Role.RADIO, 90f, 90f, 120f)
+        pen.text("$code = ${puzzle.beside.name}", 265f, 105f, 38f, BLACK, true)
+        text("Der Funker liest rückwärts: SEE.", 195f, 34f, bold = true)
+        text("Direkt neben dem Wanderer ist ein See.", 235f, 28f)
+        helpMap(marked = puzzle.target) {
+            puzzle.matchesDog(it) && puzzle.matchesGuide(it) && puzzle.matchesRadio(it)
+        }
+        text("Nur 1 Feld passt zu allen drei: Hier graben!", 710f, 30f, bold = true)
+        helpButtons("Weiter")
+    }
+
+    private fun helpStorm() {
+        text("Gut zu wissen", 165f, 50f, bold = true)
+        pictures.storm(110f, 270f, 110f, BLACK)
+        leftText("Falsch gegraben?", 190f, 245f, 30f, bold = true)
+        leftText("Der Sturm kommt näher.", 190f, 283f, 28f)
+        leftText("Beim 5. Mal ist das Spiel vorbei.", 190f, 319f, 28f)
+        text("Diese Hilfen gibt es je 1-mal pro Spiel:", 400f, 30f, bold = true)
+        listOf(
+            Triple(Role.DOG, "Sturm weg", "Barry vertreibt 1 Sturmwolke."),
+            Triple(Role.GUIDE, "Fernglas", "${Game.BINOCULAR_FIELDS} falsche Felder fallen weg."),
+            Triple(Role.RADIO, "Alles nochmal", "Ihr seht alle Hinweise nochmal.")
+        ).forEachIndexed { index, (role, name, effect) ->
+            val y = 480f + index * 108f
+            pictures.role(role, 110f, y, 90f)
+            leftText(name, 190f, y - 6f, 30f, bold = true)
+            leftText(effect, 190f, y + 32f, 28f)
+        }
+        helpButtons("Los geht’s!")
+    }
+
+    /** The example map; fields that no longer fit are crossed out. */
+    private fun helpMap(marked: Int = -1, fits: (Int) -> Boolean) {
+        for (field in 0 until Puzzle.FIELDS) {
+            val x = MID + (field % Puzzle.SIZE - Puzzle.SIZE / 2f) * HELP_CELL
+            val y = 262f + field / Puzzle.SIZE * HELP_CELL
+            mapField(Puzzle.EXAMPLE.fields[field], x, y, HELP_CELL, fits(field), field == marked)
+        }
+    }
+
+    private fun helpButtons(next: String) {
+        button("Zurück", 57f, 765f, 190f, 90f, Action.Back, size = 30f, bold = false)
+        button(next, 267f, 765f, 350f, 90f, Action.Next, size = 36f)
     }
 
     private fun pass(game: Game) {
@@ -129,19 +225,7 @@ class Screens(private val pen: Pen) {
         for (field in 0 until Puzzle.FIELDS) {
             val x = MAP_X + field % Puzzle.SIZE * CELL
             val y = MAP_Y + field / Puzzle.SIZE * CELL
-            frame(x, y, CELL, CELL, 2f)
-            val cx = x + CELL / 2
-            val cy = y + CELL / 2
-            val terrain = puzzle.fields[field]
-            when {
-                terrain == null -> pictures.camp(cx, cy, 74f)
-                game.isOpen(field) -> pictures.terrain(terrain, cx, cy, 66f)
-                else -> {
-                    pictures.fadedTerrain(terrain, cx, cy, 66f)
-                    pictures.cross(cx, cy, CELL, 5f)
-                }
-            }
-            if (field == game.selected) frame(x + 2f, y + 2f, CELL - 4f, CELL - 4f, 9f)
+            mapField(puzzle.fields[field], x, y, CELL, game.isOpen(field), field == game.selected)
             if (game.isOpen(field)) hits += Hit(x, y, CELL, CELL, Action.Select(field))
         }
         val hint = when {
@@ -154,6 +238,21 @@ class Screens(private val pen: Pen) {
         listOf(Role.DOG to "Sturm weg", Role.GUIDE to "Fernglas", Role.RADIO to "Alles nochmal").forEachIndexed { index, (role, label) ->
             joker(role, label, 12f + index * 220f, game.canUse(role))
         }
+    }
+
+    private fun mapField(terrain: Terrain?, x: Float, y: Float, size: Float, open: Boolean, marked: Boolean) {
+        frame(x, y, size, size, 2f)
+        val cx = x + size / 2
+        val cy = y + size / 2
+        when {
+            terrain == null -> pictures.camp(cx, cy, size * 0.74f)
+            open -> pictures.terrain(terrain, cx, cy, size * 0.66f)
+            else -> {
+                pictures.fadedTerrain(terrain, cx, cy, size * 0.66f)
+                pictures.cross(cx, cy, size, 5f)
+            }
+        }
+        if (marked) frame(x + 2f, y + 2f, size - 4f, size - 4f, 9f)
     }
 
     private fun joker(role: Role, label: String, x: Float, enabled: Boolean) {
@@ -227,6 +326,11 @@ class Screens(private val pen: Pen) {
     private fun text(text: String, y: Float, size: Float, bold: Boolean = false) =
         pen.text(text, MID, y, fit(text, size, bold, WIDTH - 40f), BLACK, bold)
 
+    private fun leftText(text: String, left: Float, y: Float, size: Float, bold: Boolean = false) {
+        val fitted = fit(text, size, bold, WIDTH - 20f - left)
+        pen.text(text, left + pen.textWidth(text, fitted, bold) / 2, y, fitted, BLACK, bold)
+    }
+
     /** The device's font may be wider than expected; shrinking beats running off the page. */
     private fun fit(text: String, size: Float, bold: Boolean, room: Float): Float =
         minOf(1f, room / pen.textWidth(text, size, bold)) * size
@@ -253,6 +357,7 @@ class Screens(private val pen: Pen) {
         const val HEIGHT = 896f
         private const val MID = WIDTH / 2
         private const val CELL = 100f
+        private const val HELP_CELL = 82f
         private const val MAP_X = (WIDTH - CELL * Puzzle.SIZE) / 2
         private const val MAP_Y = 188f
     }

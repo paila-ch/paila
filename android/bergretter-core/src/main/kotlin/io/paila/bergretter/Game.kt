@@ -4,7 +4,13 @@ import kotlin.random.Random
 
 enum class Role(val label: String) { DOG("Barry"), GUIDE("Bergführer"), RADIO("Funker") }
 
-enum class Phase { TITLE, PASS, CLUE, MAP, FOUND, WON, LOST }
+/** Saved by position: add new ones at the end. The help pages follow each other in this order. */
+enum class Phase {
+    TITLE, PASS, CLUE, MAP, FOUND, WON, LOST,
+    HELP_RULES, HELP_DOG, HELP_GUIDE, HELP_RADIO, HELP_STORM;
+
+    val isHelp: Boolean get() = this >= HELP_RULES
+}
 
 sealed interface Action {
     data class Start(val level: Level) : Action
@@ -13,6 +19,9 @@ sealed interface Action {
     data object Dig : Action
     data class Joker(val role: Role) : Action
     data object ToTitle : Action
+    data object Help : Action
+    /** One help page back. */
+    data object Back : Action
     /** Handled by the app, not by the game. */
     data object Leave : Action
 }
@@ -48,6 +57,12 @@ data class Game(
             if (phase == Phase.TITLE) Game(Phase.PASS, action.level, newSeed()) else this
         Action.ToTitle -> Game()
         Action.Next -> next()
+        Action.Help -> if (phase == Phase.TITLE) copy(phase = Phase.HELP_RULES) else this
+        Action.Back -> when {
+            phase == Phase.HELP_RULES -> Game()
+            phase.isHelp -> copy(phase = Phase.values()[phase.ordinal - 1])
+            else -> this
+        }
         is Action.Select ->
             if (phase == Phase.MAP && action.field in 0 until Puzzle.FIELDS && isOpen(action.field)) {
                 copy(selected = action.field)
@@ -69,7 +84,9 @@ data class Game(
             } else {
                 copy(phase = Phase.PASS, round = round + 1, role = Role.DOG, dug = 0, ruledOut = 0, selected = -1)
             }
-        Phase.WON, Phase.LOST -> Game()
+        Phase.WON, Phase.LOST, Phase.HELP_STORM -> Game()
+        Phase.HELP_RULES, Phase.HELP_DOG, Phase.HELP_GUIDE, Phase.HELP_RADIO ->
+            copy(phase = Phase.values()[phase.ordinal + 1])
         Phase.TITLE, Phase.MAP -> this
     }
 
