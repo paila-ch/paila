@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import { conversationForLive } from './live-voice-proxy.mjs';
 import crypto from 'node:crypto';
 import { isValidPaperId } from './newspaper-store.mjs';
 import { answerPaperQuestion } from './newspaper-reader.mjs';
@@ -204,6 +205,7 @@ export class CompanionApiServer {
   #onCancelOrder;
   #onDecideProposal;
   #onExpireProposals;
+  #onAppActive;
   #server = null;
 
   constructor({
@@ -238,6 +240,7 @@ export class CompanionApiServer {
     onCancelOrder = null,
     onDecideProposal = null,
     onExpireProposals = null,
+    onAppActive = null,
   } = {}) {
     const cleanHost = String(host || '127.0.0.1').trim();
     if (!LOOPBACK_HOSTS.has(cleanHost)) {
@@ -274,6 +277,7 @@ export class CompanionApiServer {
     this.#onCancelOrder = onCancelOrder;
     this.#onDecideProposal = onDecideProposal;
     this.#onExpireProposals = onExpireProposals;
+    this.#onAppActive = onAppActive;
   }
 
   get host() {
@@ -435,6 +439,7 @@ export class CompanionApiServer {
       const rawLimit = parsedUrl.searchParams.get('limit');
       const limit = rawLimit != null ? Number(rawLimit) : 20;
       const orders = this.#orderStore ? this.#orderStore.listOrders({ limit }) : [];
+      this.#onAppActive?.();
       return sendJson(res, 200, { ok: true, orders });
     }
 
@@ -1175,7 +1180,7 @@ export class CompanionApiServer {
         });
       }
       const body = await readJsonBody(req);
-      for (const field of ['profile', 'language', 'sherpaVoice', 'localVoice', 'model']) {
+      for (const field of ['profile', 'language', 'sherpaVoice', 'localVoice', 'model', 'orderId']) {
         if (body[field] !== undefined && typeof body[field] !== 'string') {
           return sendJson(res, 400, {
             ok: false,
@@ -1197,6 +1202,8 @@ export class CompanionApiServer {
         sherpaVoice: body.sherpaVoice || body.localVoice || '',
         model: body.model || '',
         includeTaskControls: Boolean(body.includeTaskControls),
+        // An unknown or deleted chat only means that Live starts without a topic.
+        conversation: conversationForLive(body.orderId ? this.#orderStore?.getOrder(body.orderId) : null),
       });
       if (!result?.ok) {
         const status = Number.isInteger(result?.status) ? result.status : 502;

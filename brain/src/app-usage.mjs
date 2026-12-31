@@ -9,7 +9,7 @@ const KEYS = new Set([
   'visit', 'visit.empty', 'tap',
   'quirk.dead', 'quirk.repeat', 'quirk.disabled',
   ...SCREENS.flatMap((name) => [`screen.${name}`, `dead.${name}`]),
-  'talk.start', 'talk.heard', 'talk.fallback',
+  'talk.start', 'talk.heard', 'talk.fallback', 'talk.about',
   'pin.1', 'pin.2', 'pin.3', 'replay', 'hello',
   'decide.yes', 'decide.no', 'order.stopped',
   'blocked.busy', 'blocked.brain', 'blocked.offline',

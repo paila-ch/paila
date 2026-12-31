@@ -667,13 +667,15 @@ class OrderApiClient(
         profile: String? = null,
         language: String = "de",
         sherpaVoice: String = "",
-        model: String = ""
+        model: String = "",
+        orderId: String? = null
     ): LiveVoiceToken? {
         val body = JSONObject()
         if (!profile.isNullOrBlank()) body.put("profile", profile.trim())
         if (language.isNotBlank()) body.put("language", language.trim())
         if (sherpaVoice.isNotBlank()) body.put("sherpaVoice", sherpaVoice.trim())
         if (model.isNotBlank()) body.put("model", model.trim())
+        if (!orderId.isNullOrBlank()) body.put("orderId", orderId)
         val res = request("POST", "/voice/live/token", body, timeoutMs = 8_000) ?: return null
         if (res.code !in 200..299) return null
         val trimmed = res.body.trim()
@@ -705,9 +707,10 @@ class OrderApiClient(
         language: String = "de",
         sherpaVoice: String = "",
         model: String = "",
+        orderId: String? = null,
         callback: (LiveVoiceToken?) -> Unit
     ) {
-        runAsync({ requestLiveToken(profile, language, sherpaVoice, model) }, callback, voiceExecutor)
+        runAsync({ requestLiveToken(profile, language, sherpaVoice, model, orderId) }, callback, voiceExecutor)
     }
 
     fun shutdown() {

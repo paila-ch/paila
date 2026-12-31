@@ -10,6 +10,7 @@
    - Voice-first bottom bar (**🎤 Talk to me** primary button + collapsible **⌨ Type** box) and a merged **Today** list (up to 4 rows) with a paged **All** screen (`Screen.ALL_TODAY`, no E-Ink scrolling).
    - **Support** pill next to *Say Hi* / pause opens `Screen.SUPPORT`: an automatic device check runs on open (`POST <hub>/api/paila/support` with `history` + `localSnapshot`), replies render as a Markdown chat thread with **Send to Support** for follow-ups, and a quiet **Allow temporary remote access** button opens the support tunnel only on an explicit tap (the automatic check never does). An active Support thread is pinned as the first Today row.
    - **Order Detail** (`Screen.ORDER_DETAIL`): chat thread with a pinned composer. While an order runs the app polls every 1 s (otherwise 4 s) and shows live tool steps plus the partial reply, which the Brain streams from `agy --output-format stream-json` as a trailing message with `draft: true`. In-app voice messages are replaced by their transcript (the reply's leading `[TRANSCRIPT]` line). **🔊 Speak** reads a reply aloud and turns into **⏹ Stop**.
+   - **🎤 Talk about this** below the last answer opens a Live conversation that already knows the chat: the app sends the `orderId` with `POST /voice/live/token`, and the Brain adds the last 4000 characters to the Live instructions as untrusted data. Without Live, the recording becomes a voice reply in the same chat. Only shown when speech input is set to *In-App*.
    - **Simple mode** (*Settings → Mode*, `ui_profile=simple`): a calm senior/docked Face with clock, date, halo, one oversized Talk button, a Type button and up to 3 caregiver-pinned action pills. Approvals still take over the screen. Settings open only by pressing and holding `⚙` (or the wordmark).
 2. **4-Step Onboarding Wizard (in PAILA's voice)** — shown until `onboarding_completed` is `true` in `paila_bridge_prefs`.
    - Step 1 *Hello*: pre-filled language & theme, one *"Looks good →"* tap.
@@ -35,6 +36,12 @@ The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-
 - **Telegram (owner chat only):** `/mode standard | simple` and `/theme auto | paper | night | warm_day | amber_night`; without an argument they show the current value.
 - **Sync:** the app polls on the Face and in Settings and applies newer `updatedAt` values. Choices made in the app are posted back (and re-sent on the next poll if the Brain was unreachable), and the merged response is applied. While the Brain has no stored profile, the app seeds it with the phone's own choices.
 
+## Fast quick buttons
+`brain/src/prepared-answers.mjs` answers a tap on a pinned action without `agy` when its prompt is one of these questions. Only the exact prompt of a pinned action counts; everything else, and every failed lookup (limit 6 s), takes the normal way.
+- **Next appointments** (`Was sind meine nächsten Termine?`) and **unread mails** (`Gibt es neue E-Mails?`; senders and subjects of the newest 3): read from Google at the tap and formatted without an LLM. An empty calendar goes to `agy`, because a failed calendar looks the same.
+- **News overview** (a newspaper prompt asking for the main topics): written ahead while the app polls `/orders`, between 06:00 and 22:00, and used for 30 minutes (headlines are then at most an hour old). A new paper or another UI profile discards it; after a failure the next try is 10 minutes later.
+- **Isolation:** these replies are marked `untrusted` like newspaper answers, so `agy` never sees their text. For a follow-up it is only told that a list was given, and looks it up again.
+
 ## Usage counts
 Counters per day show which parts of the UI do not work well. **Counts only:** never what was said, typed or shown, and no times of day. They stay in `<stateDir>/app-usage.json` (0600, 35 days).
 - **App** (`AppUsage.kt`, uploaded every 10 minutes with `POST /usage`; unknown names are rejected, see `brain/src/app-usage.mjs`):
@@ -43,7 +50,7 @@ Counters per day show which parts of the UI do not work well. **Counts only:** n
   | --- | --- |
   | `visit`, `visit.empty` | Touches with less than a minute between them; empty = no question, opened chat or decision |
   | `tap`, `quirk.dead`, `dead.<screen>`, `quirk.disabled`, `quirk.repeat` | Taps, taps on nothing or on a disabled button, three quick taps on one spot |
-  | `talk.start`, `talk.heard`, `talk.fallback` | Voice attempts, attempts in which words were recognized, Live unavailable |
+  | `talk.start`, `talk.heard`, `talk.fallback`, `talk.about` | Voice attempts, attempts in which words were recognized, Live unavailable, taps on *Talk about this* |
   | `blocked.busy`, `blocked.offline`, `blocked.brain` | Question refused: PAILA still working, no internet, Brain unreachable |
   | `pin.<n>`, `replay`, `hello`, `decide.*`, `order.stopped`, `screen.<name>`, `crash.app` | Use of the single functions |
 

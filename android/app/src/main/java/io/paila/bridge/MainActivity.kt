@@ -236,6 +236,9 @@ class MainActivity : Activity() {
     private var voiceSuggestionsLang = ""
     private var voiceSuggestionsNote = ""
     private var inAppRecordingForReply = false
+
+    /** The chat a Live conversation is about ("Talk about this"), or null for a free conversation. */
+    private var liveTopic: PailaOrder? = null
     private var voiceUploadInFlight = false
     @Volatile private var liveVoiceClient: GeminiLiveClient? = null
     private var liveVoiceConnecting = false
@@ -2968,7 +2971,7 @@ class MainActivity : Activity() {
             )
         }
         val stopOrTalkBtn = ui.pill(tr("⏹  Gespräch beenden", "⏹  End voice session"), PillStyle.PRIMARY) {
-            toggleInAppVoiceRecording(forReply = false)
+            toggleInAppVoiceRecording(forReply = false, topic = liveTopic)
         }
         footerBox.addView(stopOrTalkBtn, ui.blockParams(bottomMarginDp = 0))
         stickyFooter.addView(footerBox)
@@ -3021,11 +3024,12 @@ class MainActivity : Activity() {
                         val label = when (entry.role) {
                             "user" -> tr("Du", "You")
                             "system" -> tr("Hintergrund", "Background")
+                            "topic" -> tr("Darüber sprechen wir", "We are talking about")
                             else -> "PAILA"
                         }
                         val accentColor = when (entry.role) {
                             "user" -> palette.accent
-                            "system" -> palette.textMuted
+                            "system", "topic" -> palette.textMuted
                             else -> palette.textPrimary
                         }
                         val card = ui.card().apply {
@@ -3206,6 +3210,15 @@ class MainActivity : Activity() {
         column.addView(ui.card().apply {
             addView(messagesContainer, ui.blockParams(bottomMarginDp = 4))
         })
+        val talkAboutBtn = ui.pill(tr("🎤  Darüber sprechen", "🎤  Talk about this"), PillStyle.PRIMARY) {
+            val order = selectedOrderDetail?.takeIf { it.id == selectedOrderId }
+                ?: cachedOrders.firstOrNull { it.id == selectedOrderId }
+            if (order != null) startTalkAbout(order)
+        }.apply {
+            visibility = View.GONE
+            layoutParams = ui.blockParams(topMarginDp = 12, bottomMarginDp = 8)
+        }
+        column.addView(talkAboutBtn)
         val detailStopSpeakingBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -3248,6 +3261,10 @@ class MainActivity : Activity() {
             micBtn.text = if (replyRecActive) "⏹" else "🎤"
             val speakingNow = isSpeakingTts || PailaBridgeService.activeMediaProvider?.isSpeaking() == true
             detailStopSpeakingBar.visibility = if (speakingNow) View.VISIBLE else View.GONE
+            val canTalkAbout = order != null && !anyRunning && !replyRecActive && voiceAvailable &&
+                PailaTheme.sttMode(this) == PailaTheme.STT_IN_APP &&
+                order.messages.lastOrNull()?.let { it.role.equals("assistant", ignoreCase = true) && it.text.isNotBlank() } == true
+            talkAboutBtn.visibility = if (canTalkAbout) View.VISIBLE else View.GONE
             if (order == null) {
                 headerChip.update(tr("Lädt…", "Loading…"))
                 titleView.update(tr("Auftrag wird geladen…", "Loading order…"))
@@ -3428,6 +3445,9 @@ class MainActivity : Activity() {
         "Creating an image…" -> tr("Erstelle ein Bild…", "Creating an image…")
         "Delegating a task…" -> tr("Delegiere eine Aufgabe…", "Delegating a task…")
         "Using a tool…" -> tr("Nutze ein Werkzeug…", "Using a tool…")
+        "Looked up the calendar" -> tr("Im Kalender nachgeschaut", "Looked up the calendar")
+        "Looked up the mails" -> tr("In den E-Mails nachgeschaut", "Looked up the mails")
+        "Reading paper (isolated)" -> tr("Lese die Zeitung…", "Reading the paper…")
         else -> raw
     }
 
@@ -4049,7 +4069,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun toggleInAppVoiceRecording(forReply: Boolean) {
+    /** Opens a Live conversation that already knows [order], so nobody has to repeat what the answer was about. */
+    private fun startTalkAbout(order: PailaOrder) {
+        if (!isInternetReachable()) {
+            usage.count("blocked.offline")
+            toast(PailaHumanFormatter.offlineSpeechPrompt(locale))
+            return
+        }
+        // Reading aloud would go into the open microphone; a running conversation has another topic.
+        PailaBridgeService.activeMediaProvider?.stopSpeaking()
+        if (liveVoiceClient != null || liveVoiceConnecting) stopDirectLiveSession()
+        usage.count("talk.about")
+        toggleInAppVoiceRecording(forReply = false, topic = order)
+    }
+
+    private fun topicPreview(order: PailaOrder): String {
+        val answer = order.messages.lastOrNull { it.role.equals("assistant", ignoreCase = true) }?.text.orEmpty()
+        val text = PailaHumanFormatter.stripMarkdownForPreview(answer)
+        return if (text.length > 220) text.take(220).trimEnd() + "…" else text
+    }
+
+    private fun toggleInAppVoiceRecording(forReply: Boolean, topic: PailaOrder? = null) {
         if (voiceUploadInFlight) {
             showWhisper(tr("Sprachnachricht wird noch gesendet…", "Voice message is still sending…"))
             return
@@ -4166,10 +4206,13 @@ class MainActivity : Activity() {
         liveChatSessionSeq++
         liveAssistantTurnOpen = false
         liveUserHeard = false
+        liveTopic = topic
+        topic?.let { liveChatEntries.add(LiveChatEntry("topic", topicPreview(it))) }
         usage.count("talk.start")
         // No whisper here: LIVE_CHAT shows its own status, and an E-Ink Face whisper never fades.
         showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
+            topicOrderId = topic?.id,
             listener = object : GeminiLiveClient.Listener {
                 override fun onReady() {
                     android.util.Log.i("GeminiLive", "onReady")
@@ -4247,7 +4290,15 @@ class MainActivity : Activity() {
             onFallbackNeeded = {
                 usage.count("talk.fallback")
                 stopDirectLiveAudio()
+                if (topic != null) {
+                    // Without Live, the recording becomes a reply in the same chat, which knows the topic too.
+                    selectedOrderId = topic.id
+                    selectedOrderDetail = topic
+                    showScreen(Screen.ORDER_DETAIL) // the only screen with a stop button for replies
+                }
+                inAppRecordingForReply = topic != null
                 if (!media.startInteractiveRecording()) {
+                    inAppRecordingForReply = false
                     showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))
                     refreshCurrentScreen()
                     return@startDirectLiveSession
@@ -4272,6 +4323,7 @@ class MainActivity : Activity() {
      */
     internal fun startDirectLiveSession(
         listener: GeminiLiveClient.Listener,
+        topicOrderId: String? = null,
         onFallbackNeeded: (String) -> Unit = {}
     ) {
         stopDirectLiveSession()
@@ -4284,7 +4336,8 @@ class MainActivity : Activity() {
         orderApiClient.requestLiveTokenAsync(
             profile = profileName,
             language = lang,
-            sherpaVoice = voice
+            sherpaVoice = voice,
+            orderId = topicOrderId
         ) { token ->
             if (isFinishing || isDestroyed || generation != liveVoiceGeneration) return@requestLiveTokenAsync
             liveVoiceConnecting = false
@@ -4858,7 +4911,7 @@ class MainActivity : Activity() {
     private fun archiveLiveChatToHistory() {
         if (liveChatArchived || liveChatEntries.isEmpty()) return
         val snapshot = liveChatEntries
-            .filter { it.role != "system" && it.text.isNotBlank() }
+            .filter { (it.role == "user" || it.role == "assistant") && it.text.isNotBlank() }
             .map { it.role to it.text }
         if (snapshot.isEmpty()) return
         val sessionSeq = liveChatSessionSeq

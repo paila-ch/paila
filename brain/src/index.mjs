@@ -25,6 +25,7 @@ import { GoogleAccountManager } from './google-account.mjs';
 import { PailaDevOpsService } from './devops-service.mjs';
 import { PailaSkillManager } from './skill-manager.mjs';
 import { VoiceAdvisor } from './voice-advisor.mjs';
+import { PAPER_STEP, PreparedAnswers, isPersonalAnswer } from './prepared-answers.mjs';
 import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 import { NewspaperStore } from './newspaper-store.mjs';
@@ -327,8 +328,15 @@ export function createBrainRuntime(
 
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
         const priorMessages = Array.isArray(current.messages) ? current.messages.slice(0, -1) : [];
+        const prepared = source === 'app' && priorMessages.length === 0 ? await preparedAnswers.answer(promptText) : null;
+        const afterPersonal = isPersonalAnswer(current.steps);
         const isTolinoSource = source === 'app' || source === 'voice' || source === 'telegram';
-        if (
+        if (prepared) {
+          // Mails, events and articles are written by others: like newspaper text, never shown to `agy`.
+          isIsolatedPaper = true;
+          orderStore.addStep(orderId, { label: prepared.step, ok: true });
+          res = prepared;
+        } else if (
           tolinoEnabled
           && isTolinoSource
           && !isSyntheticVoicePromptText(promptText)
@@ -344,13 +352,13 @@ export function createBrainRuntime(
           });
         } else if (
           !isSyntheticVoicePromptText(promptText)
-          && (isPaperReadingRequest(promptText, newspaperStore) || isPaperFollowUp(promptText, priorMessages, newspaperStore))
+          && (isPaperReadingRequest(promptText, newspaperStore) || (!afterPersonal && isPaperFollowUp(promptText, priorMessages, newspaperStore)))
         ) {
           // Quarantine newspaper/RSS reading strictly inside the tool-less HTTP runner so
           // untrusted newspaper text can never reach privileged `agy` or its local tools.
           // Only exclude synthetic audio-clip placeholders whose text is not a transcript yet.
           isIsolatedPaper = true;
-          orderStore.addStep(orderId, { label: 'Reading paper (isolated)', ok: true });
+          orderStore.addStep(orderId, { label: PAPER_STEP, ok: true });
           if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
             return orderStore.finalizeDraftMessage(orderId, '');
           }
@@ -377,7 +385,7 @@ export function createBrainRuntime(
                 && o.id !== orderId
                 && o.status === 'done'
                 && !o.untrusted
-                && !o.steps?.some((s) => s?.label === 'Reading paper (isolated)'))
+                && !o.steps?.some((s) => s?.label === PAPER_STEP))
               .slice(0, 5);
             if (recentOrders.length > 0) {
               const recallLines = recentOrders.map((o) => {
@@ -405,6 +413,9 @@ export function createBrainRuntime(
               .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
               .join('\n\n');
             effectivePrompt = `${effectivePrompt}\n\n[Previous conversation in this order:\n${transcript}]`;
+            if (afterPersonal) {
+              effectivePrompt = `${effectivePrompt}\n\n[PAILA answered with a short list, newest mail or next event first, which is withheld here because others wrote it. Look it up again if the user refers to it.]`;
+            }
           }
         }
         if (source === 'app' || source === 'voice' || source === 'telegram') {
@@ -895,6 +906,15 @@ export function createBrainRuntime(
     isBusyFn: isOrderBusy,
   });
 
+  const preparedAnswers = new PreparedAnswers({
+    googleAccount,
+    newspaperStore,
+    httpRunner: httpAgent,
+    uiProfileStore,
+    timezone: cfg.tolino?.timezone,
+    language: proposalLang,
+  });
+
   const voiceAdvisor = new VoiceAdvisor({
     stateDir: cfg.stateDir,
     agyRunner: runner,
@@ -980,6 +1000,7 @@ export function createBrainRuntime(
     onCancelOrder: (orderId) => cancelOrder(orderId),
     onDecideProposal: (payload) => decideHelperProposal(payload),
     onExpireProposals: () => notifyExpiredProposals(),
+    onAppActive: () => { preparedAnswers.appActive(); },
   });
 
   return {

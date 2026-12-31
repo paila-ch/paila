@@ -307,6 +307,7 @@ export async function answerPaperQuestion({
   language = 'de',
   signal = undefined,
   history = [],
+  saveBookmark = true, // false when preparing an answer nobody has asked for yet
 } = {}) {
   const cleanPrompt = String(prompt || '').trim();
   const isGerman = String(language || 'de').toLowerCase().startsWith('de');
@@ -464,6 +465,7 @@ export async function answerPaperQuestion({
 
   const safeData = sanitizeUntrustedBlock(excerptBlock).slice(0, MAX_CONTEXT_CHARS);
   const persistBookmark = () => {
+    if (!saveBookmark) return;
     // After an overview, remember which paper follow-ups ("Artikel 3") refer to, but keep an
     // existing position in the same paper.
     if (!usedBookmark && samePaper) return;
@@ -547,5 +549,6 @@ export async function answerPaperQuestion({
     ...llmRes,
     isolated: true,
     paperId: paper.id,
+    overview: !usedBookmark,
   };
 }
