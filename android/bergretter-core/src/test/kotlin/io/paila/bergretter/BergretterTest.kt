@@ -77,6 +77,35 @@ class BergretterTest {
     }
 
     @Test
+    fun `the menu keeps the game, resumes it and restarts it`() {
+        val map = start(Level.HARD).toMap().digWrong()
+        for (game in listOf(start(), map, map.then(Action.Select(map.wrongField())), map.digRight())) {
+            val menu = game.then(Action.Menu)
+            assertEquals(Phase.TITLE, menu.phase)
+            assertEquals(menu, Game.load(menu.save()))
+            assertEquals(game, menu.then(Action.Resume))
+            assertEquals(menu, menu.then(Action.Help, Action.Back))
+            assertEquals(emptyMap<String, Int>(), GameStats.changes(menu, menu.then(Action.Resume)))
+            val again = menu.reduce(Action.Restart) { 99 }
+            assertEquals(start(game.level, 99), again)
+            assertEquals(mapOf("game." + game.level.name.lowercase() to 1), GameStats.changes(menu, again))
+            assertEquals(start(Level.MEDIUM, 5), menu.reduce(Action.Start(Level.MEDIUM)) { 5 })
+        }
+        // A clue is never shown to whoever resumes the game.
+        val pass = start()
+        assertEquals(pass, pass.then(Action.Next, Action.Menu, Action.Resume))
+        for (game in listOf(Game(), start().copy(phase = Phase.WON))) {
+            assertEquals(game, game.then(Action.Menu, Action.Resume, Action.Restart))
+        }
+    }
+
+    @Test
+    fun `games saved before the menu existed still load`() {
+        val map = start().toMap()
+        assertEquals(map, Game.load(map.save().substringBeforeLast(",")))
+    }
+
+    @Test
     fun `everyone looks once, then three finds win`() {
         var game = start()
         for (role in Role.values()) {
@@ -182,7 +211,7 @@ class BergretterTest {
                     val inside = y > a.y && y < a.y + a.h && left < a.x + a.w && right > a.x
                     if (inside) assertTrue("$name: label leaves $a", left >= a.x + 4 && right <= a.x + a.w - 4)
                 }
-                assertTrue("$name $a", a.x >= 0 && a.y >= 100 && a.x + a.w <= Screens.WIDTH && a.y + a.h <= Screens.HEIGHT)
+                assertTrue("$name $a", a.x >= 0 && (a.y >= 100 || a.action == Action.Menu && a.y >= 0 && a.x + a.w <= 170) && a.x + a.w <= Screens.WIDTH && a.y + a.h <= Screens.HEIGHT)
                 assertTrue("$name $a", a.w >= 64 && a.h >= 64)
                 for (b in hits.drop(i + 1)) {
                     assertFalse("$name $a $b", a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h)
@@ -191,6 +220,7 @@ class BergretterTest {
             preview?.let { ImageIO.write(pen.image, "png", File(it, "$name.png")) }
         }
         check("01-title", Game())
+        for (level in Level.values()) check("01-paused-$level", start(level).then(Action.Menu))
         for (phase in Phase.values().filter { it.isHelp }) check("02-$phase", Game(phase = phase))
         for (level in Level.values()) for (round in 0 until Game.ROUNDS) {
             val game = start(level).copy(round = round)

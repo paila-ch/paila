@@ -10,6 +10,8 @@ enum class Phase {
     HELP_RULES, HELP_DOG, HELP_GUIDE, HELP_RADIO, HELP_STORM;
 
     val isHelp: Boolean get() = this >= HELP_RULES
+    /** A running game, which the main menu can interrupt. */
+    val isPlaying: Boolean get() = this in PASS..FOUND
 }
 
 sealed interface Action {
@@ -19,6 +21,11 @@ sealed interface Action {
     data object Dig : Action
     data class Joker(val role: Role) : Action
     data object ToTitle : Action
+    /** To the title page; the running game waits there. */
+    data object Menu : Action
+    data object Resume : Action
+    /** A new game at the level of the waiting one. */
+    data object Restart : Action
     data object Help : Action
     /** One help page back. */
     data object Back : Action
@@ -39,7 +46,9 @@ data class Game(
     val dug: Int = 0,
     /** Fields ruled out by the guide's binoculars. */
     val ruledOut: Int = 0,
-    val selected: Int = -1
+    val selected: Int = -1,
+    /** Where the game waiting behind the title page goes on. */
+    val paused: Phase? = null
 ) {
     val puzzle: Puzzle by lazy { Puzzle.create(seed, level, round) }
 
@@ -56,10 +65,19 @@ data class Game(
         is Action.Start ->
             if (phase == Phase.TITLE) Game(Phase.PASS, action.level, newSeed()) else this
         Action.ToTitle -> Game()
+        Action.Menu -> when {
+            !phase.isPlaying -> this
+            // Someone else may tap «Weiterspielen»: hand the Tolino over again before showing a clue.
+            phase == Phase.CLUE -> copy(phase = Phase.TITLE, paused = Phase.PASS)
+            else -> copy(phase = Phase.TITLE, paused = phase)
+        }
+        Action.Resume -> resumed() ?: this
+        Action.Restart ->
+            if (phase == Phase.TITLE && paused != null) Game(Phase.PASS, level, newSeed()) else this
         Action.Next -> next()
         Action.Help -> if (phase == Phase.TITLE) copy(phase = Phase.HELP_RULES) else this
         Action.Back -> when {
-            phase == Phase.HELP_RULES -> Game()
+            phase == Phase.HELP_RULES -> copy(phase = Phase.TITLE)
             phase.isHelp -> copy(phase = Phase.values()[phase.ordinal - 1])
             else -> this
         }
@@ -74,6 +92,9 @@ data class Game(
         Action.Leave -> this
     }
 
+    /** The waiting game, or null if there is none. */
+    fun resumed(): Game? = if (phase == Phase.TITLE && paused != null) copy(phase = paused, paused = null) else null
+
     private fun next(): Game = when (phase) {
         Phase.PASS -> copy(phase = Phase.CLUE)
         Phase.CLUE ->
@@ -84,7 +105,8 @@ data class Game(
             } else {
                 copy(phase = Phase.PASS, round = round + 1, role = Role.DOG, dug = 0, ruledOut = 0, selected = -1)
             }
-        Phase.WON, Phase.LOST, Phase.HELP_STORM -> Game()
+        Phase.WON, Phase.LOST -> Game()
+        Phase.HELP_STORM -> copy(phase = Phase.TITLE)
         Phase.HELP_RULES, Phase.HELP_DOG, Phase.HELP_GUIDE, Phase.HELP_RADIO ->
             copy(phase = Phase.values()[phase.ordinal + 1])
         Phase.TITLE, Phase.MAP -> this
@@ -119,7 +141,7 @@ data class Game(
     }
 
     fun save(): String =
-        listOf(1, phase.ordinal, level.ordinal, seed, round, role.ordinal, storm, jokersUsed, dug, ruledOut, selected)
+        listOf(1, phase.ordinal, level.ordinal, seed, round, role.ordinal, storm, jokersUsed, dug, ruledOut, selected, paused?.ordinal ?: -1)
             .joinToString(",")
 
     companion object {
@@ -130,7 +152,8 @@ data class Game(
         /** Anything unreadable starts at the title. */
         fun load(text: String?): Game {
             val v = text?.split(",")?.map { it.toIntOrNull() ?: return Game() } ?: return Game()
-            if (v.size != 11 || v[0] != 1) return Game()
+            // Games saved before the main menu could interrupt them have 11 values.
+            if (v.size !in 11..12 || v[0] != 1) return Game()
             val allFields = (1 shl Puzzle.FIELDS) - 1
             if (v[4] !in 0 until ROUNDS || v[6] !in 0..MAX_STORM || v[7] !in 0..7 ||
                 v[8] !in 0..allFields || v[9] !in 0..allFields || v[10] !in -1 until Puzzle.FIELDS
@@ -145,7 +168,8 @@ data class Game(
                 jokersUsed = v[7],
                 dug = v[8],
                 ruledOut = v[9],
-                selected = v[10]
+                selected = v[10],
+                paused = v.getOrNull(11)?.let { Phase.values().getOrNull(it) }?.takeIf { it.isPlaying }
             )
         }
     }

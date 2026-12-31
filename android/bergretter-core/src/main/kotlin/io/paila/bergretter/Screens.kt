@@ -10,7 +10,7 @@ data class Hit(val x: Float, val y: Float, val w: Float, val h: Float, val actio
 
 /**
  * Draws a game on a [WIDTH] × [HEIGHT] page (the Tolino Vision 6 in dp) and returns its touch areas.
- * The top right stays free: the newspaper app floats «Zurück zur Zeitung» there.
+ * «Menü» is at the top left of a running game. The top right stays free: the newspaper app floats «Zurück zur Zeitung» there.
  */
 class Screens(private val pen: Pen) {
     private val pictures = Pictures(pen)
@@ -20,7 +20,7 @@ class Screens(private val pen: Pen) {
         hits.clear()
         pen.rect(0f, 0f, WIDTH, HEIGHT, WHITE)
         when (game.phase) {
-            Phase.TITLE -> title()
+            Phase.TITLE -> if (game.paused == null) title() else pausedTitle(game)
             Phase.PASS -> pass(game)
             Phase.CLUE -> when (game.role) {
                 Role.DOG -> dogClue(game.puzzle)
@@ -37,6 +37,7 @@ class Screens(private val pen: Pen) {
             Phase.HELP_RADIO -> helpRadio()
             Phase.HELP_STORM -> helpStorm()
         }
+        if (game.phase.isPlaying) button("Menü", 20f, 18f, 150f, 72f, Action.Menu, size = 30f)
         return hits.toList()
     }
 
@@ -48,6 +49,24 @@ class Screens(private val pen: Pen) {
         Level.values().forEachIndexed { index, level ->
             button(level.label, 137f, 510f + index * 94f, 400f, 80f, Action.Start(level), size = 36f)
         }
+        titleButtons()
+    }
+
+    /** The main menu while a game waits. */
+    private fun pausedTitle(game: Game) {
+        pictures.mountain(MID, 180f, 400f)
+        text("Bergretter", 325f, 60f, bold = true)
+        text("Euer Spiel wartet: ${game.level.label}, Wanderer ${game.round + 1} von ${Game.ROUNDS}", 372f, 28f)
+        button("Weiterspielen", 97f, 400f, 480f, 104f, Action.Resume, size = 42f)
+        button("Neu starten", 97f, 522f, 480f, 80f, Action.Restart, size = 34f)
+        text("Oder ein neues Spiel:", 668f, 28f)
+        Level.values().forEachIndexed { index, level ->
+            button(level.label, 57f + index * 190f, 690f, 180f, 80f, Action.Start(level), size = 32f)
+        }
+        titleButtons()
+    }
+
+    private fun titleButtons() {
         button("So geht’s", 57f, 812f, 270f, 64f, Action.Help, size = 30f)
         button("Zurück zur Zeitung", 347f, 812f, 270f, 64f, Action.Leave, size = 24f, bold = false)
     }
@@ -152,7 +171,7 @@ class Screens(private val pen: Pen) {
 
     /** No text needed: the youngest looks for this picture on the map later. */
     private fun dogClue(puzzle: Puzzle) {
-        pictures.role(Role.DOG, 90f, 90f, 120f)
+        pictures.role(Role.DOG, 250f, 90f, 120f)
         text("Barry riecht:", 195f, 34f, bold = true)
         frame(147f, 230f, 380f, 380f, 5f)
         pictures.terrain(puzzle.ground, MID, 420f, 320f)
@@ -161,7 +180,7 @@ class Screens(private val pen: Pen) {
     }
 
     private fun guideClue(puzzle: Puzzle) {
-        pictures.role(Role.GUIDE, 90f, 90f, 120f)
+        pictures.role(Role.GUIDE, 250f, 90f, 120f)
         text("So viele Schritte vom Zelt entfernt:", 215f, 32f, bold = true)
         frame(97f, 250f, 480f, 150f, 5f)
         text("${puzzle.calculation} = ?", 348f, 62f, bold = true)
@@ -180,7 +199,7 @@ class Screens(private val pen: Pen) {
     }
 
     private fun radioClue(puzzle: Puzzle) {
-        pictures.role(Role.RADIO, 90f, 90f, 120f)
+        pictures.role(Role.RADIO, 250f, 90f, 120f)
         text("Direkt neben dem Wanderer ist:", 200f, 32f, bold = true)
         frame(57f, 225f, 560f, 130f, 5f)
         val code = Codes.encode(puzzle.beside.name, puzzle.cipher)

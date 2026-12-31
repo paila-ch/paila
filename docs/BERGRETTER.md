@@ -20,6 +20,8 @@ Each role has one joker per game: Barry drives back one storm cloud, the Bergfü
 
 «So geht’s» on the title page explains this in five pages: the rules, one example solved clue by clue on a map (`Puzzle.EXAMPLE`), then the storm and the jokers.
 
+«Menü» at the top left of every page of a running game opens the title page. The game waits there: «Weiterspielen» goes on, «Neu starten» begins a new game at the same level. After an interrupted clue, the hand-over page comes first, so that nobody else sees it.
+
 ## Code
 
 - `android/bergretter-core`: rules, puzzles and drawing against the small `Pen` interface; plain JVM, no Android.
