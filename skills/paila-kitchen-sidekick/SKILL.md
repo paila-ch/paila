@@ -1,6 +1,6 @@
 ---
 name: paila-kitchen-sidekick
-description: Hands-free kitchen and desk helper: timers/alarms, spoken recipes, and shopping lists synced to Google Tasks.
+description: "Hands-free kitchen and desk helper: timers/alarms, spoken recipes, and shopping lists synced to Google Tasks."
 ---
 # PAILA Kitchen & Desk Sidekick
 - Set native countdown timers or alarms via `phone_alarm_set`.
