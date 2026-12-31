@@ -1,5 +1,7 @@
 package io.paila.tolino.core
 
+import io.paila.usage.TapUsage
+import io.paila.usage.UsageLog
 import java.io.File
 import java.time.LocalDate
 import org.json.JSONObject

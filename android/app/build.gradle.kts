@@ -83,6 +83,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":usage-core"))
     implementation(project(":bridge-core")) {
         // Android framework ships org.json at runtime; avoid duplicate class packaging in DEX.
         exclude(group = "org.json", module = "json")

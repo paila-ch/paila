@@ -242,7 +242,7 @@ Daily counters, so that quirks of the reader show up without asking its user. **
 ```json
 { "days": { "2026-12-31": { "open.derbund": 8, "read.seconds": 1380, "quirk.dead": 3 } } }
 ```
-- At most 7 days. An unknown name, a value outside 0 to 1,000,000 or any extra key: 400, and nothing is stored. The list of names is in `brain/src/tolino-usage.mjs`.
+- At most 7 days. An unknown name, a value outside 0 to 1,000,000 or any extra key: 400, and nothing is stored. The list of names is in `brain/src/tolino-usage.mjs`; the counter class `UsageLog` is shared with the PAILA app (`android/usage-core`).
 - An upload replaces the days it contains, so repeating it adds nothing. `<stateDir>/tolino-usage.json` keeps 35 days.
 
 | Counter | Meaning |

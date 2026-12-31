@@ -372,6 +372,14 @@ class OrderApiClient(
     }
 
     /** Returns null cleanly on 404/network/parse error so older brains never break. */
+    /** Sends the daily counters; they stay on the device, in the Brain's state folder. */
+    fun uploadUsageAsync(log: io.paila.usage.UsageLog) {
+        runAsync({
+            log.upload { json -> request("POST", "/usage", JSONObject(json))?.code in 200..299 }
+            log.save()
+        }, {})
+    }
+
     fun getUiProfile(): RemoteUiProfile? {
         val res = request("GET", "/ui-profile") ?: return null
         if (res.code !in 200..299) return null

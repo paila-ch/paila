@@ -7,6 +7,7 @@ import { isValidPaperId } from './newspaper-store.mjs';
 import { answerPaperQuestion } from './newspaper-reader.mjs';
 import { resolveHandoffInDay } from './tolino-handoff.mjs';
 import { ARTICLE_ID_RE } from './tolino-edition-builder.mjs';
+import { countOrders, parseAppUsageUpload } from './app-usage.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
@@ -194,6 +195,8 @@ export class CompanionApiServer {
   #tolinoHandoffStore;
   #tolinoEditionServer;
   #tolinoUsageStore;
+  #appUsageStore;
+  #timezone;
   #isOrderBusy;
   #onExecuteOrder;
   #onReplyOrder;
@@ -226,6 +229,8 @@ export class CompanionApiServer {
     tolinoHandoffStore = null,
     tolinoEditionServer = null,
     tolinoUsageStore = null,
+    appUsageStore = null,
+    timezone = 'Europe/Zurich',
     isOrderBusy = null,
     onExecuteOrder = null,
     onReplyOrder = null,
@@ -260,6 +265,8 @@ export class CompanionApiServer {
     this.#tolinoHandoffStore = tolinoHandoffStore;
     this.#tolinoEditionServer = tolinoEditionServer;
     this.#tolinoUsageStore = tolinoUsageStore;
+    this.#appUsageStore = appUsageStore;
+    this.#timezone = timezone;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
@@ -1228,6 +1235,24 @@ export class CompanionApiServer {
         }
         return sendJson(res, 400, { ok: false, error: err.message });
       }
+    }
+
+    if (method === 'GET' && pathname === '/usage') {
+      if (!this.#appUsageStore) return sendJson(res, 501, { ok: false, error: 'Usage store not available' });
+      const orders = this.#orderStore ? this.#orderStore.listOrders({ limit: 100 }) : [];
+      return sendJson(res, 200, {
+        ok: true,
+        app: this.#appUsageStore.getRecent(),
+        orders: countOrders(orders, { timezone: this.#timezone }),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/usage') {
+      if (!this.#appUsageStore) return sendJson(res, 501, { ok: false, error: 'Usage store not available' });
+      const days = parseAppUsageUpload(await readJsonBody(req));
+      if (!days) return sendJson(res, 400, { ok: false, error: 'Invalid usage counts' });
+      this.#appUsageStore.record(days);
+      return sendJson(res, 200, { ok: true });
     }
 
     if (method === 'GET' && pathname === '/tolino/status') {

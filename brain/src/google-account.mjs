@@ -558,6 +558,7 @@ export class GoogleAccountManager {
       'tolino-edition.prev.json',
       'tolino-handoff.json',
       'tolino-usage.json',
+      'app-usage.json',
     ]);
 
     let rawMime;

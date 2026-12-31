@@ -6,6 +6,7 @@ Quick browser-local QR onboarding: **[`https://paila.io/setup/`](https://paila.i
 
 ## Repository Layout
 - `android/bridge-core/` — Pure Kotlin/JVM MCP JSON-RPC 2.0 server (`McpServer`), `ToolRegistry`, deterministic 3-tier `PolicyGate`, and JUnit 4 test suite.
+- `android/usage-core/` — Daily usage counters and tap/visit rules shared by the PAILA app and the Tolino reader (plain JVM, counts only).
 - `android/app/` — Native Android Foreground Service APK (`io.paila.bridge`) exposing telephony/SMS, headless notification direct-reply, Accessibility UI automation, GPS/BLE/NFC/ambient sensors, camera/TTS, and a live Tier-2 owner approval UI.
 - `bridge-client/` — Zero-dependency Node.js 22+ MCP client and CLI (`npm run bridge:cli`). Works identically over localhost (Phase 2 on-phone) or over an encrypted tunnel (Phase 1 remote brain).
 - `brain/` — Phase 2 standalone on-phone Linux brain (Termux / Pixel AVF Linux):

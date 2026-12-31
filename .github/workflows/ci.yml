@@ -44,7 +44,7 @@ jobs:
           PAILA_SIGNING_PASSWORD: ${{ github.event_name == 'push' && secrets.PAILA_SIGNING_PASSWORD || '' }}
         run: |
           chmod +x gradlew
-          ./gradlew :bridge-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon
+          ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon
       - name: Clean up PAILA signing keystore
         if: always() && github.event_name == 'push'
         run: rm -f "$RUNNER_TEMP/paila-signing.jks"

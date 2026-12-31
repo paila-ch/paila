@@ -907,6 +907,7 @@ export class TelegramChannel {
       'tolino-edition.prev.json',
       'tolino-handoff.json',
       'tolino-usage.json',
+      'app-usage.json',
     ]);
     if (protectedFiles.has(path.basename(resolved))) {
       return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };

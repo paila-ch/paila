@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "paila-bridge"
-include(":bridge-core", ":app", ":tolino-reader", ":bergretter-core", ":bergretter")
+include(":bridge-core", ":usage-core", ":app", ":tolino-reader", ":bergretter-core", ":bergretter")

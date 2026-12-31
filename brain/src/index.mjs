@@ -34,6 +34,7 @@ import { TolinoEditionBuilder } from './tolino-edition-builder.mjs';
 import { TolinoEditionServer } from './tolino-edition-server.mjs';
 import { TolinoAudio } from './tolino-audio.mjs';
 import { TolinoUsageStore } from './tolino-usage.mjs';
+import { AppUsageStore } from './app-usage.mjs';
 import {
   TolinoHandoffStore,
   createReadAloudHandler,
@@ -960,6 +961,8 @@ export function createBrainRuntime(
     tolinoHandoffStore,
     tolinoEditionServer,
     tolinoUsageStore,
+    appUsageStore: new AppUsageStore({ stateDir: cfg.stateDir }),
+    timezone: cfg.tolino?.timezone,
     agyRunner: runner,
     httpRunner: httpAgent,
     runnerBackend,

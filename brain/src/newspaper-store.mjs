@@ -35,6 +35,7 @@ const PROTECTED_CREDENTIAL_FILES = new Set([
   'tolino-edition.prev.json',
   'tolino-handoff.json',
   'tolino-usage.json',
+  'app-usage.json',
 ]);
 
 export function isValidPaperId(id) {

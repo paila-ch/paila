@@ -45,8 +45,6 @@ import io.paila.tolino.core.ServerDiscoverer
 import io.paila.tolino.core.Slot
 import io.paila.tolino.core.SyncEngine
 import io.paila.tolino.core.TapSequence
-import io.paila.tolino.core.TapUsage
-import io.paila.tolino.core.UsageLog
 import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.LanServerDiscovery
 import io.paila.tolino.net.UrlConnectionTransport
@@ -58,6 +56,8 @@ import io.paila.tolino.ui.OverviewScreen
 import io.paila.tolino.ui.ReadAloudState
 import io.paila.tolino.ui.ReaderScreen
 import io.paila.tolino.ui.UiStyle
+import io.paila.usage.TapUsage
+import io.paila.usage.UsageLog
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean

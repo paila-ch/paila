@@ -1,12 +1,12 @@
-package io.paila.tolino.core
+package io.paila.usage
 
 import java.io.File
 import java.io.IOException
 import java.time.LocalDate
 
 /**
- * Counters per day, never titles, article IDs or times of day. Names must be in the list of
- * `brain/src/tolino-usage.mjs`, or PAILA rejects the upload.
+ * Counters per day, never content, IDs or times of day. Names must be in the lists of
+ * `brain/src/tolino-usage.mjs` (Tolino) or `brain/src/app-usage.mjs` (PAILA app), or the Brain rejects the upload.
  */
 class UsageLog(private val file: File, private val today: () -> LocalDate = LocalDate::now) {
     private val days = sortedMapOf<String, MutableMap<String, Int>>()
@@ -67,7 +67,7 @@ class UsageLog(private val file: File, private val today: () -> LocalDate = Loca
             })
             if (tmp.renameTo(file)) savedChanges = changes
         } catch (_: IOException) {
-            // Counting must never disturb reading.
+            // Counting must never disturb the app.
         }
     }
 

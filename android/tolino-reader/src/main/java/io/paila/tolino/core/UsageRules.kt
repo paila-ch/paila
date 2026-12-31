@@ -1,5 +1,7 @@
 package io.paila.tolino.core
 
+import io.paila.usage.UsageLog
+
 /** Turns shown pages into counts of opened and finished articles and reading time. */
 class ReadingUsage(private val log: UsageLog, private val clock: () -> Long) {
     // Only in memory, so that an article counts once however often it is opened again.
@@ -38,29 +40,5 @@ class ReadingUsage(private val log: UsageLog, private val clock: () -> Long) {
         val PAPERS = setOf("derbund", "20min", "linkedin")
         const val MAX_PAGE_MS = 5 * 60_000L
         const val BOUNCE_MS = 5_000L
-    }
-}
-
-/** Finds taps that do nothing and impatient tapping on one spot. */
-class TapUsage(private val log: UsageLog, private val nearPx: Float) {
-    private var lastX = 0f
-    private var lastY = 0f
-    private var lastMs = 0L
-    private var run = 0
-
-    fun tap(x: Float, y: Float, timeMs: Long, didSomething: Boolean) {
-        if (!didSomething) log.add("quirk.dead")
-        val sameSpot = run > 0 && timeMs - lastMs in 0..REPEAT_MS &&
-            kotlin.math.abs(x - lastX) < nearPx && kotlin.math.abs(y - lastY) < nearPx
-        run = if (sameSpot) run + 1 else 1
-        if (run == REPEAT_TAPS) log.add("quirk.repeat")
-        lastX = x
-        lastY = y
-        lastMs = timeMs
-    }
-
-    private companion object {
-        const val REPEAT_MS = 700L
-        const val REPEAT_TAPS = 3
     }
 }

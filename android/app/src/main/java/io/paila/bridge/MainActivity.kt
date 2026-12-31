@@ -37,6 +37,7 @@ import android.text.style.TypefaceSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -64,6 +65,7 @@ import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
 import io.paila.bridge.voice.GeminiLiveProtocol
 import io.paila.bridge.voice.HandOffRequest
+import io.paila.bridge.ui.AppUsage
 import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.FaceCallbacks
@@ -109,6 +111,8 @@ import java.util.Locale
 class MainActivity : Activity() {
 
     private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT }
+    private lateinit var usage: AppUsage
+    private var liveUserHeard = false
     private data class LiveChatEntry(val role: String, var text: String)
     private val liveChatEntries = ArrayList<LiveChatEntry>()
     private val liveHandoffEntries = HashMap<String, Pair<LiveChatEntry, String>>()
@@ -256,6 +260,7 @@ class MainActivity : Activity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isActivityStarted || isFinishing || isDestroyed) return
+            if (usage.isUploadDue()) orderApiClient.uploadUsageAsync(usage.log)
             if (shouldPollCurrentScreen()) {
                 refreshRemoteDataForScreen()
                 pollHandler.postDelayed(this, currentPollIntervalMs())
@@ -302,6 +307,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         prefs = getSharedPreferences(PailaBridgeService.PREFS_NAME, Context.MODE_PRIVATE)
+        usage = AppUsage(this)
+        countCrashes()
         deviceOwnerController = DeviceOwnerController(this)
         localDeviceStatusProvider = DeviceStatusProvider(this)
         orderApiClient = OrderApiClient {
@@ -353,6 +360,7 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         isActivityStarted = false
+        usage.log.save()
         boundMediaProvider?.setOnSpeakingChangedListener(null)
         boundMediaProvider = null
         PailaBridgeService.activeMediaProvider?.setOnSpeakingChangedListener(null)
@@ -372,6 +380,29 @@ class MainActivity : Activity() {
         pollHandler.removeCallbacks(whisperClearRunnable)
         orderApiClient.shutdown()
         super.onDestroy()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        usage.touch(event, window.decorView, screen.name.lowercase(Locale.ROOT))
+        return super.dispatchTouchEvent(event)
+    }
+
+    private fun countCrashes() {
+        val system = Thread.getDefaultUncaughtExceptionHandler()
+        if (system is CrashCounter) return
+        Thread.setDefaultUncaughtExceptionHandler(CrashCounter(usage, system))
+    }
+
+    /** The activity is created again and again in one process, so the handler must not stack up. */
+    private class CrashCounter(
+        private val usage: AppUsage,
+        private val next: Thread.UncaughtExceptionHandler?
+    ) : Thread.UncaughtExceptionHandler {
+        override fun uncaughtException(thread: Thread, error: Throwable) {
+            usage.count("crash.app")
+            usage.log.save()
+            next?.uncaughtException(thread, error)
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -418,6 +449,7 @@ class MainActivity : Activity() {
                 val spoken = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                     ?.firstOrNull()?.trim().orEmpty()
                 if (spoken.isNotEmpty()) {
+                    usage.reached("talk.heard")
                     submitOrder(spoken, source = "voice", inputToClear = null, sendButton = null)
                 }
             }
@@ -656,6 +688,7 @@ class MainActivity : Activity() {
         if (screen == Screen.SETTINGS && next != Screen.SETTINGS && !SherpaVoiceManager.isBusy()) {
             voiceSwitchStatus = ""
         }
+        if (next != screen) usage.screen(next.name.lowercase(Locale.ROOT))
         screen = next
         render()
         startPolling()
@@ -805,9 +838,13 @@ class MainActivity : Activity() {
                 },
                 onAttachFile = { launchAttachmentPicker() },
                 onTogglePause = { togglePauseSwitch() },
-                onSayHello = { sayHello() },
+                onSayHello = {
+                    usage.count("hello")
+                    sayHello()
+                },
                 onStopSpeaking = { PailaBridgeService.activeMediaProvider?.stopSpeaking() },
                 onStopActiveOrder = {
+                    usage.count("order.stopped")
                     val runningId = cachedOrders.firstOrNull { isRunningOrderStatus(it.status) }?.id
                         ?: selectedOrderDetail?.takeIf { isRunningOrderStatus(it.status) }?.id
                     if (!runningId.isNullOrBlank()) {
@@ -824,6 +861,7 @@ class MainActivity : Activity() {
                     }
                 },
                 onReplayLastAnswer = {
+                    usage.reached("replay")
                     val reply = latestAssistantReplyText()
                     if (reply.isNotBlank()) speakSimpleText(reply)
                 },
@@ -839,6 +877,8 @@ class MainActivity : Activity() {
                     showScreen(Screen.ALL_TODAY)
                 },
                 onPinnedActionTap = { action ->
+                    val slot = PailaTheme.pinnedActions(this).indexOf(action) + 1
+                    if (slot in 1..3) usage.reached("pin.$slot")
                     submitOrder(action.prompt, source = "app", inputToClear = null, sendButton = null)
                 },
                 onShowWhisper = { msg -> showWhisper(msg) },
@@ -1391,6 +1431,7 @@ class MainActivity : Activity() {
 
     private fun decideProposal(proposalId: String, approve: Boolean) {
         if (!decidingProposalIds.add(proposalId)) return
+        usage.reached(if (approve) "decide.yes" else "decide.no")
         refreshCurrentScreen()
         orderApiClient.decideProposalAsync(proposalId, approve) { res ->
             if (isFinishing || isDestroyed) return@decideProposalAsync
@@ -1420,6 +1461,7 @@ class MainActivity : Activity() {
             return
         }
         val (_, token) = gate.decide(approvalId, approve)
+        usage.reached(if (approve) "decide.yes" else "decide.no")
         when {
             approve && token != null -> showWhisper(tr("Erledigt — ich mache das jetzt.", "Approved — going ahead now."))
             approve -> showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
@@ -3891,6 +3933,7 @@ class MainActivity : Activity() {
             return
         }
         if (isAnyOrderRunning()) {
+            usage.count("blocked.busy")
             showWhisper(tr("PAILA arbeitet noch an der laufenden Anfrage…", "PAILA is still processing the current request…"))
             return
         }
@@ -3918,6 +3961,7 @@ class MainActivity : Activity() {
                 fetchOrders(force = true)
             } else {
                 brainReachable = false
+                usage.count("blocked.brain")
                 showWhisper(tr("Mein Gehirn ist gerade nicht erreichbar.", "My brain isn't reachable right now."))
             }
         }
@@ -3930,6 +3974,7 @@ class MainActivity : Activity() {
             return
         }
         if (isAnyOrderRunning()) {
+            usage.count("blocked.busy")
             toast(tr("PAILA arbeitet noch — Text bleibt erhalten.", "PAILA is still working — your draft is kept."))
             return
         }
@@ -3980,6 +4025,7 @@ class MainActivity : Activity() {
         }
         if (!isInternetReachable()) {
             val offlineMsg = PailaHumanFormatter.offlineSpeechPrompt(locale)
+            usage.count("blocked.offline")
             showWhisper(offlineMsg)
             PailaBridgeService.activeMediaProvider?.speak(offlineMsg, javaLocale())
             return
@@ -3995,6 +4041,7 @@ class MainActivity : Activity() {
         }
         try {
             startActivityForResult(speechIntent, REQUEST_SPEECH_RECOGNITION)
+            usage.count("talk.start")
         } catch (_: ActivityNotFoundException) {
             showWhisper(tr("Spracherkennung ist auf diesem Gerät nicht verfügbar.", "Voice recognition isn't available on this device."))
         } catch (_: Exception) {
@@ -4033,6 +4080,7 @@ class MainActivity : Activity() {
                 return
             }
             voiceUploadInFlight = true
+            if (!wasReply) usage.reached("talk.heard")
             refreshCurrentScreen()
             showWhisper(tr("Sende Sprachnachricht an PAILA…", "Sending voice message to PAILA…"))
             orderApiClient.uploadFileAsync("voice-input.wav", "audio/wav", wavBytes) { uploaded ->
@@ -4092,6 +4140,7 @@ class MainActivity : Activity() {
             return
         }
         if (isAnyOrderRunning()) {
+            usage.count("blocked.busy")
             showWhisper(tr("PAILA arbeitet noch an der laufenden Anfrage…", "PAILA is still processing the current request…"))
             return
         }
@@ -4116,6 +4165,8 @@ class MainActivity : Activity() {
         liveChatArchived = false
         liveChatSessionSeq++
         liveAssistantTurnOpen = false
+        liveUserHeard = false
+        usage.count("talk.start")
         // No whisper here: LIVE_CHAT shows its own status, and an E-Ink Face whisper never fades.
         showScreen(Screen.LIVE_CHAT)
         startDirectLiveSession(
@@ -4138,6 +4189,10 @@ class MainActivity : Activity() {
                 override fun onInputTranscript(delta: String) {
                     if (delta.isNotBlank()) {
                         android.util.Log.i("GeminiLive", "inputTranscript len=${delta.length}")
+                        if (!liveUserHeard) {
+                            liveUserHeard = true
+                            usage.reached("talk.heard")
+                        }
                         liveAssistantTurnOpen = false
                         resetLiveIdleTimer()
                         appendLiveTranscript("user", delta)
@@ -4190,6 +4245,7 @@ class MainActivity : Activity() {
                 }
             },
             onFallbackNeeded = {
+                usage.count("talk.fallback")
                 stopDirectLiveAudio()
                 if (!media.startInteractiveRecording()) {
                     showWhisper(tr("Mikrofon-Aufnahme konnte nicht gestartet werden.", "Couldn't start microphone recording."))

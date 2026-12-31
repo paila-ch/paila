@@ -35,6 +35,20 @@ The Brain stores `{profile, theme, pinnedActions, updatedAt}` in `<stateDir>/ui-
 - **Telegram (owner chat only):** `/mode standard | simple` and `/theme auto | paper | night | warm_day | amber_night`; without an argument they show the current value.
 - **Sync:** the app polls on the Face and in Settings and applies newer `updatedAt` values. Choices made in the app are posted back (and re-sent on the next poll if the Brain was unreachable), and the merged response is applied. While the Brain has no stored profile, the app seeds it with the phone's own choices.
 
+## Usage counts
+Counters per day show which parts of the UI do not work well. **Counts only:** never what was said, typed or shown, and no times of day. They stay in `<stateDir>/app-usage.json` (0600, 35 days).
+- **App** (`AppUsage.kt`, uploaded every 10 minutes with `POST /usage`; unknown names are rejected, see `brain/src/app-usage.mjs`):
+
+  | Counter | Meaning |
+  | --- | --- |
+  | `visit`, `visit.empty` | Touches with less than a minute between them; empty = no question, opened chat or decision |
+  | `tap`, `quirk.dead`, `dead.<screen>`, `quirk.disabled`, `quirk.repeat` | Taps, taps on nothing or on a disabled button, three quick taps on one spot |
+  | `talk.start`, `talk.heard`, `talk.fallback` | Voice attempts, attempts in which words were recognized, Live unavailable |
+  | `blocked.busy`, `blocked.offline`, `blocked.brain` | Question refused: PAILA still working, no internet, Brain unreachable |
+  | `pin.<n>`, `replay`, `hello`, `decide.*`, `order.stopped`, `screen.<name>`, `crash.app` | Use of the single functions |
+
+- **Brain:** `GET /usage` returns these and, computed from the stored orders, questions per source, errors, follow-ups, questions within 2 minutes of the last answer (`order.again`), and waiting time (`answer`, `answer.seconds`, `answer.slow` above 30 s). Saved Live conversations are counted apart (`order.live`).
+
 ## Newspaper reader
 PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir>/papers/`; `<stateDir>/reading-context.md` holds the digest given to Live voice as untrusted data.
 - **Requirement:** PDF text extraction needs `pdftotext` (Termux: `pkg install poppler`, Debian/Ubuntu: `apt-get install poppler-utils`). The bootstrap script does not install it.
@@ -69,6 +83,7 @@ PDF newspapers and the free 20 Minuten / Der Bund feeds are stored in `<stateDir
 - `bridge-core/.../ui/PailaHumanFormatter.kt` (pure JVM, unit-tested): approval prompts, activity labels, headlines (incl. `WORKING` / `OFFLINE`), mode/battery chip, E-Ink theme detection and `extractBotFatherToken`. Untrusted values (e.g. order titles in the `WORKING` headline) are flattened to one line, stripped of control/bidi-override characters and length-capped before display.
 - `bridge-core/.../ui/SimpleQrEncoder.kt` (pure JVM, unit-tested): byte-mode QR, ECC level M, versions 1–6 (≤ 106 UTF-8 bytes); `encode` returns `null` when the payload is empty or too long, and `QrView` then hides itself (the *Copy link* button stays available).
 - `bridge-core/.../ui/ActivityLog.kt`: thread-safe ring buffer (10 entries, newest first; repeats of the same tool and outcome are coalesced).
+- `usage-core/.../usage/` (pure JVM, unit-tested): `UsageLog` (counts per day), `TapUsage`, `VisitUsage`; `AppUsage.kt` in the app applies them.
 - `app/.../ui/PailaFaceView.kt`: builds the Standard and Simple Face from a `FaceSnapshot` plus `FaceCallbacks` supplied by `MainActivity`.
 - `app/.../ui/PailaTheme.kt`, `PailaHaloView.kt`, `PailaWidgets.kt`, `QrView.kt`: palettes and prefs, the halo emblem (ring = live, arc + orbit = working, dot = waiting for OK, bars = paused, dashed rings + dash = offline), shared cards/pills/chips, and the Canvas QR view (4-module quiet zone).
 - The clipboard is only read on wizard step 4, on resume and on window focus (Android 10+ hides the clipboard from unfocused apps); a token that was applied or ignored is not offered again.
