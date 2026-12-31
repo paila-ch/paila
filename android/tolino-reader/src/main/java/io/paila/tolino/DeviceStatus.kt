@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.provider.Settings
+import android.util.Log
 import io.paila.tolino.core.FrontLight
 import io.paila.tolino.ui.DeviceBar
 
@@ -52,6 +53,7 @@ class DeviceStatus(private val activity: Activity, private val bar: DeviceBar) {
         val value = FrontLight.valueFor(level)
         if (Settings.System.canWrite(activity)) {
             Settings.System.putInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS, value)
+            switchLightOn()
         } else {
             // Without the settings permission the light still changes while the reader is open.
             activity.window.attributes = activity.window.attributes.apply { screenBrightness = value / 255f }
@@ -59,9 +61,24 @@ class DeviceStatus(private val activity: Activity, private val bar: DeviceBar) {
         bar.setLight(level)
     }
 
+    /** The light button in the Tolino's own panel turns the light off regardless of the brightness; undo that. */
+    private fun switchLightOn() {
+        try {
+            Settings.System.putInt(activity.contentResolver, FRONT_LIGHT_MODE, 1)
+        } catch (e: IllegalArgumentException) {
+            // Stock Android rejects unknown system settings; the Tolino firmware only logs a warning.
+            Log.w("DeviceStatus", "Front light switch not available", e)
+        }
+    }
+
     private fun currentBrightness(): Int {
         val override = activity.window.attributes.screenBrightness
         if (override >= 0f) return Math.round(override * 255f)
         return Settings.System.getInt(activity.contentResolver, Settings.System.SCREEN_BRIGHTNESS, 0)
+    }
+
+    private companion object {
+        /** Tolino firmware setting: 0 = front light off, 1 = on. */
+        const val FRONT_LIGHT_MODE = "front_light_mode"
     }
 }

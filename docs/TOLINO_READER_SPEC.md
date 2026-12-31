@@ -387,7 +387,7 @@ General: white background, black text, 2 dp borders, targets at least 72 dp high
   - No edition yet: „Die Zeitung kommt bald."
 - **Top bar:** „A-" and „A+" sit at the same top-right position on Home, Overview and Reader; the size applies to all three.
 - **Page gestures (article and overview):** swipe up or left is next, swipe down or right is previous; a tap on the left 35 % goes back, elsewhere forward.
-- **Device bar (every screen):** light − / + with an 11-step level, Wi-Fi strength, battery percentage. The light uses the system brightness (0–100 on the Tolino); without the `WRITE_SETTINGS` grant it only lasts while the app is open.
+- **Device bar (every screen):** light − / + with an 11-step level, Wi-Fi strength, battery percentage. The light uses the system brightness (0–100 on the Tolino). Every step also turns the Tolino's own light switch on (`front_light_mode=1`), because the light button in its pull-down panel keeps the light off at any brightness. Without the `WRITE_SETTINGS` grant it only lasts while the app is open.
 - **Overview:** 2 to 5 headlines per page depending on the font size, each with its publication date and time (`dd.MM. · HH:mm`) above it when known, large arrow buttons, tap zones and a progress bar, back button „Zurück" (to the start page).
 - **Reader**
   - Top bar: arrow and „Zurück" on the left (to the overview). Footer: progress bar, below it large ← and → buttons with „Vorlesen" between them (hidden on the end page). At the very bottom a slim second bar shows the position in the whole paper.
