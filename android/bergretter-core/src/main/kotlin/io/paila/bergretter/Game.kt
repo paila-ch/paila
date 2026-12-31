@@ -1,0 +1,135 @@
+package io.paila.bergretter
+
+import kotlin.random.Random
+
+enum class Role(val label: String) { DOG("Barry"), GUIDE("Bergführer"), RADIO("Funker") }
+
+enum class Phase { TITLE, PASS, CLUE, MAP, FOUND, WON, LOST }
+
+sealed interface Action {
+    data class Start(val level: Level) : Action
+    data object Next : Action
+    data class Select(val field: Int) : Action
+    data object Dig : Action
+    data class Joker(val role: Role) : Action
+    data object ToTitle : Action
+    /** Handled by the app, not by the game. */
+    data object Leave : Action
+}
+
+/** Whole state of a game. Fields and jokers are bit sets. */
+data class Game(
+    val phase: Phase = Phase.TITLE,
+    val level: Level = Level.EASY,
+    val seed: Int = 0,
+    val round: Int = 0,
+    val role: Role = Role.DOG,
+    val storm: Int = 0,
+    val jokersUsed: Int = 0,
+    /** Fields dug without success. */
+    val dug: Int = 0,
+    /** Fields ruled out by the guide's binoculars. */
+    val ruledOut: Int = 0,
+    val selected: Int = -1
+) {
+    val puzzle: Puzzle by lazy { Puzzle.create(seed, level, round) }
+
+    fun isDug(field: Int): Boolean = dug shr field and 1 == 1
+    fun isRuledOut(field: Int): Boolean = ruledOut shr field and 1 == 1
+    fun isOpen(field: Int): Boolean = field != puzzle.camp && !isDug(field) && !isRuledOut(field)
+
+    fun canUse(joker: Role): Boolean = phase == Phase.MAP && jokersUsed shr joker.ordinal and 1 == 0 &&
+        // Barry can only drive a storm away once there is one.
+        (joker != Role.DOG || storm > 0)
+
+    /** Actions that do not fit the current phase change nothing, e.g. a second tap on slow E-Ink. */
+    fun reduce(action: Action, newSeed: () -> Int): Game = when (action) {
+        is Action.Start ->
+            if (phase == Phase.TITLE) Game(Phase.PASS, action.level, newSeed()) else this
+        Action.ToTitle -> Game()
+        Action.Next -> next()
+        is Action.Select ->
+            if (phase == Phase.MAP && action.field in 0 until Puzzle.FIELDS && isOpen(action.field)) {
+                copy(selected = action.field)
+            } else {
+                this
+            }
+        Action.Dig -> dig()
+        is Action.Joker -> if (canUse(action.role)) useJoker(action.role) else this
+        Action.Leave -> this
+    }
+
+    private fun next(): Game = when (phase) {
+        Phase.PASS -> copy(phase = Phase.CLUE)
+        Phase.CLUE ->
+            if (role == Role.RADIO) copy(phase = Phase.MAP) else copy(phase = Phase.PASS, role = Role.values()[role.ordinal + 1])
+        Phase.FOUND ->
+            if (round == ROUNDS - 1) {
+                copy(phase = Phase.WON)
+            } else {
+                copy(phase = Phase.PASS, round = round + 1, role = Role.DOG, dug = 0, ruledOut = 0, selected = -1)
+            }
+        Phase.WON, Phase.LOST -> Game()
+        Phase.TITLE, Phase.MAP -> this
+    }
+
+    private fun dig(): Game = when {
+        phase != Phase.MAP || selected < 0 -> this
+        selected == puzzle.target -> copy(phase = Phase.FOUND)
+        else -> copy(
+            phase = if (storm + 1 >= MAX_STORM) Phase.LOST else Phase.MAP,
+            storm = storm + 1,
+            dug = dug or (1 shl selected),
+            selected = -1
+        )
+    }
+
+    private fun useJoker(joker: Role): Game {
+        val used = copy(jokersUsed = jokersUsed or (1 shl joker.ordinal))
+        return when (joker) {
+            Role.DOG -> used.copy(storm = storm - 1)
+            Role.GUIDE -> {
+                val gone = (0 until Puzzle.FIELDS)
+                    .filter { isOpen(it) && it != puzzle.target }
+                    .shuffled(Random(seed + round))
+                    .take(BINOCULAR_FIELDS)
+                    .fold(0) { set, field -> set or (1 shl field) }
+                val keep = selected >= 0 && gone shr selected and 1 == 0
+                used.copy(ruledOut = ruledOut or gone, selected = if (keep) selected else -1)
+            }
+            Role.RADIO -> used.copy(phase = Phase.PASS, role = Role.DOG)
+        }
+    }
+
+    fun save(): String =
+        listOf(1, phase.ordinal, level.ordinal, seed, round, role.ordinal, storm, jokersUsed, dug, ruledOut, selected)
+            .joinToString(",")
+
+    companion object {
+        const val ROUNDS = 3
+        const val MAX_STORM = 5
+        const val BINOCULAR_FIELDS = 8
+
+        /** Anything unreadable starts at the title. */
+        fun load(text: String?): Game {
+            val v = text?.split(",")?.map { it.toIntOrNull() ?: return Game() } ?: return Game()
+            if (v.size != 11 || v[0] != 1) return Game()
+            val allFields = (1 shl Puzzle.FIELDS) - 1
+            if (v[4] !in 0 until ROUNDS || v[6] !in 0..MAX_STORM || v[7] !in 0..7 ||
+                v[8] !in 0..allFields || v[9] !in 0..allFields || v[10] !in -1 until Puzzle.FIELDS
+            ) return Game()
+            return Game(
+                phase = Phase.values().getOrNull(v[1]) ?: return Game(),
+                level = Level.values().getOrNull(v[2]) ?: return Game(),
+                seed = v[3],
+                round = v[4],
+                role = Role.values().getOrNull(v[5]) ?: return Game(),
+                storm = v[6],
+                jokersUsed = v[7],
+                dug = v[8],
+                ruledOut = v[9],
+                selected = v[10]
+            )
+        }
+    }
+}

@@ -121,4 +121,13 @@ class PoliciesTest {
         assertFalse(debounce.allow(1119L))
         assertTrue(debounce.allow(1120L))
     }
+
+    @Test
+    fun tapSequenceNeedsFiveQuickTaps() {
+        val quick = TapSequence()
+        assertEquals(listOf(false, false, false, false, true, false), (0L..5L).map { quick.tap(it * 400) })
+
+        val slow = TapSequence()
+        assertTrue((0L..9L).none { slow.tap(it * 1_000) })
+    }
 }

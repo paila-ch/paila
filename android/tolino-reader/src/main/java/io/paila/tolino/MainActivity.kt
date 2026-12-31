@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.View
@@ -38,6 +39,7 @@ import io.paila.tolino.core.ScreenKind
 import io.paila.tolino.core.ServerDiscoverer
 import io.paila.tolino.core.Slot
 import io.paila.tolino.core.SyncEngine
+import io.paila.tolino.core.TapSequence
 import io.paila.tolino.eink.EinkRefresher
 import io.paila.tolino.net.LanServerDiscovery
 import io.paila.tolino.net.UrlConnectionTransport
@@ -60,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var serverDiscoverer: ServerDiscoverer
     private lateinit var einkRefresher: EinkRefresher
     private val debounce = PageTurnDebounce(120L)
+    private val gameTaps = TapSequence()
     private val executor = Executors.newSingleThreadExecutor()
     // Audio downloads take longer than syncs and must not hold them up.
     private val audioExecutor = Executors.newSingleThreadExecutor()
@@ -160,6 +163,9 @@ class MainActivity : Activity() {
             onOpenCaregiver = {
                 markUserInput()
                 showScreen(ScreenKind.CAREGIVER)
+            },
+            onDateTap = {
+                if (gameTaps.tap(SystemClock.elapsedRealtime())) openGame()
             },
             onFontSmaller = {
                 markUserInput()
@@ -889,6 +895,16 @@ class MainActivity : Activity() {
         renderReader()
     }
 
+    /** Easter egg: five taps on the date. Waking up later leads back to the newspaper; the game keeps its state. */
+    private fun openGame() {
+        markUserInput()
+        try {
+            startActivity(Intent().setClassName(GAME_PACKAGE, "$GAME_PACKAGE.GameActivity"))
+        } catch (_: ActivityNotFoundException) {
+            // Not installed: stays a secret.
+        }
+    }
+
     private fun openStockTolinoApp() {
         // Opened on purpose, so waking up does not lead back to the newspaper.
         stockTolinoOpened = true
@@ -981,6 +997,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val STOCK_TOLINO_PACKAGE = "de.telekom.epub"
+        private const val GAME_PACKAGE = "io.paila.bergretter"
         private const val HANDOFF_POLL_INTERVAL_MS = 30_000L
         private val OFFLINE_RETRY_DELAYS_MS = longArrayOf(2_000L, 5_000L, 10_000L, 20_000L)
     }

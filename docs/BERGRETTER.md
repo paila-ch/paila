@@ -1,0 +1,27 @@
+# Bergretter
+
+Cooperative game for three children (about 5, 9 and 11) on the Tolino Vision 6. Its own app, `io.paila.bergretter`: offline, no permissions, black and white, no animation.
+
+**Start:** five quick taps (within 3 s) on the date on the PAILA Zeitung start page. Holding the date for 3 s still opens the caregiver screen. Back: «Zurück zur Zeitung».
+
+## Rules
+
+Three hikers are lost on a 5×5 map, one after the other. The Tolino goes around and each player alone sees one clue:
+
+| Role | Clue | Skill |
+|---|---|---|
+| Barry | Picture of the terrain the hiker stands on | Remembering, no reading |
+| Bergführer | Calculation; the result is the number of steps from the tent, never diagonal | Arithmetic |
+| Funker | Coded word: terrain directly beside the hiker | Reversed, shifted letters or Morse |
+
+Then they agree on a field and dig. Only all three clues together leave one field; any two leave at least two. The fifth wrong dig in a game brings the storm and ends it.
+
+Each role has one joker per game: Barry drives back one storm cloud, the Bergführer rules out 8 wrong fields, the Funker shows all clues again. «Leicht», «Mittel» and «Schwer» change the arithmetic and the code.
+
+## Code
+
+- `android/bergretter-core`: rules, puzzles and drawing against the small `Pen` interface; plain JVM, no Android.
+- `android/bergretter`: activity, view and `Canvas` pen.
+- See every screen without a device: `BERGRETTER_PREVIEW=<existing folder> ./gradlew :bergretter-core:test`.
+- A black page is shown briefly between pages, so that no E-Ink trace gives a clue away.
+- The game is saved after every tap. Waking the Tolino leads back to the newspaper; the five taps continue the game. The screen stays on for 10 minutes after the last tap.

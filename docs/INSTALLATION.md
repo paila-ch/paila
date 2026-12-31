@@ -74,4 +74,5 @@ PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
     -n io.paila.tolino/.ProvisionReceiver -a io.paila.tolino.PROVISION \
     --es base_url 'http://<PAILA_LAN_IP>:8782' --es token '<TOLINO_READER_TOKEN>'
   ```
+- Optional game **Bergretter** (`io.paila.bergretter`, offline, no permissions): install `bergretter-debug.apk` from the `latest` release (`adb -s <TOLINO> install -r bergretter-debug.apk`). Start it with five quick taps on the date on the start page. Without the app nothing happens. See `docs/BERGRETTER.md`.
 - Let the light buttons change the system brightness: `adb -s <TOLINO> shell appops set io.paila.tolino WRITE_SETTINGS allow`.

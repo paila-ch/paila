@@ -25,6 +25,7 @@ class HomeScreen(
     private val onResumeReading: () -> Unit,
     private val onOpenHandoff: (Handoff) -> Unit,
     private val onOpenCaregiver: () -> Unit,
+    private val onDateTap: () -> Unit,
     private val onFontSmaller: () -> Unit,
     private val onFontLarger: () -> Unit
 ) : LinearLayout(context) {
@@ -52,7 +53,7 @@ class HomeScreen(
         dateHeader = UiStyle.plainLabel(context, "", textSizeSp = 30f, bold = true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             minHeight = UiStyle.dp(context, UiStyle.MIN_TOUCH_DP)
-            onHold(onOpenCaregiver)
+            onHold(onTap = onDateTap, action = onOpenCaregiver)
         }
         val topBar = UiStyle.topBarWithFontButtons(
             context = context,
