@@ -904,6 +904,14 @@ export function createBrainRuntime(
     bmsRebootTz: String(process.env.PAILA_BMS_REBOOT_TZ || '').trim() || 'Europe/Zurich',
     fetchFn,
     isBusyFn: isOrderBusy,
+    language: proposalLang,
+    upgradeDetails: String(process.env.PAILA_TELEGRAM_UPGRADE_DETAILS || '').trim().toLowerCase() === 'true',
+    securityConfig: {
+      allowedPorts: [
+        ...(cfg.tolino?.enabled ? [cfg.tolino.port] : []),
+        ...String(process.env.PAILA_SECURITY_ALLOWED_PORTS || '').split(',').map(Number).filter((p) => p > 0),
+      ],
+    },
   });
 
   const preparedAnswers = new PreparedAnswers({

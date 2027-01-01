@@ -7,10 +7,13 @@ import { promisify } from 'node:util';
 import { registerToolGuard } from './tool-guard.mjs';
 import { PailaUpgradeManager } from './upgrade-manager.mjs';
 import { runHousekeeping } from './housekeeping.mjs';
+import { describeSecurityIssue, runDeviceSecurityCheck } from './security-check.mjs';
+import { formatDeviceSecurityMessage } from './upgrade-messages.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
 
 const DEFAULT_INTERVAL_MS = 30 * 60 * 1000;
+const SECURITY_REPEAT_MS = 24 * 60 * 60 * 1000; // an issue that comes and goes is reported once a day at most
 
 function readJsonSafe(filePath) {
   try {
@@ -69,6 +72,9 @@ export class PailaDevOpsService {
   #modeCfg;
   #housekeepingCfg;
   #onUpgradeApplied;
+  #language;
+  #securityConfig;
+  #securityStateFile;
 
   constructor({
     stateDir,
@@ -96,6 +102,9 @@ export class PailaDevOpsService {
     modeConfig = {},
     housekeepingConfig = {},
     onUpgradeApplied = null,
+    language = 'en',
+    upgradeDetails = false,
+    securityConfig = {},
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -103,6 +112,9 @@ export class PailaDevOpsService {
     this.#repoRoot = repoRoot || path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
     this.#mcpConfigPath = mcpConfigPath;
     this.#reportFile = path.join(stateDir, 'devops-report.json');
+    this.#securityStateFile = path.join(stateDir, 'security-state.json');
+    this.#language = language === 'de' ? 'de' : 'en';
+    this.#securityConfig = { ...securityConfig };
     this.#bmsRebootStateFile = path.join(stateDir, 'bms-reboot-state.json');
     const isNumOrNonEmptyStr = (v) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== '');
     const parsedDays = isNumOrNonEmptyStr(bmsRebootDays) ? Number(bmsRebootDays) : NaN;
@@ -143,6 +155,8 @@ export class PailaDevOpsService {
       telegramChannel: this.#telegramChannel,
       execFn: this.#execFn,
       isBusyFn: this.#isBusyFn,
+      language: this.#language,
+      notifyDetails: upgradeDetails,
     });
     this.#lastReport = readJsonSafe(this.#reportFile);
   }
@@ -285,6 +299,19 @@ export class PailaDevOpsService {
       if (google && !google.connected) recommendations.push('Connect PAILA Google account in Settings');
       if (telegram && !telegram.paired) recommendations.push('Pair Telegram bot in Settings');
 
+      // 5b. Local security check; file permissions are repaired, the rest is reported
+      const security = await runDeviceSecurityCheck({
+        pailaHome: this.#pailaHome,
+        stateDir: this.#stateDir,
+        repoRoot: this.#repoRoot,
+        execFn: this.#execFn,
+        ...this.#toolGuardPaths(),
+        ...this.#securityConfig,
+      });
+      actions.push(...security.fixed);
+      // Not a warning: an open issue must not keep a healthy upgrade unverified.
+      recommendations.push(...security.issues.map((i) => `Security: ${describeSecurityIssue(i)}`));
+
       // 6. Shadow-worktree verified upgrade with agy co-decision, rollback & boss Telegram info
       const software = await this.#upgradeManager.checkAndUpgrade({
         applyUpdates,
@@ -295,7 +322,10 @@ export class PailaDevOpsService {
           freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
           recentTimeoutCount: orderMetrics.recentTimeoutCount,
         },
+        deviceSecurity: security,
       });
+      // The message about an installed update already names the open issues.
+      await this.#reportSecurityIssues(security.issues, { alreadySent: Boolean(software.updated && software.bossNotified) });
       if (software.updated) {
         actions.push(`Upgraded PAILA (${software.channel}) ${software.previousCommit} -> ${software.currentCommit} (agy: ${software.decision}, risk: ${software.risk})`);
       } else if (software.rolledBack) {
@@ -372,6 +402,7 @@ export class PailaDevOpsService {
         orderMetrics,
         bytesFreed,
         housekeeping,
+        security,
         actions,
         warnings,
         recommendations,
@@ -430,12 +461,37 @@ export class PailaDevOpsService {
   // Phones that update themselves never rerun bootstrap.sh, so the hook is also registered here.
   #ensureToolGuard() {
     try {
-      return registerToolGuard({
-        hooksPath: path.join(path.dirname(this.#agyMcpConfigPath()), 'hooks.json'),
-        hookScript: path.join(this.#repoRoot, 'brain', 'src', 'tool-guard-hook.mjs'),
-      });
+      return registerToolGuard(this.#toolGuardPaths());
     } catch {
       return false;
+    }
+  }
+
+  #toolGuardPaths() {
+    return {
+      hooksPath: path.join(path.dirname(this.#agyMcpConfigPath()), 'hooks.json'),
+      hookScript: path.join(this.#repoRoot, 'brain', 'src', 'tool-guard-hook.mjs'),
+    };
+  }
+
+  /** Tell the owner once about each new issue, not again at every check. */
+  async #reportSecurityIssues(issues, { alreadySent = false } = {}) {
+    try {
+      const now = this.#nowFn();
+      const known = readJsonSafe(this.#securityStateFile)?.reported || {};
+      const current = new Set(issues.map((i) => i.id));
+      const reported = Object.fromEntries(Object.entries(known)
+        .filter(([id, at]) => current.has(id) || now - Number(at) < SECURITY_REPEAT_MS));
+      const fresh = issues.filter((i) => !(i.id in reported));
+      if (fresh.length && !alreadySent) {
+        const st = this.#telegramChannel?.getStatus?.();
+        if (!st?.paired || !st?.ownerChatId) return;
+        await this.#telegramChannel.sendMessage(st.ownerChatId, formatDeviceSecurityMessage(fresh, this.#language));
+      }
+      for (const { id } of fresh) reported[id] = now;
+      if (JSON.stringify(reported) !== JSON.stringify(known)) writeJsonAtomic(this.#securityStateFile, { reported });
+    } catch (err) {
+      console.error(`[paila-devops] security notice failed: ${err?.message || err}`);
     }
   }
 

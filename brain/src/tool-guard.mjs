@@ -363,6 +363,22 @@ const HOOK_NAME = 'paila-tool-guard';
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const shQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
 
+function guardEvents(hookScript, nodeBin) {
+  const command = `${shQuote(nodeBin)} ${shQuote(hookScript)}`;
+  return [{ matcher: '^(run_command|read_file)$', hooks: [{ type: 'command', command, timeout: 10 }] }];
+}
+
+/** Whether agy's hooks.json runs exactly our guard and nobody switched it off. */
+export function isToolGuardActive({ hooksPath, hookScript, nodeBin = process.execPath }) {
+  try {
+    const entry = JSON.parse(fs.readFileSync(hooksPath, 'utf8'))?.[HOOK_NAME];
+    return isObj(entry) && entry.enabled !== false
+      && JSON.stringify(entry.PreToolUse) === JSON.stringify(guardEvents(hookScript, nodeBin));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Add the guard to agy's global hooks.json. Other hooks stay, and so does
  * `enabled: false` on ours. Throws on a file it cannot parse: it may hold the
@@ -374,8 +390,7 @@ export function registerToolGuard({ hooksPath, hookScript, nodeBin = process.exe
   const raw = fs.existsSync(hooksPath) ? fs.readFileSync(hooksPath, 'utf8').trim() : '';
   const doc = raw ? JSON.parse(raw) : {};
   if (!isObj(doc)) throw new Error('hooks.json is not a JSON object');
-  const command = `${shQuote(nodeBin)} ${shQuote(hookScript)}`;
-  const events = [{ matcher: '^(run_command|read_file)$', hooks: [{ type: 'command', command, timeout: 10 }] }];
+  const events = guardEvents(hookScript, nodeBin);
   const current = isObj(doc[HOOK_NAME]) ? doc[HOOK_NAME] : {};
   if (JSON.stringify(current.PreToolUse) === JSON.stringify(events)) return false;
   doc[HOOK_NAME] = { ...current, PreToolUse: events };

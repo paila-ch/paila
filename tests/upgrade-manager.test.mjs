@@ -109,6 +109,7 @@ test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approv
         ok: true,
         text: JSON.stringify({
           decision: 'install',
+          security: 'ok',
           risk: 'low',
           reason: 'Clean version bump, all tests passed, battery healthy.',
           summary: 'Bumped brain VERSION from 1 to 2.',
@@ -142,8 +143,8 @@ test('PailaUpgradeManager stages in shadow worktree, runs tests, lets agy approv
   assert.equal(fs.existsSync(path.join(pailaHome, 'staging')), false, 'shadow worktree should be cleaned up');
   assert.match(seenPrompt, /battery=82%/);
   assert.equal(tg.sent.length, 1);
-  assert.match(tg.sent[0].text, /PAILA Upgraded/);
-  assert.match(tg.sent[0].text, /1 commit\(s\)/);
+  assert.equal(tg.sent[0].text, '✅ PAILA was updated.\nNew: Bumped brain VERSION from 1 to 2.\nSecurity check: OK');
+  assert.match(seenPrompt, /\+export const VERSION = 2;/, 'the reviewer must see the code, not only file names');
   assert.equal(mgr.getState().pendingVerification, true);
   assert.equal(mgr.getState().verifiedCommit, null, 'a new install must reset the prior verification');
   // The process that installed the upgrade still runs the old code: it must not self-verify.
@@ -193,7 +194,7 @@ test('PailaUpgradeManager rejects upgrade when shadow-worktree tests fail withou
   assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha, 'live repo must remain untouched');
   assert.equal(fs.existsSync(path.join(pailaHome, 'staging')), false);
   assert.equal(tg.sent.length, 1);
-  assert.match(tg.sent[0].text, /REJECTED/);
+  assert.match(tg.sent[0].text, /not installed because its tests failed/);
 });
 
 test('PailaUpgradeManager defers when agy defers and respects cooldown without spamming boss', async (t) => {
@@ -221,6 +222,7 @@ test('PailaUpgradeManager defers when agy defers and respects cooldown without s
           ok: true,
           text: JSON.stringify({
             decision: 'defer',
+            security: 'ok',
             risk: 'high',
             reason: 'Battery too low (12%, unplugged).',
             summary: 'Auth change deferred until charging.',
@@ -238,7 +240,7 @@ test('PailaUpgradeManager defers when agy defers and respects cooldown without s
   assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha);
   assert.equal(agyCalls, 1);
   assert.equal(tg.sent.length, 1);
-  assert.match(tg.sent[0].text, /DEFER/);
+  assert.match(tg.sent[0].text, /is waiting[^]*Reason: Battery too low/);
 
   // Second run within cooldown: cached, no extra agy call, no extra Telegram spam
   now += 60_000;
@@ -267,7 +269,7 @@ test('PailaUpgradeManager rolls back automatically if post-apply live smoke chec
     agyRunner: {
       runPrompt: async () => ({
         ok: true,
-        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Looks ok', summary: 'Entrypoint edit' }),
+        text: JSON.stringify({ decision: 'install', security: 'ok', risk: 'low', reason: 'Looks ok', summary: 'Entrypoint edit' }),
       }),
     },
     telegramChannel: tg,
@@ -279,7 +281,7 @@ test('PailaUpgradeManager rolls back automatically if post-apply live smoke chec
   assert.equal(res.decision, 'rolled_back');
   assert.equal(git(liveDir, ['rev-parse', '--short', 'HEAD']), initialSha, 'must roll back to previous commit');
   assert.equal(tg.sent.length, 1);
-  assert.match(tg.sent[0].text, /ROLLED BACK/);
+  assert.match(tg.sent[0].text, /was undone/);
 });
 
 test('PailaUpgradeManager release channel tracks latest v* tag', async (t) => {
@@ -307,7 +309,7 @@ test('PailaUpgradeManager release channel tracks latest v* tag', async (t) => {
     agyRunner: {
       runPrompt: async () => ({
         ok: true,
-        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Official v0.2.0 release', summary: 'v0.2.0' }),
+        text: JSON.stringify({ decision: 'install', security: 'ok', risk: 'low', reason: 'Official v0.2.0 release', summary: 'v0.2.0' }),
       }),
     },
     telegramChannel: tg,
@@ -376,7 +378,7 @@ test('PailaUpgradeManager stable channel works on shallow single-branch clone an
       checkAvailable: async () => ({ installed: true, loggedIn: true }),
       runPrompt: async () => ({
         ok: true,
-        text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Stable update ready', summary: 'V=2' }),
+        text: JSON.stringify({ decision: 'install', security: 'ok', risk: 'low', reason: 'Stable update ready', summary: 'V=2' }),
       }),
     },
   });
@@ -421,7 +423,7 @@ test('PailaUpgradeManager handles busy/available/force/unavailable-agy and prese
         agyPromptCalls++;
         return {
           ok: true,
-          text: JSON.stringify({ decision: 'install', risk: 'low', reason: 'Ready now', summary: 'v4' }),
+          text: JSON.stringify({ decision: 'install', security: 'ok', risk: 'low', reason: 'Ready now', summary: 'v4' }),
         };
       },
     },
