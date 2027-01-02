@@ -253,12 +253,8 @@ class PowerGuardActivity : Activity() {
 
         when (stage) {
             "unplugged" -> {
-                val remMin = ((remainingSec + 59) / 60).coerceAtLeast(1)
                 titleView.text = tr("Stromkabel getrennt", "Power cable unplugged")
-                whatHappensView.text = tr(
-                    "Ohne Strom schaltet das Tablet in ca. $remMin Min. (oder bei $shutdownCapPct% Akku) automatisch aus, um den Akku zu schonen.",
-                    "Without power, this tablet will shut down automatically in about $remMin min (or at $shutdownCapPct% battery) to protect the battery."
-                )
+                whatHappensView.text = formatUnpluggedWhatHappens(remainingSec, shutdownCapPct, isGerman())
                 whatUserCanDoView.text = tr(
                     "Was du tun kannst:\n" +
                         "• Stromkabel wieder einstecken → läuft dauerhaft weiter\n" +
@@ -348,6 +344,28 @@ class PowerGuardActivity : Activity() {
                 whatUserCanDoView.text = ""
                 primaryBtn.isEnabled = false
                 secondaryBtn.isEnabled = false
+            }
+        }
+    }
+
+    companion object {
+        internal fun formatUnpluggedWhatHappens(
+            remainingSec: Int,
+            shutdownCapPct: Int,
+            german: Boolean
+        ): String {
+            if (remainingSec > 0) {
+                val remMin = ((remainingSec + 59) / 60).coerceAtLeast(1)
+                return if (german) {
+                    "Ohne Strom schaltet das Tablet in ca. $remMin Min. (oder bei $shutdownCapPct% Akku) automatisch aus, um den Akku zu schonen."
+                } else {
+                    "Without power, this tablet will shut down automatically in about $remMin min (or at $shutdownCapPct% battery) to protect the battery."
+                }
+            }
+            return if (german) {
+                "Ohne Strom schaltet das Tablet bei $shutdownCapPct% Akku automatisch aus, um den Akku zu schonen."
+            } else {
+                "Without power, this tablet will shut down automatically at $shutdownCapPct% battery to protect the battery."
             }
         }
     }
