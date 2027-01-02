@@ -37,6 +37,17 @@ function writeJsonAtomic(filePath, data) {
   }
 }
 
+function buildAdbEnv(baseEnv = process.env) {
+  const env = {
+    PATH: baseEnv.PATH || '/data/data/com.termux/files/usr/bin:/usr/bin:/bin',
+    TMPDIR: baseEnv.TMPDIR || '/data/data/com.termux/files/usr/tmp',
+  };
+  for (const key of ['HOME', 'PREFIX', 'ANDROID_ROOT', 'ANDROID_DATA']) {
+    if (baseEnv[key]) env[key] = baseEnv[key];
+  }
+  return env;
+}
+
 /**
  * Autonomous on-device Self-DevOps & Self-Optimization Service for PAILA.
  * Keeps hardware, OS state, local ADB, disk/logs, MCP registration, git repo,
@@ -66,6 +77,7 @@ export class PailaDevOpsService {
   #bmsRebootDays;
   #bmsRebootHour;
   #bmsRebootTz;
+  #adbEnabled;
   #adbBinPath;
   #nowFn;
   #uptimeFn;
@@ -96,6 +108,7 @@ export class PailaDevOpsService {
     bmsRebootDays = 0,
     bmsRebootHour = 3,
     bmsRebootTz = 'Europe/Zurich',
+    adbEnabled = false,
     adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
     nowFn = () => Date.now(),
     uptimeFn = () => os.uptime(),
@@ -122,6 +135,7 @@ export class PailaDevOpsService {
     const parsedHour = isNumOrNonEmptyStr(bmsRebootHour) ? Number(bmsRebootHour) : NaN;
     this.#bmsRebootHour = Number.isInteger(parsedHour) && parsedHour >= 0 && parsedHour <= 23 ? parsedHour : 3;
     this.#bmsRebootTz = String(bmsRebootTz || '').trim() || 'Europe/Zurich';
+    this.#adbEnabled = Boolean(adbEnabled);
     this.#adbBinPath = String(adbBinPath || '/data/data/com.termux/files/usr/bin/adb');
     this.#nowFn = typeof nowFn === 'function' ? nowFn : () => Date.now();
     this.#uptimeFn = typeof uptimeFn === 'function' ? uptimeFn : () => os.uptime();
@@ -259,6 +273,7 @@ export class PailaDevOpsService {
         repoRoot: this.#repoRoot,
         nowFn: this.#nowFn,
         execFn: this.#execFn,
+        adbEnabled: this.#adbEnabled,
         adbBinPath: this.#adbBinPath,
         adbConnected: adb.connected5555,
         prune: pruneArtifacts,
@@ -508,12 +523,20 @@ export class PailaDevOpsService {
         }
       }
       if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return false;
-      if (doc.mcpServers?.['paila-phone']?.args?.[0] === stdioScript) return false;
+      const existing = doc.mcpServers?.['paila-phone'];
+      if (
+        existing
+        && typeof existing === 'object'
+        && existing.command === process.execPath
+        && existing.args?.[0] === stdioScript
+        && existing.env === undefined
+      ) {
+        return false;
+      }
       if (!doc.mcpServers || typeof doc.mcpServers !== 'object') doc.mcpServers = {};
       doc.mcpServers['paila-phone'] = {
         command: process.execPath,
         args: [stdioScript],
-        env: { PAILA_ENV_FILE: path.join(this.#pailaHome, 'paila.env') },
       };
       writeJsonAtomic(cfgPath, doc);
       return true;
@@ -539,6 +562,7 @@ export class PailaDevOpsService {
 
   #evaluateBmsReboot({ uptimeSec, adb }) {
     if (this.#bmsRebootDays <= 0) return { enabled: false, triggered: false, reason: 'disabled' };
+    if (!this.#adbEnabled) return { enabled: false, triggered: false, reason: 'adb_disabled' };
     const now = this.#nowFn();
     const minUptimeSec = this.#bmsRebootDays * 86_400;
     if (!Number.isFinite(uptimeSec) || uptimeSec < minUptimeSec) {
@@ -575,7 +599,7 @@ export class PailaDevOpsService {
     } catch {
       // best-effort notification
     }
-    const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
+    const env = buildAdbEnv(process.env);
     try {
       await this.#execFn(this.#adbBinPath, ['-s', '127.0.0.1:5555', 'reboot'], { env });
     } catch {
@@ -584,10 +608,13 @@ export class PailaDevOpsService {
   }
 
   async #checkLocalAdb() {
-    const res = { available: false, connected5555: false, reconnected: false };
+    if (!this.#adbEnabled) {
+      return { enabled: false, available: false, connected5555: false, reconnected: false, status: 'disabled' };
+    }
+    const res = { enabled: true, available: false, connected5555: false, reconnected: false };
     if (!fs.existsSync(this.#adbBinPath)) return res;
     res.available = true;
-    const env = { ...process.env, TMPDIR: process.env.TMPDIR || '/data/data/com.termux/files/usr/tmp' };
+    const env = buildAdbEnv(process.env);
     try {
       const list = await this.#execFn(this.#adbBinPath, ['devices'], { env });
       if (String(list.stdout || '').includes('127.0.0.1:5555\tdevice')) {

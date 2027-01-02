@@ -11,9 +11,22 @@ import { ARTICLE_ID_RE } from './tolino-edition-builder.mjs';
 import { countOrders, parseAppUsageUpload } from './app-usage.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
+const MAX_AGENT_MCP_BODY_BYTES = 256 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+function extractBearerToken(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.startsWith('Bearer ')) {
+    return '';
+  }
+  return headerValue.slice('Bearer '.length).trim();
+}
+
+function hasAttachments(rawAttachments) {
+  return Array.isArray(rawAttachments)
+    && rawAttachments.some((a) => a && typeof a.path === 'string' && a.path.trim());
+}
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -197,6 +210,8 @@ export class CompanionApiServer {
   #tolinoEditionServer;
   #tolinoUsageStore;
   #appUsageStore;
+  #agentSessionStore;
+  #agentGateway;
   #timezone;
   #isOrderBusy;
   #onExecuteOrder;
@@ -232,6 +247,8 @@ export class CompanionApiServer {
     tolinoEditionServer = null,
     tolinoUsageStore = null,
     appUsageStore = null,
+    agentSessionStore = null,
+    agentGateway = null,
     timezone = 'Europe/Zurich',
     isOrderBusy = null,
     onExecuteOrder = null,
@@ -269,6 +286,8 @@ export class CompanionApiServer {
     this.#tolinoEditionServer = tolinoEditionServer;
     this.#tolinoUsageStore = tolinoUsageStore;
     this.#appUsageStore = appUsageStore;
+    this.#agentSessionStore = agentSessionStore;
+    this.#agentGateway = agentGateway;
     this.#timezone = timezone;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
@@ -372,8 +391,12 @@ export class CompanionApiServer {
       return this.#writeUpgradeError(socket, 404, 'Not Found', { ok: false, error: 'Not found' });
     }
 
+    const authHeader = req.headers.authorization || '';
+    const bearer = extractBearerToken(authHeader);
+    if (bearer && (bearer.startsWith('pas_') || this.#agentSessionStore?.resolve?.(bearer))) {
+      return this.#writeUpgradeError(socket, 401, 'Unauthorized', { ok: false, error: 'Unauthorized' });
+    }
     if (this.#bridgeToken) {
-      const authHeader = req.headers.authorization || '';
       if (!constantTimeTokenMatch(authHeader, this.#bridgeToken)) {
         return this.#writeUpgradeError(socket, 401, 'Unauthorized', { ok: false, error: 'Unauthorized' });
       }
@@ -428,8 +451,32 @@ export class CompanionApiServer {
       }
     }
 
+    // Per-order agent MCP endpoint: strictly accepts only active order tokens (never bridgeToken or unauthenticated).
+    if (method === 'POST' && pathname === '/agent/mcp') {
+      const bearer = extractBearerToken(req.headers.authorization || '');
+      const session = bearer ? this.#agentSessionStore?.resolve?.(bearer) : null;
+      if (!session) {
+        return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+      }
+      if (!this.#agentGateway) {
+        return sendJson(res, 500, { ok: false, error: 'Agent gateway unavailable' });
+      }
+      const body = await readJsonBody(req, MAX_AGENT_MCP_BODY_BYTES);
+      const reply = await this.#agentGateway.handleRpc({ orderId: session.orderId, message: body });
+      if (reply === null) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      return sendJson(res, 200, reply);
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const bearer = extractBearerToken(authHeader);
+    if (bearer && (bearer.startsWith('pas_') || this.#agentSessionStore?.resolve?.(bearer))) {
+      return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+    }
     if (this.#bridgeToken) {
-      const authHeader = req.headers.authorization || '';
       if (!constantTimeTokenMatch(authHeader, this.#bridgeToken)) {
         return sendJson(res, 401, { ok: false, error: 'Unauthorized' });
       }
@@ -722,9 +769,15 @@ export class CompanionApiServer {
         return sendJson(res, 400, { ok: false, error: 'prompt is required' });
       }
       const source = body.source !== undefined ? body.source : 'app';
+      const attached = hasAttachments(body.attachments);
       let order;
       try {
-        order = this.#orderStore.createOrder({ prompt, source });
+        order = this.#orderStore.createOrder({
+          prompt,
+          source,
+          tainted: attached,
+          taintReasons: attached ? ['attachment'] : [],
+        });
       } catch (err) {
         return sendJson(res, 400, { ok: false, error: err.message });
       }
@@ -752,7 +805,10 @@ export class CompanionApiServer {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
       this.#orderStore.appendMessage(id, { role: 'user', text });
-      const updated = this.#orderStore.updateOrder(id, { status: 'running' });
+      const updated = this.#orderStore.updateOrder(id, {
+        status: 'running',
+        ...(hasAttachments(body.attachments) ? { taintReasons: ['attachment'] } : {}),
+      });
       this.#dispatchAsync(() => this.#onReplyOrder?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });
     }
@@ -776,7 +832,10 @@ export class CompanionApiServer {
       if (!text) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
-      const updated = this.#orderStore.editLastUserMessage(id, text);
+      let updated = this.#orderStore.editLastUserMessage(id, text);
+      if (hasAttachments(body.attachments)) {
+        updated = this.#orderStore.taintOrder(id, 'attachment');
+      }
       this.#dispatchAsync(() => (this.#onEditLastOrder || this.#onReplyOrder)?.(updated, text));
       return sendJson(res, 202, { ok: true, order: updated });
     }
@@ -928,80 +987,6 @@ export class CompanionApiServer {
         return sendJson(res, 200, { ok: true, llm });
       } catch (err) {
         return sendJson(res, 400, { ok: false, error: err?.message || 'Invalid LLM configuration' });
-      }
-    }
-
-    if (method === 'POST' && pathname === '/tools/google/gmail/send') {
-      if (!this.#googleAccount) {
-        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
-      }
-      const body = await readJsonBody(req);
-      const result = await this.#googleAccount.sendGmail({
-        to: body.to,
-        subject: body.subject,
-        body: body.body,
-        attachmentPaths: body.attachmentPaths,
-      });
-      return sendJson(res, result.ok ? 200 : (result.status || 400), result);
-    }
-
-    if (method === 'POST' && pathname === '/tools/google/api') {
-      if (!this.#googleAccount) {
-        return sendJson(res, 500, { ok: false, error: 'Google account manager not available' });
-      }
-      const body = await readJsonBody(req);
-      const result = await this.#googleAccount.callGoogleApi({
-        url: body.url,
-        method: body.method,
-        body: body.body,
-      });
-      return sendJson(res, result.ok ? 200 : (result.status || 400), result);
-    }
-
-    if (method === 'GET' && pathname === '/tools/telegram/helpers') {
-      if (!this.#telegramChannel) {
-        return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
-      }
-      const status = this.#telegramChannel.getStatus();
-      const helpers = Array.isArray(status.helpers)
-        ? status.helpers.map((h) => ({ name: h.name || '', chatId: String(h.chatId || '') }))
-        : [];
-      return sendJson(res, 200, { ok: true, configured: Boolean(status.configured), paired: Boolean(status.paired), helpers });
-    }
-
-    if (method === 'POST' && pathname === '/tools/telegram/send') {
-      if (!this.#telegramChannel) {
-        return sendJson(res, 500, { ok: false, error: 'Telegram channel not available' });
-      }
-      const body = await readJsonBody(req);
-      const status = this.#telegramChannel.getStatus();
-      if (!status.configured || !status.paired) {
-        return sendJson(res, 400, { ok: false, error: 'Telegram is not configured or paired' });
-      }
-      const target = resolveTelegramRecipient(status, body.recipient ?? body.helper ?? body.chatId ?? '');
-      if (!target.ok) {
-        return sendJson(res, target.status || 400, { ok: false, error: target.error });
-      }
-      if (body.photoPath || body.documentPath) {
-        if (!target.isOwner) {
-          return sendJson(res, 400, { ok: false, error: 'Media sending is only supported for the owner chat' });
-        }
-        const result = await this.#telegramChannel.sendMedia({
-          photoPath: body.photoPath,
-          documentPath: body.documentPath,
-          caption: body.caption || body.text || '',
-        });
-        return sendJson(res, result.ok ? 200 : 400, result);
-      }
-      const text = String(body.text || '').trim();
-      if (!text) {
-        return sendJson(res, 400, { ok: false, error: 'Provide text, photoPath, or documentPath' });
-      }
-      try {
-        await this.#telegramChannel.sendMessage(target.chatId, text);
-        return sendJson(res, 200, { ok: true, chatId: target.chatId, recipient: target.recipient });
-      } catch (err) {
-        return sendJson(res, 502, { ok: false, error: err?.message || 'Telegram send failed' });
       }
     }
 

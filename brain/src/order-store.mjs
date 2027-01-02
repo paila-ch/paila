@@ -14,6 +14,20 @@ const SYNTHETIC_FILE_PROMPTS = [
   'Bitte schau dir die angehängte(n) Datei(en) an.',
 ];
 const ATTACHED_FILES_RE = /(?:\r?\n)?\[Attached files:[^\]]*\]\s*$/;
+const MAX_TAINT_REASONS = 10;
+
+function normalizeTaintReasons(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    const clean = String(item ?? '').trim().slice(0, 120);
+    if (clean && !out.includes(clean)) {
+      out.push(clean);
+      if (out.length >= MAX_TAINT_REASONS) break;
+    }
+  }
+  return out;
+}
 
 function isSyntheticPrompt(text, candidates) {
   const norm = text.trim().toLowerCase();
@@ -92,7 +106,7 @@ export class OrderStore {
     return this;
   }
 
-  createOrder({ prompt, source = 'app' } = {}) {
+  createOrder({ prompt, source = 'app', tainted = false, taintReasons = [] } = {}) {
     this.load();
     const cleanPrompt = String(prompt ?? '').trim();
     if (!cleanPrompt) {
@@ -104,6 +118,8 @@ export class OrderStore {
     }
 
     const now = Date.now();
+    const normalizedReasons = normalizeTaintReasons(taintReasons);
+    const isTainted = Boolean(tainted) || normalizedReasons.length > 0;
     const order = {
       id: `ord_${crypto.randomBytes(6).toString('hex')}`,
       source: cleanSource,
@@ -115,6 +131,8 @@ export class OrderStore {
       messages: [{ role: 'user', text: cleanPrompt, ts: now }],
       pendingApprovalIds: [],
       conversationId: null,
+      tainted: isTainted,
+      taintReasons: normalizedReasons,
       createdAt: now,
       updatedAt: now,
     };
@@ -417,9 +435,39 @@ export class OrderStore {
     if (patch.untrusted === true) {
       order.untrusted = true;
     }
+    if (patch.tainted === false) {
+      throw new TypeError('Order taint cannot be cleared');
+    }
+    if (patch.tainted === true) {
+      order.tainted = true;
+    }
+    if (Array.isArray(patch.taintReasons) && patch.taintReasons.length > 0) {
+      order.tainted = true;
+      order.taintReasons = normalizeTaintReasons([...order.taintReasons, ...patch.taintReasons]);
+    }
 
     order.updatedAt = Number.isFinite(patch.updatedAt) ? patch.updatedAt : Date.now();
     this.#save();
+    return structuredClone(order);
+  }
+
+  taintOrder(id, reason = '') {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanReason = String(reason ?? '').trim().slice(0, 120);
+    let changed = false;
+    if (!order.tainted) {
+      order.tainted = true;
+      changed = true;
+    }
+    if (cleanReason && !order.taintReasons.includes(cleanReason) && order.taintReasons.length < MAX_TAINT_REASONS) {
+      order.taintReasons.push(cleanReason);
+      changed = true;
+    }
+    if (changed) {
+      order.updatedAt = Date.now();
+      this.#save();
+    }
     return structuredClone(order);
   }
 
@@ -462,6 +510,8 @@ export class OrderStore {
         ? [...new Set(raw.pendingApprovalIds.map((v) => String(v || '').trim()).filter(Boolean))]
         : [],
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
+      tainted: raw.tainted === true,
+      taintReasons: normalizeTaintReasons(raw.taintReasons),
       ...(untrusted ? { untrusted: true } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
       updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,

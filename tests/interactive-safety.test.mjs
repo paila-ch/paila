@@ -12,7 +12,6 @@ import { HttpAgentRunner } from '../brain/src/http-agent-runner.mjs';
 import { createBrainRuntime } from '../brain/src/index.mjs';
 import { loadConfig } from '../brain/src/config.mjs';
 import { CompanionApiServer } from '../brain/src/companion-api.mjs';
-import { forwardRpcMessage } from '../bridge-client/src/mcp-stdio.mjs';
 import {
   LiveVoiceProxy,
   HAND_OFF_TO_BRAIN_TOOL,
@@ -99,92 +98,6 @@ test('AgyRunner.runPrompt terminates child process on AbortSignal and returns ca
 test('AgyRunner formatToolStepLabel recognizes swarm and run_workflow tools', () => {
   assert.equal(formatToolStepLabel('swarm'), 'Coordinating agent team…');
   assert.equal(formatToolStepLabel('run_workflow'), 'Running workflow…');
-});
-
-test('mcp-stdio forwardRpcMessage propagates session taint after untrusted-data tool calls', async () => {
-  const sentBodies = [];
-  const fakeFetch = async (_url, opts) => {
-    const body = JSON.parse(opts.body);
-    sentBodies.push(body);
-    return {
-      ok: true,
-      status: 200,
-      text: async () => JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: '{}' }] } }),
-    };
-  };
-
-  const taintState = { tainted: false };
-  const opts = { bridgeUrl: 'http://127.0.0.1:8765', bridgeToken: 'tok', fetchFn: fakeFetch, taintState };
-
-  // 1. Before reading untrusted data, source is 'trusted'
-  await forwardRpcMessage({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'phone_device_status', arguments: {} } }, opts);
-  assert.equal(sentBodies[0].params._meta.source, 'trusted');
-  assert.equal(taintState.tainted, false);
-
-  // 2. Reading screen via phone_screen_capture taints the session
-  await forwardRpcMessage({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'phone_screen_capture', arguments: {} } }, opts);
-  assert.equal(taintState.tainted, true);
-
-  // 3. Subsequent UI action is forced to 'untrusted' even if caller tries to spoof 'trusted'
-  await forwardRpcMessage({
-    jsonrpc: '2.0',
-    id: 3,
-    method: 'tools/call',
-    params: { name: 'phone_ui_act', arguments: { action: 'tap' }, _meta: { source: 'trusted' } },
-  }, opts);
-  assert.equal(sentBodies[2].params._meta.source, 'untrusted');
-});
-
-test('mcp-stdio blocks paila_telegram_send to helpers once the session is tainted', async () => {
-  const sent = [];
-  const fetchFn = async (url, init) => {
-    sent.push({ url, body: JSON.parse(init.body) });
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  };
-  const send = (args, tainted, extra = {}) => forwardRpcMessage(
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'paila_telegram_send', arguments: args } },
-    { bridgeUrl: 'http://127.0.0.1:8765', bridgeToken: 'tok', fetchFn, taintState: { tainted }, ...extra }
-  );
-
-  assert.equal((await send({ recipient: 'Stephan', text: 'hi' }, false)).result.isError, false);
-  assert.deepEqual(sent.at(-1).body, { recipient: 'Stephan', text: 'hi' });
-  assert.equal(sent.length, 1);
-
-  for (const key of ['recipient', 'helper', 'chatId']) {
-    assert.equal((await send({ [key]: 'Stephan', text: 'hi' }, true)).result.isError, true);
-  }
-  assert.equal((await send({ recipient: 'Stephan', text: 'hi' }, false, { defaultSource: 'untrusted' })).result.isError, true);
-  assert.equal(sent.length, 1);
-
-  // The owner chat stays reachable from a tainted session
-  assert.equal((await send({ text: 'alert' }, true)).result.isError, false);
-  assert.equal((await send({ recipient: 'owner', text: 'alert' }, true)).result.isError, false);
-  assert.equal(sent.length, 3);
-});
-
-test('mcp-stdio taints the session for observe, content_query and batched reads only', async () => {
-  const fakeFetch = async (_url, opts) => ({
-    ok: true,
-    status: 200,
-    text: async () => JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(opts.body).id, result: { content: [] } }),
-  });
-  const taintAfter = async (name, args = {}) => {
-    const taintState = { tainted: false };
-    await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
-      { bridgeUrl: 'http://127.0.0.1:8765', bridgeToken: 'tok', fetchFn: fakeFetch, taintState }
-    );
-    return taintState.tainted;
-  };
-  assert.equal(await taintAfter('phone_observe', { ui: true }), true);
-  assert.equal(await taintAfter('phone_content_query', { uri: 'content://sms' }), true);
-  assert.equal(await taintAfter('phone_network_info'), true);
-  assert.equal(await taintAfter('phone_ble_scan'), true);
-  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }, { tool: ' phone.ui_dump ' }] }), true);
-  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }, { tool: 'phone.ble_scan' }] }), true);
-  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.network_info' }] }), true);
-  assert.equal(await taintAfter('phone_batch', { calls: [{ tool: 'phone.vibrate' }] }), false);
-  assert.equal(await taintAfter('phone_batch', { calls: 'bad' }), false);
 });
 
 test('live-voice-proxy exports view-only video frame builder and explicit task control tools', () => {

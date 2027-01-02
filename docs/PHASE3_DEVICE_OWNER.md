@@ -35,6 +35,8 @@ PAILA_WIFI_PW='...' node provisioning/src/qr-generator.mjs \
 
 `--redact` masks the Wi-Fi password on stdout, so that output can't be encoded as a scannable QR. Drop `--redact` (or pass `--include-secrets-in-html`) only on a trusted machine when you need the real payload. The HTML sheet is written with mode `0600`.
 
+Releases publish a signed non-debuggable release build (`paila-bridge.apk`) alongside a byte-identical `app-debug.apk` asset so existing QR URLs stay valid.
+
 For development testing on a clean dedicated phone or tablet (Android 8.0+ / API 26+, e.g. Samsung Galaxy Tab S3 on Android 9; note Tab S2 stock Android 7.0 lacks Termux Node 22 support unless flashed with LineageOS 18.1+) without factory-resetting:
 ```bash
 adb shell dpm set-device-owner io.paila.bridge/io.paila.bridge.admin.PailaDeviceAdminReceiver

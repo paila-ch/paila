@@ -264,6 +264,19 @@ class PolicyGateTest {
     }
 
     @Test
+    fun fullRecipientsArePreservedInApprovalSummary() {
+        val gate = PolicyGate()
+        val longRecipients = "very.long.recipient.one@subdomain.example.com, very.long.recipient.two@subdomain.example.com"
+        val req = (gate.requestExternal(
+            "paila.gmail_send",
+            JSONObject().put("to", longRecipients).put("subject", "Sub").put("body", "x".repeat(300)),
+            "untrusted"
+        ) as PolicyDecision.RequireApproval).request
+        val summaryObj = JSONObject(req.argsSummary)
+        assertEquals(longRecipients, summaryObj.getString("to"))
+    }
+
+    @Test
     fun canonicalJsonIsOrderIndependent() {
         val a = JSONObject().put("b", 2).put("a", JSONObject().put("y", true).put("x", "hi"))
         val b = JSONObject().put("a", JSONObject().put("x", "hi").put("y", true)).put("b", 2)

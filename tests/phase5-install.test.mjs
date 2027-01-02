@@ -17,7 +17,7 @@ import { LanSetupServer, detectLanIpv4 } from '../brain/src/lan-setup-server.mjs
 import { loadConfig } from '../brain/src/config.mjs';
 import { createBrainRuntime, shouldLogTick } from '../brain/src/index.mjs';
 import {
-  resolveBridgeConfig,
+  resolveAgentConfig,
   forwardRpcMessage,
   startStdioProxy,
 } from '../bridge-client/src/mcp-stdio.mjs';
@@ -302,8 +302,9 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.equal(mcpRaw.includes('tok-abc-123'), false);
     const mcpDoc = JSON.parse(mcpRaw);
     assert.deepEqual(mcpDoc.mcpServers.existing, { command: 'echo', args: ['hi'] });
-    assert.equal(mcpDoc.mcpServers['paila-phone'].env.PAILA_ENV_FILE, envFile);
+    assert.equal(mcpDoc.mcpServers['paila-phone'].env, undefined);
     assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('bridge-client/src/mcp-stdio.mjs'));
+    assert.doesNotMatch(envContent, /PAILA_ADB_ENABLED='1'/);
 
     const hooksDoc = JSON.parse(fs.readFileSync(path.join(path.dirname(mcpConfigPath), 'hooks.json'), 'utf8'));
     assert.match(hooksDoc['paila-tool-guard'].PreToolUse[0].hooks[0].command, /tool-guard-hook\.mjs'$/);
@@ -327,16 +328,28 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     assert.match(fs.readFileSync(envFile, 'utf8'), /PAILA_BRIDGE_TOKEN='tok-abc-123'/);
   });
 
-  it('mcp-stdio.mjs loads paila.env, forwards JSON-RPC to /mcp with Bearer auth, and ignores notifications', async () => {
-    const envFile = path.join(tmpDir, 'mcp-stdio.env');
-    fs.writeFileSync(
-      envFile,
-      "PAILA_BRIDGE_URL='http://127.0.0.1:8765'\nPAILA_BRIDGE_TOKEN='bridge-tok-xyz'\n",
-      'utf8'
+  it('mcp-stdio.mjs is a dumb loopback pipe to PAILA_AGENT_URL and fails closed without PAILA_AGENT_TOKEN', async () => {
+    assert.throws(
+      () => resolveAgentConfig({ env: { PAILA_AGENT_URL: 'http://192.168.1.10:8780/agent/mcp' } }),
+      /loopback/i
     );
-    const cfg = resolveBridgeConfig({ env: { PAILA_ENV_FILE: envFile } });
-    assert.equal(cfg.bridgeUrl, 'http://127.0.0.1:8765');
-    assert.equal(cfg.bridgeToken, 'bridge-tok-xyz');
+    const cfg = resolveAgentConfig({
+      env: { PAILA_AGENT_URL: 'http://127.0.0.1:8780/agent/mcp', PAILA_AGENT_TOKEN: 'pas_tok_xyz' },
+    });
+    assert.equal(cfg.agentUrl, 'http://127.0.0.1:8780/agent/mcp');
+    assert.equal(cfg.agentToken, 'pas_tok_xyz');
+
+    // Without token: initialize/ping work, tools/list is empty, tools/call returns "No active PAILA order"
+    const noTokList = await forwardRpcMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { agentUrl: cfg.agentUrl });
+    assert.deepEqual(noTokList.result.tools, []);
+    const noTokCall = await forwardRpcMessage(
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'phone_device_status', arguments: {} } },
+      { agentUrl: cfg.agentUrl }
+    );
+    assert.equal(noTokCall.result.isError, true);
+    assert.match(noTokCall.result.content[0].text, /No active PAILA order/);
+    const noTokInit = await forwardRpcMessage({ jsonrpc: '2.0', id: 3, method: 'initialize' }, { agentUrl: cfg.agentUrl });
+    assert.ok(noTokInit.result.protocolVersion);
 
     const seen = [];
     const fakeFetch = async (url, init) => {
@@ -350,7 +363,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
             return JSON.stringify({
               jsonrpc: '2.0',
               id: req.id,
-              result: { tools: [{ name: 'phone.device_status', description: 'Status' }] },
+              result: { tools: [{ name: 'phone_device_status', description: 'Status' }] },
             });
           },
         };
@@ -375,7 +388,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     );
     assert.equal(notifReply, null);
 
-    // Stdio stream round-trip: dots sanitized on tools/list, restored on tools/call
+    // Stdio stream round-trip
     const input = new PassThrough();
     const output = new PassThrough();
     const chunks = [];
@@ -384,7 +397,7 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     const proxy = startStdioProxy({
       input,
       output,
-      env: { PAILA_ENV_FILE: envFile },
+      env: { PAILA_AGENT_URL: 'http://127.0.0.1:8780/agent/mcp', PAILA_AGENT_TOKEN: 'pas_tok_xyz' },
       fetchFn: fakeFetch,
     });
     input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
@@ -398,9 +411,9 @@ describe('Phase 5: Simplified Installation, HttpAgentRunner, Telegram Deep-Link 
     const listLine = lines.find((l) => l.id === 1);
     const callLine = lines.find((l) => l.id === 2);
     assert.equal(listLine.result.tools[0].name, 'phone_device_status');
-    assert.equal(callLine.result.calledTool, 'phone.device_status');
-    assert.equal(seen[0].url, 'http://127.0.0.1:8765/mcp');
-    assert.equal(seen[0].headers.Authorization, 'Bearer bridge-tok-xyz');
+    assert.equal(callLine.result.calledTool, 'phone_device_status');
+    assert.equal(seen[0].url, 'http://127.0.0.1:8780/agent/mcp');
+    assert.equal(seen[0].headers.Authorization, 'Bearer pas_tok_xyz');
   });
 
   it('createBrainRuntime auto-falls back to HttpAgentRunner for orders when agy is unavailable', async () => {

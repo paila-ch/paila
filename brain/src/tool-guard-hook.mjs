@@ -3,7 +3,7 @@
 // ~/.gemini/config/hooks.json by bootstrap.sh and the DevOps check.
 //
 // ~/.paila/state/tool-guard.json {"mode": "log" | "block" | "off"}; without the
-// file it only logs. Hits go to tool-guard.jsonl there: rule, program and file
+// file it blocks. Hits go to tool-guard.jsonl there: rule, program and file
 // name, never the command itself. Any failure lets the call through.
 //
 //   node brain/src/tool-guard-hook.mjs --report
@@ -24,9 +24,9 @@ const VALID_MODES = new Set(['log', 'block', 'off']);
 function readMode() {
   try {
     const mode = JSON.parse(fs.readFileSync(path.join(stateDir, 'tool-guard.json'), 'utf8'))?.mode;
-    return VALID_MODES.has(mode) ? mode : 'log';
+    return VALID_MODES.has(mode) ? mode : 'block';
   } catch {
-    return 'log';
+    return 'block';
   }
 }
 

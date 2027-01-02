@@ -14,7 +14,7 @@ GEMINI_KEY=""
 RUNNER_BACKEND=""
 SETUP_BOOT=1
 SETUP_MCP=1
-SETUP_ADB=1
+SETUP_ADB=0
 START_DAEMON=0
 DRY_RUN=0
 
@@ -27,7 +27,8 @@ Usage: bootstrap.sh [options]
   --runner <auto|agy|http> Set PAILA_RUNNER backend (default: auto)
   --no-boot               Skip Termux:Boot auto-start script creation
   --no-mcp                Skip registering paila-phone in ~/.gemini/config/mcp_config.json
-  --no-adb                Skip installing Termux android-tools (adb) & paila-adb helper
+  --adb                   Install Termux android-tools (adb), paila-adb helper, and set PAILA_ADB_ENABLED=1
+  --no-adb                Keep ADB disabled (default; kept for compatibility)
   --start                 Start PAILA Brain daemon in background after setup
   --dry-run               Print actions without modifying the system
   -h, --help              Show this help
@@ -74,6 +75,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --no-mcp)
       SETUP_MCP=0
+      shift
+      ;;
+    --adb)
+      SETUP_ADB=1
       shift
       ;;
     --no-adb)
@@ -256,6 +261,9 @@ EOF
   upsert_env_key "$ENV_FILE" "PAILA_TELEGRAM_BOT_TOKEN" "$TELEGRAM_TOKEN"
   upsert_env_key "$ENV_FILE" "PAILA_GEMINI_API_KEY" "$GEMINI_KEY"
   upsert_env_key "$ENV_FILE" "PAILA_RUNNER" "$RUNNER_BACKEND"
+  if [ "$SETUP_ADB" -eq 1 ]; then
+    upsert_env_key "$ENV_FILE" "PAILA_ADB_ENABLED" "1"
+  fi
 }
 
 configure_termux_boot() {
@@ -290,10 +298,10 @@ configure_agy_mcp() {
     echo "[dry-run] merge paila-phone -> $mcp_config ($node_bin $stdio_script)"
     return 0
   fi
-  "$node_bin" - "$mcp_config" "$node_bin" "$stdio_script" "$ENV_FILE" <<'NODE'
+  "$node_bin" - "$mcp_config" "$node_bin" "$stdio_script" <<'NODE'
 const fs = require('node:fs');
 const path = require('node:path');
-const [cfgPath, nodeBin, stdioScript, envFile] = process.argv.slice(2);
+const [cfgPath, nodeBin, stdioScript] = process.argv.slice(2);
 fs.mkdirSync(path.dirname(cfgPath), { recursive: true, mode: 0o700 });
 const isObj = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 // Never clobber an existing config we cannot parse: it holds the user's other MCP servers.
@@ -326,9 +334,6 @@ if (doc.mcpServers === undefined || doc.mcpServers === null) {
 doc.mcpServers['paila-phone'] = {
   command: nodeBin,
   args: [stdioScript],
-  env: {
-    PAILA_ENV_FILE: envFile,
-  },
 };
 const tmp = `${cfgPath}.tmp.${process.pid}`;
 fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });

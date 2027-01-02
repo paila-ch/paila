@@ -25,6 +25,7 @@ import android.provider.AlarmClock
 import android.provider.MediaStore
 import android.provider.Settings
 import io.paila.bridge.admin.DeviceOwnerController
+import io.paila.bridge.policy.SecretFilter
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.Inet4Address
@@ -108,7 +109,7 @@ class DeviceInterfaceProvider(private val context: Context) {
             .put("timeoutUpdated", timeoutUpdated)
     }
 
-    fun clipboard(action: String = "get", text: String = ""): JSONObject {
+    fun clipboard(action: String = "get", text: String = "", secrets: Collection<String> = emptyList()): JSONObject {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return JSONObject().put("ok", false).put("error", "ClipboardManager unavailable")
         return if (action.equals("set", ignoreCase = true)) {
@@ -120,6 +121,11 @@ class DeviceInterfaceProvider(private val context: Context) {
                 clip.getItemAt(0).coerceToText(context)?.toString() ?: ""
             } else {
                 ""
+            }
+            if (SecretFilter.containsSecret(content, secrets)) {
+                return JSONObject()
+                    .put("ok", false)
+                    .put("error", "clipboard holds a PAILA credential")
             }
             JSONObject().put("ok", true).put("action", "get").put("text", content)
         }

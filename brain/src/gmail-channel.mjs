@@ -284,6 +284,7 @@ export class GmailChannel {
   #memory;
   #onOrder;
   #onBounce;
+  #isPausedFn;
   #pollIntervalMs;
   #enabled;
   #seedExistingOnFirstRun;
@@ -301,6 +302,7 @@ export class GmailChannel {
     memory = null,
     onOrder = null,
     onBounce = null,
+    isPausedFn = null,
     enabled = true,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     allowedSenders = [],
@@ -313,6 +315,7 @@ export class GmailChannel {
     this.#memory = memory;
     this.#onOrder = typeof onOrder === 'function' ? onOrder : null;
     this.#onBounce = typeof onBounce === 'function' ? onBounce : null;
+    this.#isPausedFn = typeof isPausedFn === 'function' ? isPausedFn : null;
     this.#enabled = Boolean(enabled);
     const parsedInterval = Number(pollIntervalMs);
     this.#pollIntervalMs = Number.isFinite(parsedInterval) && parsedInterval >= MIN_POLL_INTERVAL_MS
@@ -519,8 +522,17 @@ export class GmailChannel {
 
     await this.#markReadInGmail(messageId);
 
+    let paused = false;
+    if (this.#isPausedFn) {
+      try {
+        paused = Boolean(await this.#isPausedFn());
+      } catch {
+        paused = true;
+      }
+    }
     const replyText = String(orderResult?.summary || orderResult?.text || '').trim();
-    if (replyText && typeof this.#googleAccount.sendGmail === 'function') {
+    const shouldReply = Boolean(replyText && !paused && typeof this.#googleAccount.sendGmail === 'function');
+    if (shouldReply) {
       await this.#googleAccount.sendGmail({
         to: senderEmail,
         subject: formatReplySubject(subject),
@@ -533,7 +545,8 @@ export class GmailChannel {
       action: 'dispatched',
       from: senderEmail,
       orderId: orderResult?.id || null,
-      replied: Boolean(replyText),
+      replied: shouldReply,
+      ...(paused ? { replySkippedPaused: true } : {}),
     };
   }
 

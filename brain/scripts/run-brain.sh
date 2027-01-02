@@ -57,19 +57,21 @@ if [ "$is_daemon" -eq 0 ]; then
   exec node "$REPO_ROOT/brain/src/index.mjs" "$@"
 fi
 
-# On Termux (Android), best-effort ensure local loopback ADB stays pinned to TCP 5555 on every daemon start.
-if [ -d "/data/data/com.termux/files/usr" ] && command -v adb >/dev/null 2>&1; then
-  export TMPDIR="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
-  (
-    adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
-    if ! adb devices 2>/dev/null | grep -q "127.0.0.1:5555	device$"; then
-      if adb devices 2>/dev/null | grep -q "	device$"; then
-        adb tcpip 5555 >/dev/null 2>&1 || true
-        sleep 1
-        adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+# On Termux (Android), only enable local loopback ADB on TCP 5555 when opted in via PAILA_ADB_ENABLED=1.
+if [ "${PAILA_ADB_ENABLED:-0}" = "1" ] || [ "${PAILA_ADB_ENABLED:-}" = "true" ]; then
+  if [ -d "/data/data/com.termux/files/usr" ] && command -v adb >/dev/null 2>&1; then
+    export TMPDIR="${TMPDIR:-/data/data/com.termux/files/usr/tmp}"
+    (
+      adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+      if ! adb devices 2>/dev/null | grep -q "127.0.0.1:5555	device$"; then
+        if adb devices 2>/dev/null | grep -q "	device$"; then
+          adb tcpip 5555 >/dev/null 2>&1 || true
+          sleep 1
+          adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+        fi
       fi
-    fi
-  ) </dev/null >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 &
+  fi
 fi
 
 child_pid=""

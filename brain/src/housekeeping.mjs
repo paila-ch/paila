@@ -501,6 +501,17 @@ export function readDiskUsage(targetPath) {
   }
 }
 
+function buildAdbEnv(baseEnv = process.env) {
+  const env = {
+    PATH: baseEnv.PATH || '/data/data/com.termux/files/usr/bin:/usr/bin:/bin',
+    TMPDIR: baseEnv.TMPDIR || TERMUX_TMP_DIR,
+  };
+  for (const key of ['HOME', 'PREFIX', 'ANDROID_ROOT', 'ANDROID_DATA']) {
+    if (baseEnv[key]) env[key] = baseEnv[key];
+  }
+  return env;
+}
+
 /**
  * Runs Android-level housekeeping via local loopback ADB (127.0.0.1:5555):
  *  - Tier 2: strict-allowlist scratch cleanup (/data/local/tmp/*.apk|jpg|png|xml, /sdcard/ui.xml|window_dump.xml)
@@ -509,6 +520,7 @@ export function readDiskUsage(targetPath) {
  */
 export async function runAndroidHousekeeping({
   adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
+  adbEnabled = true,
   adbConnected = false,
   execFn = null,
   runTier2 = false,
@@ -517,13 +529,14 @@ export async function runAndroidHousekeeping({
 } = {}) {
   const result = {
     ran: false,
+    ...(adbEnabled ? {} : { status: 'disabled' }),
     scratchCleaned: 0,
     dozeHealed: [],
     cacheTrimmed: false,
   };
-  if (!adbConnected || !execFn || (!runTier2 && !runTier3)) return result;
+  if (!adbEnabled || !adbConnected || !execFn || (!runTier2 && !runTier3)) return result;
 
-  const env = { ...process.env, TMPDIR: process.env.TMPDIR || TERMUX_TMP_DIR };
+  const env = buildAdbEnv(process.env);
   const adbShell = (cmd) => execFn(adbBinPath, ['-s', '127.0.0.1:5555', 'shell', cmd], { env });
   result.ran = true;
 
@@ -602,6 +615,7 @@ export async function runHousekeeping({
   nowFn = () => Date.now(),
   diskUsageFn = readDiskUsage,
   execFn = null,
+  adbEnabled = false,
   adbBinPath = '/data/data/com.termux/files/usr/bin/adb',
   adbConnected = false,
   prune = true,
@@ -632,7 +646,13 @@ export async function runHousekeeping({
 
   let tier2Ran = false;
   let tier3Ran = false;
-  let android = { ran: false, scratchCleaned: 0, dozeHealed: [], cacheTrimmed: false };
+  let android = {
+    ran: false,
+    ...(adbEnabled ? {} : { status: 'disabled' }),
+    scratchCleaned: 0,
+    dozeHealed: [],
+    cacheTrimmed: false,
+  };
 
   if (prune) {
     // Resolve optional external paths conservatively so tests and secondary instances never touch host dirs:
@@ -702,6 +722,7 @@ export async function runHousekeeping({
     if (tier2Ran || tier3Ran) {
       android = await runAndroidHousekeeping({
         adbBinPath,
+        adbEnabled,
         adbConnected,
         execFn,
         runTier2: tier2Ran,

@@ -82,6 +82,9 @@ export const DEFAULT_CONFIG = Object.freeze({
     skipPermissions: process.platform === 'android',
     timeoutMs: 120_000,
   }),
+  adb: Object.freeze({
+    enabled: false,
+  }),
   tolino: Object.freeze({
     enabled: false,
     host: '0.0.0.0',
@@ -532,6 +535,16 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         DEFAULT_CONFIG.agy.timeoutMs,
         { min: 1_000, max: 600_000 }
       ),
+    },
+    adb: {
+      enabled: (() => {
+        const raw = env.PAILA_ADB_ENABLED ?? fileCfg.adb?.enabled;
+        if (raw === undefined || raw === null || String(raw).trim() === '') {
+          return DEFAULT_CONFIG.adb.enabled;
+        }
+        const norm = String(raw).trim().toLowerCase();
+        return norm === 'true' || norm === '1';
+      })(),
     },
   };
 

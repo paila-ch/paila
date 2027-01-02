@@ -59,7 +59,7 @@ export class ApprovalCoordinator {
     this.#nowFn = nowFn;
   }
 
-  track({ approval, orderId = null, execute = null, onApprovalExecuted = null } = {}) {
+  track({ approval, orderId = null, execute = null, onApprovalExecuted = null, onCleanup = null } = {}) {
     if (!approval || !approval.id) {
       throw new TypeError('approval with id is required');
     }
@@ -77,6 +77,7 @@ export class ApprovalCoordinator {
       orderId: orderId ? String(orderId) : null,
       execute: typeof execute === 'function' ? execute : null,
       onApprovalExecuted: typeof onApprovalExecuted === 'function' ? onApprovalExecuted : null,
+      onCleanup: typeof onCleanup === 'function' ? onCleanup : null,
       lastKnownStatus: String(approval.status || 'pending').toLowerCase(),
       claimed: false,
       completing: false,
@@ -186,6 +187,7 @@ export class ApprovalCoordinator {
       this.#tracked.delete(entry.id);
       cancelled.push(entry.id);
       await this.#bridgeClient.cancelApproval(entry.id).catch(() => {});
+      try { entry.onCleanup?.(); } catch { /* ignore */ }
       if (this.#orderStore) {
         try {
           this.#orderStore.resolvePendingApproval(targetId, entry.id, { nextStatus: 'cancelled' });
@@ -299,6 +301,7 @@ export class ApprovalCoordinator {
     if (this.#tracked.size === 0) {
       this.#stopTimer();
     }
+    try { entry.onCleanup?.(); } catch { /* ignore */ }
 
     const ok = finalStatus === 'executed';
     const stepLabelMap = {

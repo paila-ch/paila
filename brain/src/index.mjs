@@ -12,6 +12,8 @@ import { EdgeVoicePipeline, detectWakeWord } from './edge-voice.mjs';
 import { SipVoiceCoordinator } from './sip-voice.mjs';
 import { ApprovalRelay } from './approval-relay.mjs';
 import { ApprovalCoordinator } from './approval-coordinator.mjs';
+import { AgentSessionStore } from './agent-session.mjs';
+import { AgentGateway, readPaused } from './agent-gateway.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
 import { OrderStore, isSyntheticVoicePromptText } from './order-store.mjs';
 import { ProposalStore, MAX_PENDING_PER_HELPER } from './proposal-store.mjs';
@@ -55,6 +57,36 @@ Usage:
 
 const TICK_LOG_KEEPALIVE_MS = 30 * 60 * 1000;
 const SUPPORT_HUB_TIMEOUT_MS = 75_000;
+
+const AGY_TAINT_TOOLS = new Set([
+  'search_web',
+  'google_web_search',
+  'read_url_content',
+  'read_browser_page',
+  'open_browser_url',
+  'web_fetch',
+  'run_command',
+  'invoke_subagent',
+  'swarm',
+  'run_workflow',
+]);
+
+function isUntrustedAgyReadPath(rawPath, { capturesDir, uploadsDir, papersDir }) {
+  const clean = String(rawPath ?? '').trim();
+  if (!clean) return true; // unknown path fails closed
+  const expanded = clean.startsWith('~/')
+    ? path.join(os.homedir(), clean.slice(2))
+    : clean;
+  const resolved = path.resolve(expanded);
+  for (const dir of [capturesDir, uploadsDir, papersDir]) {
+    if (!dir) continue;
+    const base = path.resolve(dir);
+    if (resolved === base || resolved.startsWith(base + path.sep)) {
+      return true;
+    }
+  }
+  return /(?:^|[\\/])(?:captures|uploads|papers)(?:[\\/]|$)/i.test(clean);
+}
 
 export function shouldLogTick(summary, prevState = null, { nowMs = Date.now(), verbose = false } = {}) {
   const alertKey = Array.isArray(summary?.alerts)
@@ -242,6 +274,13 @@ export function createBrainRuntime(
     fetchFn,
   });
   const runnerBackend = cfg.runner?.backend || 'auto';
+  const agentSessionStore = new AgentSessionStore({
+    ttlMs: (cfg.agy?.timeoutMs ?? 120_000) + 60_000,
+  });
+  const pailaHomeDir = path.dirname(cfg.stateDir);
+  const capturesDir = path.join(pailaHomeDir, 'captures');
+  const uploadsDir = path.join(pailaHomeDir, 'uploads');
+  const papersDir = path.join(cfg.stateDir, 'papers');
 
   async function selectOrderRunner() {
     if (runnerBackend === 'http') return httpAgent;
@@ -257,6 +296,7 @@ export function createBrainRuntime(
   let inFlightAbortController = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
   const cancelOrder = (orderId) => {
+    agentSessionStore.revokeForOrder(orderId);
     approvalCoordinator.cancelForOrder(orderId).catch(() => {});
     if (inFlightOrderId === orderId && inFlightAbortController) {
       try {
@@ -352,6 +392,21 @@ export function createBrainRuntime(
         if (turnClosed || !event || typeof event !== 'object') return;
         if (orderStore.getOrder(orderId)?.status === 'cancelled') return;
         if (event.type === 'step' && typeof event.label === 'string') {
+          const toolName = String(event.toolName || event.toolInfo?.name || '').trim();
+          if (toolName) {
+            if (AGY_TAINT_TOOLS.has(toolName)) {
+              try { orderStore.taintOrder(orderId, `agy:${toolName}`); } catch { /* best effort */ }
+            } else if (toolName === 'read_file' || toolName === 'view_file') {
+              const p = event.toolInfo?.parameters?.Path
+                ?? event.toolInfo?.parameters?.path
+                ?? event.toolInfo?.parameters?.TargetFile
+                ?? event.toolInfo?.parameters?.AbsolutePath
+                ?? '';
+              if (isUntrustedAgyReadPath(p, { capturesDir, uploadsDir, papersDir })) {
+                try { orderStore.taintOrder(orderId, `agy:${toolName}`); } catch { /* best effort */ }
+              }
+            }
+          }
           const label = event.label.trim();
           if (label && label !== lastStepLabel) {
             lastStepLabel = label;
@@ -375,6 +430,12 @@ export function createBrainRuntime(
       let isIsolatedPaper = false;
       try {
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
+        if (source === 'email') {
+          orderStore.taintOrder(orderId, 'email');
+        }
+        if (/\[Attached files:[^\]]+\]/i.test(promptText)) {
+          orderStore.taintOrder(orderId, 'attachment');
+        }
 
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
         const priorMessages = Array.isArray(current.messages) ? current.messages.slice(0, -1) : [];
@@ -438,6 +499,9 @@ export function createBrainRuntime(
                 && !o.steps?.some((s) => s?.label === PAPER_STEP))
               .slice(0, 5);
             if (recentOrders.length > 0) {
+              if (recentOrders.some((o) => o.tainted || o.untrusted)) {
+                orderStore.taintOrder(orderId, 'untrusted_memory');
+              }
               const recallLines = recentOrders.map((o) => {
                 const when = new Date(o.updatedAt || o.createdAt || Date.now()).toISOString().slice(0, 16).replace('T', ' ');
                 const lastAssistant = Array.isArray(o.messages)
@@ -459,6 +523,9 @@ export function createBrainRuntime(
             .filter((m) => !(m.role === 'assistant' && m.untrusted))
             .slice(-8);
           if (prior.length > 0) {
+            if (prior.some((m) => m.untrusted)) {
+              orderStore.taintOrder(orderId, 'untrusted_memory');
+            }
             const transcript = prior
               .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
               .join('\n\n');
@@ -488,11 +555,28 @@ export function createBrainRuntime(
         if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
           return orderStore.finalizeDraftMessage(orderId, '');
         }
-        res = await activeRunner.runPrompt(effectivePrompt, {
-          conversationId: current.conversationId,
-          onProgress,
-          signal: abortController.signal,
-        });
+        if (activeRunner === runner) {
+          const agentToken = agentSessionStore.issue(orderId);
+          try {
+            res = await activeRunner.runPrompt(effectivePrompt, {
+              conversationId: current.conversationId,
+              onProgress,
+              signal: abortController.signal,
+              agentSession: {
+                agentUrl: `${companionApi.url}/agent/mcp`,
+                agentToken,
+              },
+            });
+          } finally {
+            agentSessionStore.revoke(agentToken);
+          }
+        } else {
+          res = await activeRunner.runPrompt(effectivePrompt, {
+            conversationId: current.conversationId,
+            onProgress,
+            signal: abortController.signal,
+          });
+        }
         }
       } catch (err) {
         res = {
@@ -890,11 +974,17 @@ export function createBrainRuntime(
     enabled: cfg.gmail?.enabled ?? true,
     pollIntervalMs: cfg.gmail?.pollIntervalMs ?? 60_000,
     allowedSenders: cfg.gmail?.allowedSenders ?? [],
+    isPausedFn: () => readPaused(bridgeClient),
     onOrder: async ({ prompt, source }) => {
       while (inFlightPromise) {
         await inFlightPromise.catch(() => {});
       }
-      const order = orderStore.createOrder({ prompt, source: source || 'email' });
+      const order = orderStore.createOrder({
+        prompt,
+        source: source || 'email',
+        tainted: true,
+        taintReasons: ['email'],
+      });
       return executeOrder(order);
     },
     onBounce: async ({ failedRecipients = [] }) => {
@@ -952,6 +1042,7 @@ export function createBrainRuntime(
       ? Number(process.env.PAILA_BMS_REBOOT_HOUR)
       : 3,
     bmsRebootTz: String(process.env.PAILA_BMS_REBOOT_TZ || '').trim() || 'Europe/Zurich',
+    adbEnabled: Boolean(cfg.adb?.enabled),
     fetchFn,
     isBusyFn: isOrderBusy,
     language: proposalLang,
@@ -1026,6 +1117,18 @@ export function createBrainRuntime(
       })
     : null;
 
+  const agentGateway = new AgentGateway({
+    bridgeClient,
+    googleAccount,
+    telegramChannel,
+    devopsService,
+    skillManager,
+    orderStore,
+    coordinator: approvalCoordinator,
+    capturesDir,
+    stateDir: cfg.stateDir,
+  });
+
   const companionApi = new CompanionApiServer({
     host: cfg.companionApi?.host || '127.0.0.1',
     port: cfg.companionApi?.port ?? 8780,
@@ -1040,6 +1143,8 @@ export function createBrainRuntime(
     tolinoEditionServer,
     tolinoUsageStore,
     appUsageStore: new AppUsageStore({ stateDir: cfg.stateDir }),
+    agentSessionStore,
+    agentGateway,
     timezone: cfg.tolino?.timezone,
     agyRunner: runner,
     httpRunner: httpAgent,
@@ -1084,6 +1189,8 @@ export function createBrainRuntime(
     lanSetupServer,
     googleAccount,
     liveVoiceProxy,
+    agentSessionStore,
+    agentGateway,
     companionApi,
     derbundSessionStore,
     tolinoEditionBuilder,

@@ -472,7 +472,7 @@ export class GoogleAccountManager {
       return { ok: false, status: 400, error: 'Only https://*.googleapis.com endpoints are allowed' };
     }
     const cleanMethod = String(method || 'GET').trim().toUpperCase();
-    if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(cleanMethod)) {
+    if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(cleanMethod)) {
       return { ok: false, status: 400, error: `Unsupported HTTP method: ${cleanMethod}` };
     }
     let accessToken = '';
@@ -489,7 +489,7 @@ export class GoogleAccountManager {
       Accept: 'application/json',
     };
     let reqBody;
-    if (body !== null && body !== undefined && cleanMethod !== 'GET' && cleanMethod !== 'DELETE') {
+    if (body !== null && body !== undefined && cleanMethod !== 'GET' && cleanMethod !== 'HEAD' && cleanMethod !== 'DELETE') {
       headers['Content-Type'] = 'application/json';
       reqBody = typeof body === 'string' ? body : JSON.stringify(body);
     }
@@ -517,7 +517,7 @@ export class GoogleAccountManager {
    * Sends an email (with optional local file attachments such as camera photos or audio recordings)
    * from PAILA's own connected Google account via Gmail API.
    */
-  async sendGmail({ to, subject = '', body = '', attachmentPaths = [] } = {}) {
+  async sendGmail({ to, subject = '', body = '', attachmentPaths = [], allowSnapshotDir = '' } = {}) {
     const cleanTo = String(to || '').replace(/[\r\n]+/g, ' ').trim();
     const cleanSubject = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
     const cleanBody = String(body || '');
@@ -588,16 +588,29 @@ export class GoogleAccountManager {
         '',
         Buffer.from(cleanBody, 'utf8').toString('base64'),
       ];
+      let stateReal = '';
+      try { stateReal = fs.realpathSync(this.#stateDir); } catch { stateReal = path.resolve(this.#stateDir); }
+      let snapshotReal = '';
+      if (allowSnapshotDir) {
+        const approvalFilesRoot = path.join(stateReal, 'approval-files');
+        try {
+          const cand = fs.realpathSync(path.resolve(allowSnapshotDir));
+          if (cand.startsWith(approvalFilesRoot + path.sep)) {
+            snapshotReal = cand;
+          }
+        } catch {
+          snapshotReal = '';
+        }
+      }
       for (const filePath of paths) {
         if (!fs.existsSync(filePath)) {
           return { ok: false, status: 400, error: `Attachment not found: ${filePath}` };
         }
         // Resolve symlinks so a link named e.g. photo.jpg cannot smuggle out credentials.
         const resolved = fs.realpathSync(path.resolve(filePath));
-        let stateReal = '';
-        try { stateReal = fs.realpathSync(this.#stateDir); } catch { stateReal = path.resolve(this.#stateDir); }
+        const inAllowedSnapshot = Boolean(snapshotReal && resolved.startsWith(snapshotReal + path.sep));
         if (PROTECTED_STATE_FILES.has(path.basename(resolved))
-          || resolved === stateReal || resolved.startsWith(stateReal + path.sep)) {
+          || (!inAllowedSnapshot && (resolved === stateReal || resolved.startsWith(stateReal + path.sep)))) {
           return { ok: false, status: 400, error: `Refusing to attach protected credential file: ${path.basename(resolved)}` };
         }
         const stat = fs.statSync(resolved);

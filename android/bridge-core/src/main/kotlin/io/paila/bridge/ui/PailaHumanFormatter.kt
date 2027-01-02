@@ -173,7 +173,7 @@ object PailaHumanFormatter {
         val unknown = pick(locale, de = "unbekannt", en = "unknown")
         val (title, detail) = when (toolName) {
             "phone.call_place" -> {
-                val number = args.value("number") ?: unknown
+                val number = args.fullValue("number") ?: unknown
                 val mode = args.value("mode")?.lowercase()
                 val via = when {
                     mode == "sip" || (mode == null && (!args.truncated || "mode" in args.fields)) ->
@@ -185,7 +185,7 @@ object PailaHumanFormatter {
                 pick(locale, de = "Darf ich $number anrufen?", en = "May I call $number?") to via
             }
             "phone.sms_send" -> {
-                val to = args.value("to") ?: unknown
+                val to = args.fullValue("to") ?: unknown
                 pick(locale, de = "Darf ich eine SMS an $to senden?", en = "May I send an SMS to $to?") to
                     messagePreview(args.preview("body"), locale)
             }
@@ -233,17 +233,19 @@ object PailaHumanFormatter {
                 pick(locale, de = "Darf ich die Kamera verwenden?", en = "May I use the camera?") to detail
             }
             "paila.gmail_send" -> {
-                val to = args.value("to") ?: unknown
+                val to = args.fullValue("to") ?: unknown
                 val subject = args.preview("subject")
                 val body = args.preview("body")
+                val attachments = args.preview("attachments")
                 val detail = listOfNotNull(
                     subject?.let { pick(locale, de = "Betreff: $it", en = "Subject: $it") },
+                    attachments?.let { pick(locale, de = "Anhänge: $it", en = "Attachments: $it") },
                     messagePreview(body, locale).ifBlank { null }
                 ).joinToString("\n")
                 pick(locale, de = "Darf ich eine E-Mail an $to senden?", en = "May I send an email to $to?") to detail
             }
             "paila.telegram_send" -> {
-                val recipient = args.value("recipient")
+                val recipient = args.fullValue("recipient")
                 val title = if (recipient != null) {
                     pick(
                         locale,
@@ -761,6 +763,7 @@ object PailaHumanFormatter {
     private class ParsedArgs(val fields: Map<String, String>, val truncated: Boolean = false) {
         fun raw(key: String): String? = fields[key]
         fun value(key: String): String? = fields[key]?.let { sanitize(it, MAX_VALUE_CHARS) }?.ifBlank { null }
+        fun fullValue(key: String): String? = fields[key]?.let { sanitize(it, 512) }?.ifBlank { null }
         fun preview(key: String): String? = fields[key]?.let { sanitize(it, MAX_PREVIEW_CHARS) }?.ifBlank { null }
     }
 

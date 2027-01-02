@@ -95,6 +95,20 @@ test('PailaDevOpsService extracts callTool().data battery, rotates logs, heals M
     assert.ok(fs.existsSync(path.join(stateDir, 'devops-report.json')));
     const mcpDoc = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
     assert.ok(mcpDoc.mcpServers['paila-phone'].args[0].endsWith('mcp-stdio.mjs'));
+    assert.equal(mcpDoc.mcpServers['paila-phone'].env, undefined);
+
+    // Migrates an existing MCP entry that still carries an old env block (e.g. PAILA_ENV_FILE)
+    mcpDoc.mcpServers['paila-phone'].env = { PAILA_ENV_FILE: '/tmp/old.env' };
+    fs.writeFileSync(mcpConfigPath, JSON.stringify(mcpDoc));
+    const migratedSvc = new PailaDevOpsService({
+      stateDir,
+      pailaHome: tmpDir,
+      repoRoot: fakeRepoRoot,
+      mcpConfigPath,
+    });
+    await migratedSvc.runCheck({ applyUpdates: false, pruneArtifacts: false });
+    const migratedDoc = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8'));
+    assert.equal(migratedDoc.mcpServers['paila-phone'].env, undefined);
 
     // BMS drift / voltage / temperature telemetry checks (including batteryPct === -1 unknown) & modeConfig overrides
     const runStatusCheck = async (statusData, modeConfig) => {
@@ -156,6 +170,7 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
     stateDir,
     pailaHome: tmpDir,
     mcpConfigPath: path.join(tmpDir, 'mcp_config.json'),
+    adbEnabled: true,
     adbBinPath: fakeAdb,
     bmsRebootDays: 14,
     bmsRebootHour: 3,
@@ -240,6 +255,13 @@ test('PailaDevOpsService triggers opt-in periodic BMS calibration reboot only in
     assert.equal(r.bmsReboot.enabled, false);
     r = await makeService({ bmsRebootDays: true }).runCheck({ applyUpdates: false, pruneArtifacts: false });
     assert.equal(r.bmsReboot.enabled, false);
+
+    // ADB disabled by default: runs zero adb commands, reports disabled (not a fault)
+    adbCmds.length = 0;
+    r = await makeService({ adbEnabled: false }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+    assert.equal(r.adb.status, 'disabled');
+    assert.equal(r.bmsReboot.reason, 'adb_disabled');
+    assert.equal(adbCmds.length, 0);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

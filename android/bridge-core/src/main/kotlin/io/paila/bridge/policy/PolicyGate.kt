@@ -464,25 +464,35 @@ class PolicyGate(
      */
     private fun summarizeArgs(arguments: JSONObject): String {
         val raw = canonicalizeJson(arguments)
-        if (raw.length <= MAX_SUMMARY_CHARS) return raw
+        val recipientLen = RECIPIENT_KEYS.sumOf { key ->
+            val v = arguments.opt(key)
+            if (v is String) v.length else 0
+        }
+        val limit = maxOf(MAX_SUMMARY_CHARS, recipientLen + 120)
+        if (raw.length <= limit) return raw
         val compact = canonicalizeJson(shortenStrings(arguments))
-        return if (compact.length <= MAX_SUMMARY_CHARS) compact else compact.substring(0, MAX_SUMMARY_CHARS - 3) + "..."
+        return if (compact.length <= limit) compact else compact.substring(0, limit - 3) + "..."
     }
 
-    private fun shortenStrings(value: Any?): Any? = when (value) {
+    private fun shortenStrings(value: Any?, keyName: String? = null): Any? = when (value) {
         is JSONObject -> JSONObject().also { out ->
-            value.keys().forEach { key -> out.put(key, shortenStrings(value.opt(key))) }
+            value.keys().forEach { key -> out.put(key, shortenStrings(value.opt(key), key)) }
         }
         is JSONArray -> JSONArray().also { out ->
             for (i in 0 until value.length()) out.put(shortenStrings(value.opt(i)))
         }
-        is String -> if (value.length <= MAX_SUMMARY_VALUE_CHARS) value else value.take(MAX_SUMMARY_VALUE_CHARS - 3) + "..."
+        is String -> {
+            val cap = if (keyName in RECIPIENT_KEYS) MAX_RECIPIENT_SUMMARY_CHARS else MAX_SUMMARY_VALUE_CHARS
+            if (value.length <= cap) value else value.take(cap - 3) + "..."
+        }
         else -> value
     }
 
     companion object {
         private const val MAX_SUMMARY_CHARS = 200
         private const val MAX_SUMMARY_VALUE_CHARS = 60
+        private const val MAX_RECIPIENT_SUMMARY_CHARS = 512
+        private val RECIPIENT_KEYS = setOf("to", "recipient", "number")
         const val BRIDGE_PACKAGE = "io.paila.bridge"
 
         val EXTERNAL_APPROVAL_TOOLS = setOf(

@@ -76,23 +76,30 @@ test('checkToolCall reads agy payloads', () => {
   assert.equal(checkToolCall({}), null);
 });
 
-test('hook logs by default without the command text, blocks on request, and fails open', withTmp((dir) => {
+test('hook blocks by default without the command text, logs on request, and fails open', withTmp((dir) => {
   const stateDir = path.join(dir, 'nested', 'state');
   const run = (input, args = []) => spawnSync(process.execPath, [HOOK, ...args], { input, encoding: 'utf8', env: { ...process.env, PAILA_STATE_DIR: stateDir } });
   const call = JSON.stringify({ conversationId: 'c1', toolCall: { name: 'run_command', args: { CommandLine: 'PW=hunter2 cat paila.env' } } });
   const log = path.join(stateDir, 'tool-guard.jsonl');
 
   let r = run(call);
-  assert.deepEqual([r.status, r.stdout], [0, '']);
+  assert.equal(r.status, 0);
+  assert.equal(JSON.parse(r.stdout).decision, 'deny');
   const logged = fs.readFileSync(log, 'utf8');
-  assert.deepEqual({ ...JSON.parse(logged), at: 0 }, { at: 0, mode: 'log', rule: 'secret-read', detail: 'cat paila.env', conversation: 'c1' });
+  assert.deepEqual({ ...JSON.parse(logged), at: 0 }, { at: 0, mode: 'block', rule: 'secret-read', detail: 'cat paila.env', conversation: 'c1' });
   assert.equal(logged.includes('hunter2'), false);
   assert.equal(fs.statSync(log).mode & 0o777, 0o600);
 
   fs.writeFileSync(path.join(stateDir, 'tool-guard.json'), '{}');
   r = run(call);
+  assert.equal(r.status, 0);
+  assert.equal(JSON.parse(r.stdout).decision, 'deny');
+  assert.equal(JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n')[1]).mode, 'block');
+
+  fs.writeFileSync(path.join(stateDir, 'tool-guard.json'), '{"mode":"log"}');
+  r = run(call);
   assert.deepEqual([r.status, r.stdout], [0, '']);
-  assert.equal(JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n')[1]).mode, 'log');
+  assert.equal(JSON.parse(fs.readFileSync(log, 'utf8').trim().split('\n')[2]).mode, 'log');
 
   fs.writeFileSync(path.join(stateDir, 'tool-guard.json'), '{"mode":"block"}');
   assert.equal(JSON.parse(run(call).stdout).decision, 'deny');
@@ -102,11 +109,11 @@ test('hook logs by default without the command text, blocks on request, and fail
   fs.appendFileSync(log, '{broken line\n');
   const rep = run('', ['--report']);
   assert.equal(rep.status, 0);
-  assert.match(rep.stdout, /mode: block, hits: 3/);
+  assert.match(rep.stdout, /mode: block, hits: 4/);
 
   fs.writeFileSync(path.join(stateDir, 'tool-guard.json'), '{"mode":"off"}');
   assert.equal(run(call).stdout, '');
-  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 4);
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 5);
 }));
 
 test('sees through substitutions, wrappers and patterns that look like flags', () => {

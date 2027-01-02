@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { GoogleAccountManager } from '../brain/src/google-account.mjs';
 import { TelegramChannel } from '../brain/src/telegram-channel.mjs';
-import { forwardRpcMessage } from '../bridge-client/src/mcp-stdio.mjs';
 
 function mkJson(body, status = 200) {
   return {
@@ -139,124 +138,6 @@ test('TelegramChannel.sendMedia uploads files safely and rejects directories or 
     assert.equal(okRes.ok, true);
     assert.equal(okRes.messageId, 42);
     assert.match(sentMethod, /\/sendPhoto$/);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('mcp-stdio materializes captured media cleanly (including structuredContent and batch) and routes Brain meta-tools', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-mcp-media-'));
-  const fakeJpgB64 = Buffer.from('x'.repeat(128)).toString('base64');
-  const seenRequests = [];
-
-  const fetchFn = async (url, init) => {
-    seenRequests.push({ url, method: init?.method || 'GET', body: init?.body ? JSON.parse(init.body) : null });
-    if (url.endsWith('/mcp')) {
-      const body = JSON.parse(init.body);
-      if (body.method === 'tools/list') {
-        return mkJson({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'phone.camera_snap' }] } });
-      }
-      if (body.params?.name === 'phone.batch') {
-        const batchPayload = {
-          ok: true,
-          count: 2,
-          results: [
-            { tool: 'phone.camera_snap', ok: true, result: { ok: true, lens: 'back', imageBase64: fakeJpgB64 } },
-            { tool: 'phone.camera_snap', ok: true, result: { ok: true, lens: 'back', imageBase64: fakeJpgB64 } },
-          ],
-        };
-        return mkJson({
-          jsonrpc: '2.0',
-          id: body.id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(batchPayload) }],
-            structuredContent: batchPayload,
-          },
-        });
-      }
-      const snapPayload = { ok: true, lens: 'back', imageBase64: fakeJpgB64 };
-      return mkJson({
-        jsonrpc: '2.0',
-        id: body.id,
-        result: {
-          content: [{ type: 'text', text: JSON.stringify(snapPayload) }],
-          structuredContent: snapPayload,
-        },
-      });
-    }
-    if (url.endsWith('/tools/google/gmail/send')) {
-      return mkJson({ ok: true, messageId: 'm-99' });
-    }
-    if (url.endsWith('/devops/run')) {
-      return mkJson({ ok: true, bridgeOk: true });
-    }
-    if (url.endsWith('/skills/paila-room-eyes/toggle')) {
-      return mkJson({ ok: true, skill: { id: 'paila-room-eyes', enabled: true } });
-    }
-    if (url.endsWith('/skills')) {
-      return mkJson({ ok: true, skills: [] });
-    }
-    return mkJson({ error: 'not found' }, 404);
-  };
-
-  try {
-    const listed = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', fetchFn }
-    );
-    const names = listed.result.tools.map((t) => t.name);
-    assert.ok(names.includes('phone_camera_snap'));
-    assert.ok(names.includes('paila_google_gmail_send'));
-    assert.ok(names.includes('paila_google_api'));
-    assert.ok(names.includes('paila_telegram_send'));
-    assert.ok(names.includes('paila_devops_check'));
-    assert.ok(names.includes('paila_skills_manage'));
-
-    const snapped = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'phone_camera_snap', arguments: { lens: 'back' } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', capturesDir: tmpDir, fetchFn }
-    );
-    const payload = JSON.parse(snapped.result.content[0].text);
-    assert.equal(payload.base64Omitted, true);
-    assert.equal(payload.imageBase64, undefined);
-    assert.equal(snapped.result.structuredContent.imageBase64, undefined);
-    assert.equal(snapped.result.structuredContent.base64Omitted, true);
-    assert.ok(payload.savedPath && fs.existsSync(payload.savedPath));
-
-    // Batch with two identical lens captures must create two distinct files
-    const batched = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'phone_batch', arguments: { calls: [] } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', capturesDir: tmpDir, fetchFn }
-    );
-    const batchOut = JSON.parse(batched.result.content[0].text);
-    assert.notEqual(batchOut.results[0].result.savedPath, batchOut.results[1].result.savedPath);
-    assert.ok(fs.existsSync(batchOut.results[0].result.savedPath));
-    assert.ok(fs.existsSync(batchOut.results[1].result.savedPath));
-
-    const mailRes = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'paila_google_gmail_send', arguments: { to: 'a@b.ch', subject: 'Hi', body: 'ok' } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', fetchFn }
-    );
-    assert.equal(seenRequests.at(-1).url, 'http://127.0.0.1:8780/tools/google/gmail/send');
-    assert.equal(JSON.parse(mailRes.result.content[0].text).messageId, 'm-99');
-
-    const devopsRes = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'paila_devops_check', arguments: { applyUpdates: false } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', fetchFn }
-    );
-    assert.equal(JSON.parse(devopsRes.result.content[0].text).bridgeOk, true);
-
-    const badSkill = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'paila_skills_manage', arguments: { action: 'toggle' } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', fetchFn }
-    );
-    assert.equal(badSkill.result.isError, true);
-
-    const okSkill = await forwardRpcMessage(
-      { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'paila_skills_manage', arguments: { action: 'toggle', skillId: 'paila-room-eyes', enabled: true } } },
-      { bridgeUrl: 'http://127.0.0.1:8765', companionUrl: 'http://127.0.0.1:8780', bridgeToken: 't', fetchFn }
-    );
-    assert.equal(okSkill.result.isError, false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

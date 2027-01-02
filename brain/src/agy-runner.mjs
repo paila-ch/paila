@@ -7,6 +7,48 @@ import { StringDecoder } from 'node:string_decoder';
 const GOOGLE_INIT_NOISE_RE = /^(?:ERROR:\s*logging before google\.Init[^\r\n]*|WARNING:\s*All log messages before absl::InitializeLog\(\)[^\r\n]*|warning:\s*--mode\s+\S+\s+is not available:[^\r\n]*)(?:\r?\n|$)/gmi;
 const HEADLESS_DENIED_RE = /^jetski:\s*no output produced\b/im;
 
+const AGY_ENV_ALLOWLIST = new Set([
+  'HOME',
+  'PATH',
+  'PREFIX',
+  'TMPDIR',
+  'LANG',
+  'TERM',
+  'SHELL',
+  'USER',
+  'TZ',
+  'LD_LIBRARY_PATH',
+  'LD_PRELOAD',
+  'ANDROID_ROOT',
+  'ANDROID_DATA',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'HTTPS_PROXY',
+  'HTTP_PROXY',
+  'NO_PROXY',
+]);
+
+/**
+ * Builds a scrubbed environment for `agy` child processes using an explicit allowlist,
+ * injecting only per-turn PAILA agent session coordinates when provided.
+ */
+export function buildAgyEnv(baseEnv = process.env, { agentUrl = '', agentToken = '' } = {}) {
+  const env = {};
+  if (baseEnv && typeof baseEnv === 'object') {
+    for (const [key, value] of Object.entries(baseEnv)) {
+      if (value === undefined || value === null) continue;
+      if (AGY_ENV_ALLOWLIST.has(key) || key.startsWith('LC_')) {
+        env[key] = String(value);
+      }
+    }
+  }
+  const cleanUrl = String(agentUrl || '').trim();
+  const cleanToken = String(agentToken || '').trim();
+  if (cleanUrl) env.PAILA_AGENT_URL = cleanUrl;
+  if (cleanToken) env.PAILA_AGENT_TOKEN = cleanToken;
+  return env;
+}
+
 export function stripAgyStderrNoise(raw) {
   return String(raw || '')
     .replace(GOOGLE_INIT_NOISE_RE, '')
@@ -125,12 +167,16 @@ export class AgyRunner {
       }
     });
 
-    const versionRes = await this.#exec(['--version'], Math.min(this.#timeoutMs, 5_000));
+    const env = buildAgyEnv(process.env);
+    const versionRes = await this.#exec(['--version'], Math.min(this.#timeoutMs, 5_000), null, null, env);
     const installed = !versionRes.spawnError && !versionRes.timedOut && versionRes.code === 0;
     return { installed, loggedIn };
   }
 
-  async runPrompt(prompt, { conversationId = null, onProgress = null, signal = null, timeoutMs = null } = {}) {
+  async runPrompt(
+    prompt,
+    { conversationId = null, onProgress = null, signal = null, timeoutMs = null, agentSession = null } = {}
+  ) {
     const cleanPrompt = String(prompt ?? '').trim();
     if (!cleanPrompt) {
       return {
@@ -210,7 +256,12 @@ export class AgyRunner {
             seenToolSteps.add(stepKey);
             const label = formatToolStepLabel(su.tool_name, su.tool_info);
             try {
-              onProgress({ type: 'step', label, toolName: su.tool_name || su.tool_info?.name || '' });
+              onProgress({
+                type: 'step',
+                label,
+                toolName: su.tool_name || su.tool_info?.name || '',
+                toolInfo: su.tool_info || null,
+              });
             } catch {
               // Never let a progress listener abort execution
             }
@@ -243,7 +294,8 @@ export class AgyRunner {
       }
     };
 
-    const res = await this.#exec(args, effectiveTimeoutMs, useStream ? handleStreamLine : null, signal);
+    const env = buildAgyEnv(process.env, agentSession || {});
+    const res = await this.#exec(args, effectiveTimeoutMs, useStream ? handleStreamLine : null, signal, env);
     const hasStream = useStream && parsedStreamEvents > 0;
     const rawText = hasStream
       ? (streamFinalResponse?.trim() ? streamFinalResponse : streamText)
@@ -327,7 +379,7 @@ export class AgyRunner {
     };
   }
 
-  #exec(args, timeoutMs, onStdoutLine = null, signal = null) {
+  #exec(args, timeoutMs, onStdoutLine = null, signal = null, env = null) {
     return new Promise((resolve) => {
       let settled = false;
       let timedOut = false;
@@ -389,6 +441,7 @@ export class AgyRunner {
       let child;
       try {
         const spawnOpts = { stdio: ['ignore', 'pipe', 'pipe'] };
+        if (env) spawnOpts.env = env;
         if (this.#spawnFn === nodeSpawn && process.platform !== 'win32') {
           spawnOpts.detached = true;
         }

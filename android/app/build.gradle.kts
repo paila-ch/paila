@@ -63,6 +63,7 @@ android {
             if (pailaSigning != null) signingConfig = pailaSigning
         }
         release {
+            isDebuggable = false
             isMinifyEnabled = false
             if (pailaSigning != null) signingConfig = pailaSigning
         }
@@ -79,6 +80,14 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+    }
+
+    gradle.taskGraph.whenReady {
+        if (hasTask(":app:packageRelease") && pailaSigning == null) {
+            throw GradleException(
+                "Refusing to build unsigned release APK: set PAILA_SIGNING_KEYSTORE and PAILA_SIGNING_PASSWORD"
+            )
+        }
     }
 }
 

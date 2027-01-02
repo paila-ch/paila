@@ -32,26 +32,53 @@ jobs:
         if: github.event_name == 'push'
         env:
           KEYSTORE_B64: ${{ secrets.PAILA_SIGNING_KEYSTORE_B64 }}
+          SIGNING_PASS: ${{ secrets.PAILA_SIGNING_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            umask 077
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paila-signing.jks"
-            echo "PAILA_SIGNING_KEYSTORE=$RUNNER_TEMP/paila-signing.jks" >> "$GITHUB_ENV"
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$SIGNING_PASS" ]; then
+            echo "ERROR: PAILA_SIGNING_KEYSTORE_B64 and PAILA_SIGNING_PASSWORD secrets are required for release builds on main." >&2
+            exit 1
           fi
-      - name: Run JVM tests and build paila-bridge, tolino-reader and bergretter debug APKs
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/paila-signing.jks"
+          echo "PAILA_SIGNING_KEYSTORE=$RUNNER_TEMP/paila-signing.jks" >> "$GITHUB_ENV"
+      - name: Run JVM tests and build debug APKs (PR)
+        if: github.event_name != 'push'
         working-directory: android
-        env:
-          PAILA_SIGNING_PASSWORD: ${{ github.event_name == 'push' && secrets.PAILA_SIGNING_PASSWORD || '' }}
         run: |
           chmod +x gradlew
-          ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon
+          ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon
+      - name: Run JVM tests and build signed release APK (main)
+        if: github.event_name == 'push'
+        working-directory: android
+        env:
+          PAILA_SIGNING_PASSWORD: ${{ secrets.PAILA_SIGNING_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:testDebugUnitTest :app:assembleRelease :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon
+      - name: Verify release APK signature and non-debuggable flag
+        if: github.event_name == 'push'
+        run: |
+          APK="android/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose "$APK"
+          if "$BUILD_TOOLS_DIR/aapt2" dump badging "$APK" | grep -q "application-debuggable"; then
+            echo "ERROR: release APK has application-debuggable set!" >&2
+            exit 1
+          fi
       - name: Clean up PAILA signing keystore
         if: always() && github.event_name == 'push'
         run: rm -f "$RUNNER_TEMP/paila-signing.jks"
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push'
         with:
           name: paila-bridge-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: paila-bridge-release-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: paila-tolino-reader-debug-apk
@@ -65,15 +92,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="android/app/build/outputs/apk/release/app-release.apk"
           TOLINO_APK="android/tolino-reader/build/outputs/apk/debug/tolino-reader-debug.apk"
-          test -f "$APK"
           GAME_APK="android/bergretter/build/outputs/apk/debug/bergretter-debug.apk"
+          test -f "$RELEASE_APK"
           test -f "$TOLINO_APK"
           test -f "$GAME_APK"
-          CHECKSUM_B64URL=$(openssl dgst -sha256 -binary "$APK" | base64 -w 0 | tr '+/' '-_' | tr -d '=')
+          ASSETS_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$ASSETS_DIR"
+          cp "$RELEASE_APK" "$ASSETS_DIR/paila-bridge.apk"
+          cp "$RELEASE_APK" "$ASSETS_DIR/app-debug.apk"
+          CHECKSUM_B64URL=$(openssl dgst -sha256 -binary "$ASSETS_DIR/paila-bridge.apk" | base64 -w 0 | tr '+/' '-_' | tr -d '=')
           VERSION_CODE=$(git rev-list --count HEAD)
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest "$APK" "$TOLINO_APK" "$GAME_APK" --latest \
+          gh release create latest "$ASSETS_DIR/paila-bridge.apk" "$ASSETS_DIR/app-debug.apk" "$TOLINO_APK" "$GAME_APK" --latest \
             --title "PAILA 0.1.$VERSION_CODE" \
             --notes "Built from \`${{ github.sha }}\` (minSdk 26 / Android 8.0+).\n\nAndroid Enterprise QR SHA-256 (Base64URL): \`$CHECKSUM_B64URL\`"

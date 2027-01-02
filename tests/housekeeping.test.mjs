@@ -391,6 +391,42 @@ test('Android housekeeping cleans allowlisted scratch files, self-heals Doze whi
     runTier3: true,
   });
   assert.equal(off.ran, false);
+
+  // Disabled ADB: clean no-op and zero execFn calls
+  const callsBeforeDisabled = calls.length;
+  const disabled = await runAndroidHousekeeping({
+    adbBinPath: '/fake/adb',
+    adbEnabled: false,
+    adbConnected: true,
+    execFn,
+    runTier2: true,
+    runTier3: true,
+  });
+  assert.equal(disabled.ran, false);
+  assert.equal(disabled.status, 'disabled');
+  assert.equal(calls.length, callsBeforeDisabled);
+
+  // ADB child process receives clean env without PAILA_* secrets
+  let seenAdbEnv = null;
+  const prevSecret = process.env.PAILA_BRIDGE_TOKEN;
+  process.env.PAILA_BRIDGE_TOKEN = 'secret-must-not-reach-adb';
+  try {
+    await runAndroidHousekeeping({
+      adbBinPath: '/fake/adb',
+      adbEnabled: true,
+      adbConnected: true,
+      execFn: async (_cmd, _args, opts) => {
+        seenAdbEnv = opts?.env;
+        return { stdout: '' };
+      },
+      runTier2: false,
+      runTier3: true,
+    });
+    assert.equal(seenAdbEnv.PAILA_BRIDGE_TOKEN, undefined);
+  } finally {
+    if (prevSecret === undefined) delete process.env.PAILA_BRIDGE_TOKEN;
+    else process.env.PAILA_BRIDGE_TOKEN = prevSecret;
+  }
 });
 
 test('Android scratch cleanup only removes allowlisted names, including names with spaces', async () => {

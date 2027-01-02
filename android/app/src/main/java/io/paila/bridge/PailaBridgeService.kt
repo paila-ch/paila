@@ -75,7 +75,17 @@ class PailaBridgeService : Service() {
                 notifyStateChanged()
             }
         )
-        registerAllTools(registry, deviceStatus, deviceOwner, deviceInterfaces, comms, sensorRadioProvider, mediaProvider, gate)
+        registerAllTools(
+            registry,
+            deviceStatus,
+            deviceOwner,
+            deviceInterfaces,
+            comms,
+            sensorRadioProvider,
+            mediaProvider,
+            gate,
+            listOf(bridgeToken, ownerToken)
+        )
 
         val controller = ApprovalController(
             gate = gate,
@@ -177,7 +187,8 @@ class PailaBridgeService : Service() {
         comms: CommsProvider,
         sensors: SensorRadioProvider,
         media: MediaProvider,
-        gate: PolicyGate
+        gate: PolicyGate,
+        protectedSecrets: Collection<String> = emptyList()
     ) {
         registry.register(
             ToolDefinition(
@@ -531,7 +542,8 @@ class PailaBridgeService : Service() {
                 handler = { args ->
                     deviceInterfaces.clipboard(
                         action = args.optNonNullString("action", "get"),
-                        text = args.optNonNullString("text", "")
+                        text = args.optNonNullString("text", ""),
+                        secrets = protectedSecrets
                     )
                 }
             )
