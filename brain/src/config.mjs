@@ -67,6 +67,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     hubUrl: 'https://hub.paila.io',
     token: '',
   }),
+  alive: Object.freeze({
+    enabled: false,
+    intervalMs: 15 * 60_000,
+  }),
   google: Object.freeze({
     clientId: '',
     clientSecret: '',
@@ -547,6 +551,18 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
         'support.hubUrl'
       ) || DEFAULT_CONFIG.support.hubUrl,
       token: String(env.PAILA_SUPPORT_TOKEN ?? fileCfg.support?.token ?? '').trim(),
+    },
+    alive: {
+      enabled: (() => {
+        const raw = env.PAILA_ALIVE_PING ?? fileCfg.alive?.enabled;
+        if (typeof raw === 'boolean') return raw;
+        return typeof raw === 'string' && raw.trim().toLowerCase() === 'true';
+      })(),
+      intervalMs: toPositiveInt(
+        env.PAILA_ALIVE_INTERVAL_MIN ?? fileCfg.alive?.intervalMin,
+        15,
+        { min: 5, max: 1440 }
+      ) * 60_000,
     },
     google: {
       clientId: String(env.PAILA_GOOGLE_CLIENT_ID ?? fileCfg.google?.clientId ?? '').trim(),

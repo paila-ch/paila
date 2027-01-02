@@ -2211,6 +2211,16 @@ class MainActivity : Activity() {
         }
         column.addView(versionLabel)
 
+        val brainCompatNotice = ui.text(
+            tr("PAILAs Brain braucht ein Update", "PAILA's brain needs an update"),
+            13f,
+            palette.amber
+        ).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+        }
+        column.addView(brainCompatNotice, ui.blockParams(bottomMarginDp = 6))
+
         return {
             val setup = cachedSetupStatus
             when {
@@ -2291,6 +2301,11 @@ class MainActivity : Activity() {
             }
             sttStatusView.update(sttModeLabel)
             devOpenBtn.visibility = if (PailaTheme.isDeveloperUnlocked(this)) View.VISIBLE else View.GONE
+            brainCompatNotice.visibility = if (setup != null && setup.reachable && setup.brainApi < Compat.MIN_BRAIN_API) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
     }
 

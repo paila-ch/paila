@@ -9,6 +9,7 @@ import { answerPaperQuestion } from './newspaper-reader.mjs';
 import { resolveHandoffInDay } from './tolino-handoff.mjs';
 import { ARTICLE_ID_RE } from './tolino-edition-builder.mjs';
 import { countOrders, parseAppUsageUpload } from './app-usage.mjs';
+import { loadCompat } from './compat.mjs';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_AGENT_MCP_BODY_BYTES = 256 * 1024;
@@ -212,6 +213,7 @@ export class CompanionApiServer {
   #appUsageStore;
   #agentSessionStore;
   #agentGateway;
+  #compat;
   #timezone;
   #isOrderBusy;
   #onExecuteOrder;
@@ -250,6 +252,7 @@ export class CompanionApiServer {
     appUsageStore = null,
     agentSessionStore = null,
     agentGateway = null,
+    compat = null,
     timezone = 'Europe/Zurich',
     isOrderBusy = null,
     onExecuteOrder = null,
@@ -290,6 +293,11 @@ export class CompanionApiServer {
     this.#appUsageStore = appUsageStore;
     this.#agentSessionStore = agentSessionStore;
     this.#agentGateway = agentGateway;
+    const rawCompat = compat || loadCompat();
+    this.#compat = {
+      brainApi: Number.isInteger(rawCompat?.brainApi) && rawCompat.brainApi >= 0 ? rawCompat.brainApi : 0,
+      minBridgeApi: Number.isInteger(rawCompat?.minBridgeApi) && rawCompat.minBridgeApi >= 0 ? rawCompat.minBridgeApi : 0,
+    };
     this.#timezone = timezone;
     this.#isOrderBusy = isOrderBusy;
     this.#onExecuteOrder = onExecuteOrder;
@@ -430,7 +438,7 @@ export class CompanionApiServer {
     const pathname = parsedUrl.pathname;
 
     if (method === 'GET' && pathname === '/health') {
-      return sendJson(res, 200, { ok: true, service: 'paila-companion-api' });
+      return sendJson(res, 200, { ok: true, service: 'paila-companion-api', compat: { ...this.#compat } });
     }
 
     // RFC 8252 loopback OAuth callback from Chrome: authenticated by single-use 192-bit state token.
@@ -927,6 +935,7 @@ export class CompanionApiServer {
         telegram,
         lanSetup,
         googleAccount,
+        compat: { ...this.#compat },
       });
     }
 

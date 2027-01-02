@@ -41,6 +41,7 @@ import { TolinoAudio } from './tolino-audio.mjs';
 import { TolinoUsageStore } from './tolino-usage.mjs';
 import { AppUsageStore } from './app-usage.mjs';
 import { BackupService } from './backup-service.mjs';
+import { AlivePing } from './alive-ping.mjs';
 import {
   TolinoHandoffStore,
   createReadAloudHandler,
@@ -1243,6 +1244,21 @@ export function createBrainRuntime(
     isBusyFn: () => isOrderBusy() || liveVoiceProxy.getStatus().activeSessions > 0,
   });
 
+  const alivePing = new AlivePing({
+    stateDir: cfg.stateDir,
+    enabled: Boolean(cfg.alive?.enabled),
+    hubUrl: cfg.support?.hubUrl || '',
+    token: cfg.support?.token || '',
+    intervalMs: cfg.alive?.intervalMs,
+    isHealthyFn: () => {
+      const lastOk = heartbeat.lastTickOkAtMs;
+      if (!lastOk) return false;
+      const maxAge = Math.max(20 * 60_000, 3 * (heartbeat.lastIntervalMs || 0));
+      return (Date.now() - lastOk) <= maxAge;
+    },
+    fetchFn,
+  });
+
   const devopsService = new PailaDevOpsService({
     stateDir: cfg.stateDir,
     bridgeClient,
@@ -1408,6 +1424,7 @@ export function createBrainRuntime(
     lanSetupServer,
     googleAccount,
     backupService,
+    alivePing,
     liveVoiceProxy,
     agentSessionStore,
     agentGateway,
@@ -1528,6 +1545,7 @@ async function main() {
       runtime.interruptInFlightOrder();
       runtime.approvalCoordinator.stop();
       runtime.heartbeat.stop();
+      runtime.alivePing.stop();
       runtime.devopsService.stop();
       await runtime.backupService.stop();
       await runtime.telegramChannel.stop();
@@ -1618,6 +1636,9 @@ async function main() {
       },
       onError: (err) => console.error(`[paila-brain] tick error: ${err.message}`),
     });
+    if (runtime.alivePing.start()) {
+      console.log('[paila-brain] alive ping scheduler started');
+    }
     return;
   }
 

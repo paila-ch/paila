@@ -711,7 +711,7 @@ test('scripts/release.sh --dry-run validates clean main branch and prints releas
   const { stdout } = await execFileAsync('bash', [scriptDest, '--dry-run', '--skip-tests'], { cwd: devDir });
   assert.match(stdout, /DRY-RUN/);
   assert.match(stdout, /git tag -a "v0\.1\.2"/);
-  assert.match(stdout, /git push origin main:stable/);
+  assert.match(stdout, /git push --atomic origin "HEAD:refs\/heads\/stable" "refs\/tags\/v0\.1\.2"/);
   assert.match(stdout, /PAILA_UPDATE_CHANNEL=stable/);
 });
 
@@ -746,4 +746,93 @@ test('markCurrentVerified adopts a newer HEAD commit instead of leaving pendingV
   assert.equal(st.lastInstalledCommit, '0ac04fc79977b64c76ec6c595482c28a9038c62b');
   assert.equal(st.verifiedCommit, 'e805312');
   assert.ok(st.verifiedAt);
+});
+
+test('PailaUpgradeManager compat gate defers when app too old, deduplicates notification, and allows unknown/missing compat', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+
+  // 1. Candidate requires minBridgeApi: 1 while app reports bridgeApi: 0 -> defer, no staging, 1 notification over 2 checks (even with force)
+  fs.writeFileSync(
+    path.join(devDir, 'compat.json'),
+    JSON.stringify({ brainApi: 1, minBrainApi: 0, bridgeApi: 1, minBridgeApi: 1 }) + '\n'
+  );
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 20;\n');
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: require bridgeApi 1']);
+  git(devDir, ['push', 'origin', 'main']);
+  const c1Sha = git(devDir, ['rev-parse', 'HEAD']);
+
+  const tg = makeFakeTelegram();
+  let agyCalls = 0;
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    agyRunner: {
+      checkAvailable: async () => ({ installed: true, loggedIn: true }),
+      runPrompt: async () => {
+        agyCalls++;
+        return {
+          ok: true,
+          text: JSON.stringify({ decision: 'install', security: 'ok', risk: 'low', reason: 'ok', summary: 'v20' }),
+        };
+      },
+    },
+    telegramChannel: tg,
+  });
+
+  const d1 = await mgr.checkAndUpgrade({ applyUpdates: true, deviceContext: { bridgeApi: 0 } });
+  assert.equal(d1.updated, false);
+  assert.equal(d1.decision, 'defer');
+  assert.equal(d1.stagingTestsPassed, null, 'must not run staging tests when app is too old');
+  assert.equal(agyCalls, 0);
+  assert.equal(tg.sent.length, 1);
+  assert.equal(tg.sent[0].text, '⏸️ A PAILA update is waiting: the PAILA app must be updated first.');
+  assert.equal(mgr.getState().compatNotifiedCommit, c1Sha);
+
+  // Second check (even with force: true) still defers and does not notify again
+  const d2 = await mgr.checkAndUpgrade({ applyUpdates: true, force: true, deviceContext: { bridgeApi: 0 } });
+  assert.equal(d2.decision, 'defer');
+  assert.equal(d2.stagingTestsPassed, null);
+  assert.equal(tg.sent.length, 1);
+
+  // 2. Candidate without compat.json (or with unknown bridgeApi and unchanged minBridgeApi) continues
+  fs.rmSync(path.join(devDir, 'compat.json'));
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 21;\n');
+  git(devDir, ['add', '-A']);
+  git(devDir, ['commit', '-m', 'chore: remove compat.json']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const noCompatRes = await mgr.checkAndUpgrade({ applyUpdates: true, deviceContext: { bridgeApi: 0 } });
+  assert.equal(noCompatRes.updated, true);
+  assert.equal(noCompatRes.stagingTestsPassed, true);
+
+  // 3. Unknown bridgeApi (null) with unchanged minBridgeApi (0 -> 0) continues
+  fs.writeFileSync(
+    path.join(devDir, 'compat.json'),
+    JSON.stringify({ brainApi: 1, minBrainApi: 0, bridgeApi: 1, minBridgeApi: 0 }) + '\n'
+  );
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 22;\n');
+  git(devDir, ['add', '-A']);
+  git(devDir, ['commit', '-m', 'feat: add compat.json with unchanged min']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const unknownUnchangedRes = await mgr.checkAndUpgrade({ applyUpdates: true, deviceContext: { bridgeApi: null } });
+  assert.equal(unknownUnchangedRes.updated, true);
+  assert.equal(unknownUnchangedRes.stagingTestsPassed, true);
+
+  // 4. Unknown bridgeApi (null) when candidate raises minBridgeApi (0 -> 1) defers without staging
+  fs.writeFileSync(
+    path.join(devDir, 'compat.json'),
+    JSON.stringify({ brainApi: 2, minBrainApi: 0, bridgeApi: 2, minBridgeApi: 1 }) + '\n'
+  );
+  fs.writeFileSync(path.join(devDir, 'brain', 'src', 'index.mjs'), 'export const VERSION = 23;\n');
+  git(devDir, ['add', '-A']);
+  git(devDir, ['commit', '-m', 'feat: raise minBridgeApi to 1']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const unknownRaisedRes = await mgr.checkAndUpgrade({ applyUpdates: true, deviceContext: { bridgeApi: null } });
+  assert.equal(unknownRaisedRes.updated, false);
+  assert.equal(unknownRaisedRes.decision, 'defer');
+  assert.equal(unknownRaisedRes.stagingTestsPassed, null);
 });

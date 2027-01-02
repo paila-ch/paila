@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile as nodeExecFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { formatUpgradeMessage } from './upgrade-messages.mjs';
+import { loadCompat, parseCompat } from './compat.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
 
@@ -378,11 +379,51 @@ export class PailaUpgradeManager {
         return out;
       }
 
-      // Deduplication / cooldown check for already-reviewed SHA
+      // Compatibility gate runs before staging (even with force: true).
       const prevState = readJsonSafe(this.#stateFile) || {};
+      const compatCheck = await this.#checkCandidateCompat(resolved.fullSha, deviceContext?.bridgeApi);
+      if (!compatCheck.ok) {
+        if (compatCheck.decision === 'reject') {
+          out.decision = 'reject';
+          out.risk = 'high';
+          out.reason = compatCheck.reason;
+          this.#saveReviewState(prevState, {
+            lastReviewedCommit: resolved.fullSha,
+            lastDecision: 'reject',
+            lastRisk: 'high',
+            lastReason: out.reason,
+          });
+          out.bossNotified = await this.#notifyUpgrade({
+            kind: 'reject',
+            reason: out.reason,
+            technical: `${this.#channel}: ${headShort} → ${resolved.shortSha}\nReason: ${out.reason}`,
+          });
+          return out;
+        }
+        out.decision = 'defer';
+        out.reason = compatCheck.reason;
+        const alreadyNotified = prevState.compatNotifiedCommit === resolved.fullSha;
+        if (!alreadyNotified) {
+          out.bossNotified = await this.#notifyUpgrade({
+            kind: 'needsApp',
+            technical: `${this.#channel}: ${headShort} → ${resolved.shortSha}\nReason: ${out.reason}`,
+          });
+        }
+        this.#saveReviewState(prevState, {
+          lastReviewedCommit: resolved.fullSha,
+          lastDecision: 'defer',
+          lastRisk: prevState.lastRisk || 'low',
+          lastReason: out.reason,
+          ...(alreadyNotified || out.bossNotified ? { compatNotifiedCommit: resolved.fullSha } : {}),
+        });
+        return out;
+      }
+
+      // Deduplication / cooldown check for already-reviewed SHA (bypassed if previously deferred only for app compat)
       if (
         !force &&
         prevState.lastReviewedCommit === resolved.fullSha &&
+        prevState.compatNotifiedCommit !== resolved.fullSha &&
         (prevState.lastDecision === 'defer' || prevState.lastDecision === 'reject') &&
         (this.#nowFn() - Number(prevState.lastReviewedAtMs || 0)) < this.#cooldownMs
       ) {
@@ -568,6 +609,60 @@ export class PailaUpgradeManager {
     const shaRes = await this.#execFn('git', ['-C', this.#repoRoot, 'rev-parse', `origin/${branch}`]);
     const fullSha = String(shaRes.stdout || '').trim();
     return { ref: `origin/${branch}`, fullSha, shortSha: fullSha.slice(0, 7) };
+  }
+
+  async #checkCandidateCompat(targetSha, bridgeApi) {
+    let rawCompat = '';
+    try {
+      const res = await this.#execFn('git', ['-C', this.#repoRoot, 'show', `${targetSha}:compat.json`]);
+      rawCompat = String(res.stdout || '');
+    } catch (err) {
+      const msg = String(err?.stderr || err?.message || '');
+      if (/exists on disk, but not in|does not exist in|invalid object name|path .* not in/i.test(msg)) {
+        return { ok: true, reason: '' };
+      }
+      // Fallback: check git cat-file -e in case git localized or formatted the missing-path error differently
+      try {
+        await this.#execFn('git', ['-C', this.#repoRoot, 'cat-file', '-e', `${targetSha}:compat.json`]);
+      } catch {
+        return { ok: true, reason: '' };
+      }
+      return { ok: false, decision: 'reject', reason: `Could not read candidate compat.json: ${msg}` };
+    }
+
+    let candidateCompat;
+    try {
+      candidateCompat = parseCompat(rawCompat);
+    } catch (err) {
+      return { ok: false, decision: 'reject', reason: err?.message || 'Invalid candidate compat.json' };
+    }
+
+    const hasKnownBridge = typeof bridgeApi === 'number' && Number.isInteger(bridgeApi) && bridgeApi >= 0;
+    if (hasKnownBridge) {
+      if (bridgeApi < candidateCompat.minBridgeApi) {
+        return {
+          ok: false,
+          decision: 'defer',
+          reason: `App bridgeApi (${bridgeApi}) is below candidate minBridgeApi (${candidateCompat.minBridgeApi})`,
+        };
+      }
+      return { ok: true, reason: '' };
+    }
+
+    let runningMinBridgeApi = 0;
+    try {
+      runningMinBridgeApi = loadCompat(this.#repoRoot).minBridgeApi;
+    } catch {
+      runningMinBridgeApi = 0;
+    }
+    if (candidateCompat.minBridgeApi > runningMinBridgeApi) {
+      return {
+        ok: false,
+        decision: 'defer',
+        reason: `Bridge apiLevel unknown and candidate raises minBridgeApi (${runningMinBridgeApi} -> ${candidateCompat.minBridgeApi})`,
+      };
+    }
+    return { ok: true, reason: '' };
   }
 
   async #stageAndTest(targetSha) {

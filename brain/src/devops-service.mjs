@@ -9,6 +9,7 @@ import { PailaUpgradeManager } from './upgrade-manager.mjs';
 import { runHousekeeping } from './housekeeping.mjs';
 import { describeSecurityIssue, runDeviceSecurityCheck } from './security-check.mjs';
 import { formatDeviceSecurityMessage } from './upgrade-messages.mjs';
+import { loadCompat, checkPair } from './compat.mjs';
 
 const execFileAsync = promisify(nodeExecFile);
 
@@ -222,12 +223,14 @@ export class PailaDevOpsService {
     try {
       // 1. Hardware & Bridge health
       let bridgeOk = false;
+      let bridgeApi = null;
       let deviceStatus = null;
       if (this.#bridgeClient) {
         try {
           const health = await this.#bridgeClient.health();
           bridgeOk = Boolean(health?.ok);
           if (bridgeOk) {
+            bridgeApi = Number.isInteger(health?.apiLevel) && health.apiLevel >= 0 ? health.apiLevel : 0;
             const statusRes = await this.#bridgeClient.callTool('phone.device_status', {}, { source: 'trusted' });
             if (statusRes?.ok === false) {
               warnings.push(`Bridge phone.device_status failed: ${statusRes?.data?.error || 'unknown error'}`);
@@ -238,6 +241,21 @@ export class PailaDevOpsService {
           }
         } catch (err) {
           warnings.push(`Bridge unreachable: ${err?.message || err}`);
+        }
+      }
+      if (bridgeApi !== null) {
+        try {
+          const compat = loadCompat(this.#repoRoot);
+          const pair = checkPair({ brain: compat, bridge: { bridgeApi, minBrainApi: 0 } });
+          if (!pair.ok) {
+            recommendations.push(
+              pair.reason === 'app_too_old'
+                ? 'PAILA Android app is too old for this Brain — update the PAILA app APK'
+                : 'PAILA Brain and Android app API levels do not match — update PAILA'
+            );
+          }
+        } catch {
+          // Ignore malformed compat.json here; check-compat / upgrade gate handle it
         }
       }
       const batteryPct = Number.isFinite(deviceStatus?.batteryPct) && deviceStatus.batteryPct >= 0
@@ -351,6 +369,7 @@ export class PailaDevOpsService {
           charging: deviceStatus?.charging ?? null,
           freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
           recentTimeoutCount: orderMetrics.recentTimeoutCount,
+          bridgeApi,
         },
         deviceSecurity: security,
       });

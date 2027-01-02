@@ -70,7 +70,8 @@ data class CompanionSetupStatus(
     val lanSetupUrl: String = "",
     val googleConnected: Boolean = false,
     val googleEmail: String = "",
-    val googleOauthConfigured: Boolean = false
+    val googleOauthConfigured: Boolean = false,
+    val brainApi: Int = 0
 )
 
 data class HubSupportResponse(
@@ -1005,6 +1006,8 @@ class OrderApiClient(
             val runnerObj = obj.optJSONObject("runner")
             val lanObj = obj.optJSONObject("lanSetup")
             val googleObj = obj.optJSONObject("googleAccount")
+            val compatObj = obj.optJSONObject("compat")
+            val brainApi = (compatObj?.optInt("brainApi", 0) ?: obj.optInt("brainApi", 0)).coerceAtLeast(0)
             CompanionSetupStatus(
                 reachable = obj.optBoolean("reachable", true),
                 agyInstalled = agyObj?.optBoolean("installed", false)
@@ -1055,7 +1058,8 @@ class OrderApiClient(
                     optCleanString(obj, "googleEmail")
                 },
                 googleOauthConfigured = googleObj?.optBoolean("oauthConfigured", false)
-                    ?: obj.optBoolean("googleOauthConfigured", false)
+                    ?: obj.optBoolean("googleOauthConfigured", false),
+                brainApi = brainApi
             )
         } catch (_: Exception) {
             null

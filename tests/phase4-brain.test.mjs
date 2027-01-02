@@ -581,7 +581,11 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
       // Health is open
       const healthRes = await fetch(`${url}/health`);
       assert.equal(healthRes.status, 200);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'paila-companion-api' });
+      assert.deepEqual(await healthRes.json(), {
+        ok: true,
+        service: 'paila-companion-api',
+        compat: { brainApi: 1, minBridgeApi: 0 },
+      });
 
       // Unauthorized without Bearer token
       const unauthOrders = await fetch(`${url}/orders`);

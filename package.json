@@ -13,7 +13,7 @@
     "test:phase5": "node --test tests/phase5-*.test.mjs",
     "provision:qr": "node provisioning/src/qr-generator.mjs",
     "provision:adb": "node provisioning/src/provision-adb.mjs",
-    "android:test": "cd android && ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest --no-daemon",
+    "android:test": "cd android && ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:testDebugUnitTest --no-daemon",
     "android:build": "cd android && ANDROID_HOME=${ANDROID_HOME:-/home/ubuntu/android-sdk} ./gradlew :bridge-core:test :usage-core:test :bergretter-core:test :tolino-reader:testDebugUnitTest :app:assembleDebug :tolino-reader:assembleDebug :bergretter:assembleDebug --no-daemon",
     "bridge:cli": "node bridge-client/src/cli.mjs",
     "brain": "node brain/src/index.mjs"

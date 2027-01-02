@@ -147,6 +147,7 @@ class McpServerTest {
         val json = JSONObject(body)
         assertTrue(json.getBoolean("ok"))
         assertEquals("paila-bridge", json.getString("service"))
+        assertEquals(Compat.BRIDGE_API, json.getInt("apiLevel"))
     }
 
     @Test

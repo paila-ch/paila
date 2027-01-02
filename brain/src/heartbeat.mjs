@@ -20,6 +20,8 @@ export class BrainHeartbeat {
   #running = false;
   #timer = null;
   #loopId = 0;
+  #lastTickOkAtMs = 0;
+  #lastIntervalMs = 0;
 
   constructor({
     bridgeClient,
@@ -38,6 +40,14 @@ export class BrainHeartbeat {
     this.#router = router;
     this.#approvalRelay = approvalRelay;
     this.#voice = voice;
+  }
+
+  get lastTickOkAtMs() {
+    return this.#lastTickOkAtMs;
+  }
+
+  get lastIntervalMs() {
+    return this.#lastIntervalMs;
   }
 
   /**
@@ -244,6 +254,8 @@ export class BrainHeartbeat {
       try {
         const res = await this.tick();
         delay = res.heartbeatIntervalMs || delay;
+        this.#lastTickOkAtMs = Date.now();
+        this.#lastIntervalMs = delay;
         if (onTick) await onTick(res);
       } catch (err) {
         if (onError) {

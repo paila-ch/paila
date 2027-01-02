@@ -675,3 +675,50 @@ test('TelegramChannel #pollLoop absorbs brief transient ECONNRESET blips and thr
   assert.equal(infos.length, 1);
   assert.match(infos[0], /recovered after 1 suppressed.*ENOTFOUND/);
 });
+
+test('PailaDevOpsService forwards deviceContext.bridgeApi and recommends update on running mismatch', async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-devops-compat-'));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const stateDir = path.join(tmpRoot, 'state');
+  const repoDir = path.join(tmpRoot, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, 'compat.json'),
+    JSON.stringify({ brainApi: 2, minBrainApi: 0, bridgeApi: 2, minBridgeApi: 2 })
+  );
+
+  const seenContexts = [];
+  const makeSvc = (healthFn) => new PailaDevOpsService({
+    stateDir,
+    pailaHome: tmpRoot,
+    repoRoot: repoDir,
+    mcpConfigPath: path.join(tmpRoot, 'mcp.json'),
+    bridgeClient: {
+      health: healthFn,
+      callTool: async () => ({ ok: true, data: { batteryPct: 85, charging: true } }),
+    },
+    upgradeManager: {
+      getState: () => ({ channel: 'main' }),
+      markCurrentVerified: () => {},
+      checkAndUpgrade: async (opts) => {
+        seenContexts.push(opts.deviceContext);
+        return { channel: 'main', currentCommit: 'abc', behind: 0, updated: false, rolledBack: false, decision: 'none' };
+      },
+    },
+  });
+
+  // 1. apiLevel present and below minBridgeApi -> bridgeApi=1 and recommendation added
+  const r1 = await makeSvc(async () => ({ ok: true, apiLevel: 1 })).runCheck({ applyUpdates: false, pruneArtifacts: false });
+  assert.equal(seenContexts[0].bridgeApi, 1);
+  assert.ok(r1.recommendations.some((m) => /too old/i.test(m)));
+
+  // 2. health ok without apiLevel -> bridgeApi=0 and recommendation added
+  const r2 = await makeSvc(async () => ({ ok: true })).runCheck({ applyUpdates: false, pruneArtifacts: false });
+  assert.equal(seenContexts[1].bridgeApi, 0);
+  assert.ok(r2.recommendations.some((m) => /too old/i.test(m)));
+
+  // 3. bridge unreachable -> bridgeApi=null
+  const r3 = await makeSvc(async () => { throw new Error('ECONNREFUSED'); }).runCheck({ applyUpdates: false, pruneArtifacts: false });
+  assert.equal(seenContexts[2].bridgeApi, null);
+  assert.ok(r3.warnings.some((w) => /Bridge unreachable/.test(w)));
+});

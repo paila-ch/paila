@@ -1,5 +1,6 @@
 package io.paila.bridge.mcp
 
+import io.paila.bridge.Compat
 import io.paila.bridge.policy.ApprovalRequest
 import io.paila.bridge.policy.DecisionOutcome
 import io.paila.bridge.policy.PolicyDecision
@@ -135,6 +136,7 @@ class McpServer(
                         .put("ok", true)
                         .put("service", "paila-bridge")
                         .put("version", serverVersion)
+                        .put("apiLevel", Compat.BRIDGE_API)
                 )
             }
             req.method == "POST" && path == "/mcp" -> {

@@ -93,12 +93,24 @@ class PailaBridgeService : Service() {
             activePackage = { UiAutomationBridge.resolveActivePackage() },
             onChanged = { notifyStateChanged() }
         )
+        val serverVersion = try {
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            pi.versionName?.takeIf { it.isNotBlank() } ?: "0.1.0"
+        } catch (_: Exception) {
+            "0.1.0"
+        }
         val server = McpServer(
             registry = registry,
             bridgeToken = bridgeToken,
             ownerToken = ownerToken,
             port = DEFAULT_PORT,
             maxBodyBytes = 2 * 1024 * 1024,
+            serverVersion = serverVersion,
             onApproved = { req -> controller.execute(req) }
         )
         try {
