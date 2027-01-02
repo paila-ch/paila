@@ -161,6 +161,10 @@ export class TelegramChannel {
   #onHelperProposal;
   #onProposalDecision;
   #onUiProfile;
+  #onFactDecision;
+  #onFactRemember;
+  #onFactList;
+  #onFactDelete;
   #awaitingSupportNote = false;
   #fwdArmedUntil = 0;
   #nowFn = Date.now;
@@ -184,6 +188,10 @@ export class TelegramChannel {
     onHelperProposal = null,
     onProposalDecision = null,
     onUiProfile = null,
+    onFactDecision = null,
+    onFactRemember = null,
+    onFactList = null,
+    onFactDelete = null,
     fetchFn = fetch,
     nowFn = Date.now,
   } = {}) {
@@ -197,6 +205,10 @@ export class TelegramChannel {
     this.#onHelperProposal = onHelperProposal;
     this.#onProposalDecision = onProposalDecision;
     this.#onUiProfile = onUiProfile;
+    this.#onFactDecision = onFactDecision;
+    this.#onFactRemember = onFactRemember;
+    this.#onFactList = onFactList;
+    this.#onFactDelete = onFactDelete;
     this.#fetchFn = fetchFn;
     this.#nowFn = typeof nowFn === 'function' ? nowFn : Date.now;
 
@@ -562,6 +574,45 @@ export class TelegramChannel {
       await this.answerCallbackQuery(cb.id, errMsg);
       return { accepted: false, reason: 'order_retry_failed', orderId, error: errMsg };
     }
+    const factMatch = data.match(/^fact:(yes|no|del):(mem_[a-f0-9]{12})$/);
+    if (factMatch) {
+      const action = factMatch[1];
+      const factId = factMatch[2];
+      if (action === 'del') {
+        if (!this.#onFactDelete) {
+          await this.answerCallbackQuery(cb.id, 'Memory is not enabled.');
+          return { accepted: false, reason: 'no_fact_handler', factId };
+        }
+        const delResult = await Promise.resolve(this.#onFactDelete({ id: factId }));
+        const removed = typeof delResult === 'boolean' ? delResult : Boolean(delResult?.ok);
+        if (cb.message?.message_id) {
+          await this.clearReplyMarkup(chatId, cb.message.message_id);
+        }
+        if (!removed) {
+          await this.answerCallbackQuery(cb.id, 'Fact not found.');
+          return { accepted: false, reason: 'fact_not_found', factId };
+        }
+        await this.answerCallbackQuery(cb.id, 'Deleted.');
+        return { accepted: true, command: 'fact_delete', factId };
+      }
+      if (!this.#onFactDecision) {
+        await this.answerCallbackQuery(cb.id, 'Memory is not enabled.');
+        return { accepted: false, reason: 'no_fact_handler', factId };
+      }
+      const approve = action === 'yes';
+      const result = await Promise.resolve(this.#onFactDecision({ id: factId, approve }));
+      if (cb.message?.message_id) {
+        await this.clearReplyMarkup(chatId, cb.message.message_id);
+      }
+      if (!result?.ok) {
+        const errMsg = result?.error || 'Could not update fact.';
+        await this.answerCallbackQuery(cb.id, errMsg);
+        await this.sendMessage(chatId, errMsg);
+        return { accepted: false, reason: 'fact_decision_failed', factId };
+      }
+      await this.answerCallbackQuery(cb.id, approve ? 'Saved.' : 'Declined.');
+      return { accepted: true, command: 'fact_decision', factId, approve };
+    }
     const match = data.match(/^prop:(yes|no):(prop_[a-f0-9]+)$/i);
     if (!match) {
       await this.answerCallbackQuery(cb.id);
@@ -697,6 +748,75 @@ export class TelegramChannel {
       }
       await this.sendMessage(chatId, `Theme set to ${res.uiProfile.theme}.`);
       return { accepted: true, command: 'theme_set', theme: res.uiProfile.theme };
+    }
+
+    return null;
+  }
+
+  async #handleFactCommand(chatId, text) {
+    const rememberMatch = text.match(/^\/remember(?:@\S+)?(?:\s+([\s\S]+))?$/i);
+    if (rememberMatch) {
+      const factText = String(rememberMatch[1] || '').trim();
+      if (!factText) {
+        await this.sendMessage(chatId, 'Usage: /remember <fact>');
+        return { accepted: false, reason: 'invalid_remember_args' };
+      }
+      if (!this.#onFactRemember) {
+        await this.sendMessage(chatId, 'Memory is not enabled.');
+        return { accepted: false, reason: 'no_fact_handler' };
+      }
+      const res = await Promise.resolve(this.#onFactRemember({ text: factText }));
+      if (!res?.ok) {
+        await this.sendMessage(chatId, res?.error || 'Could not remember that.');
+        return { accepted: false, reason: 'fact_remember_failed', error: res?.error || '' };
+      }
+      const msg = res.duplicate
+        ? `Already remembered: ${res.fact?.text || factText}`
+        : `Remembered: ${res.fact?.text || factText}`;
+      await this.sendMessage(chatId, msg);
+      return { accepted: true, command: 'fact_remember', factId: res.fact?.id || null };
+    }
+
+    if (/^\/memory(?:@\S+)?(?:\s+.*)?$/i.test(text)) {
+      if (!this.#onFactList) {
+        await this.sendMessage(chatId, 'Memory is not enabled.');
+        return { accepted: false, reason: 'no_fact_handler' };
+      }
+      const raw = await Promise.resolve(this.#onFactList());
+      const facts = Array.isArray(raw) ? raw : (Array.isArray(raw?.facts) ? raw.facts : []);
+      const pending = facts.filter((f) => f && f.status === 'pending');
+      const approved = facts.filter((f) => f && f.status !== 'pending');
+      const ordered = [...pending, ...approved];
+      if (ordered.length === 0) {
+        await this.sendMessage(chatId, 'No saved facts yet. Use /remember <text> to add one.');
+        return { accepted: true, command: 'fact_list', count: 0 };
+      }
+      const shown = ordered.slice(0, 20);
+      for (const fact of shown) {
+        if (fact.status === 'pending') {
+          await this.sendMessage(chatId, `Pending: ${fact.text}`, {
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: 'Yes', callback_data: `fact:yes:${fact.id}` },
+                { text: 'No', callback_data: `fact:no:${fact.id}` },
+              ]],
+            },
+          });
+        } else {
+          await this.sendMessage(chatId, fact.text, {
+            replyMarkup: {
+              inline_keyboard: [[
+                { text: 'Delete', callback_data: `fact:del:${fact.id}` },
+              ]],
+            },
+          });
+        }
+      }
+      const remaining = ordered.length - shown.length;
+      if (remaining > 0) {
+        await this.sendMessage(chatId, `…and ${remaining} more in the PAILA app.`);
+      }
+      return { accepted: true, command: 'fact_list', count: ordered.length, shown: shown.length };
     }
 
     return null;
@@ -943,6 +1063,12 @@ export class TelegramChannel {
       return uiProfileCmdRes;
     }
 
+    const factCmdRes = await this.#handleFactCommand(chatId, text);
+    if (factCmdRes) {
+      this.#fwdArmedUntil = 0;
+      return factCmdRes;
+    }
+
     if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
       this.#fwdArmedUntil = 0;
       await this.sendMessage(
@@ -1156,6 +1282,8 @@ export class TelegramChannel {
       'telegram-updates.json',
       'backup-state.json',
       'alive-state.json',
+      'memory.jsonl',
+      'memory-facts-state.json',
     ]);
     if (protectedFiles.has(path.basename(resolved))) {
       return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };

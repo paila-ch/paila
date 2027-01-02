@@ -82,13 +82,25 @@ export class LocalMemoryStore {
           this.#corruptLinesSkipped++;
         }
       }
-      if (this.#entries.length > this.#maxEntries) {
-        this.#entries = this.#entries.slice(-this.#maxEntries);
-      }
+      this.#trimToMaxEntries();
       this.#rebuildDedupeIndex();
     }
     this.#loaded = true;
     return this;
+  }
+
+  #trimToMaxEntries() {
+    if (this.#entries.length <= this.#maxEntries) return;
+    let excess = this.#entries.length - this.#maxEntries;
+    const kept = [];
+    for (const e of this.#entries) {
+      if (excess > 0 && e.kind !== 'fact') {
+        excess--;
+        continue;
+      }
+      kept.push(e);
+    }
+    this.#entries = excess > 0 ? kept.slice(excess) : kept;
   }
 
   hasDedupeKey(dedupeKey) {
@@ -146,27 +158,95 @@ export class LocalMemoryStore {
     }
 
     if (this.#entries.length > this.#maxEntries) {
-      this.#entries = this.#entries.slice(-this.#maxEntries);
+      this.#trimToMaxEntries();
       this.#rebuildDedupeIndex();
       this.compact();
     }
     return entry;
   }
 
+  get(id) {
+    this.load();
+    if (typeof id !== 'string' || !id) return null;
+    const entry = this.#entries.find((e) => e.id === id);
+    return entry ? { ...entry, metadata: { ...(entry.metadata || {}) } } : null;
+  }
+
+  update(id, patch = {}) {
+    if (typeof id !== 'string' || !id) return null;
+    this.#loaded = false;
+    this.load();
+    const idx = this.#entries.findIndex((e) => e.id === id);
+    if (idx === -1) return null;
+    const current = this.#entries[idx];
+    const next = { ...current };
+    if (patch && typeof patch === 'object') {
+      if (patch.text !== undefined) {
+        const cleanText = String(patch.text || '').trim();
+        if (!cleanText) {
+          throw new TypeError('Memory text must be non-empty');
+        }
+        next.text = cleanText;
+      }
+      if (patch.metadata && typeof patch.metadata === 'object' && !Array.isArray(patch.metadata)) {
+        next.metadata = { ...(current.metadata || {}), ...patch.metadata };
+      }
+    }
+    this.#entries[idx] = next;
+    this.#rebuildDedupeIndex();
+    this.compact();
+    return { ...next, metadata: { ...(next.metadata || {}) } };
+  }
+
+  delete(id) {
+    if (typeof id !== 'string' || !id) return false;
+    this.#loaded = false;
+    this.load();
+    const before = this.#entries.length;
+    this.#entries = this.#entries.filter((e) => e.id !== id);
+    if (this.#entries.length === before) return false;
+    this.#rebuildDedupeIndex();
+    this.compact();
+    return true;
+  }
+
+  listByKind(kind) {
+    this.load();
+    const targetKind = String(kind || '');
+    return this.#entries
+      .filter((e) => e.kind === targetKind)
+      .reverse()
+      .sort((a, b) => (b.ts || 0) - (a.ts || 0))
+      .map((e) => ({ ...e, metadata: { ...(e.metadata || {}) } }));
+  }
+
   compact() {
     this.load();
-    fs.mkdirSync(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
     const tmp = `${this.#filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    const body = this.#entries.map((e) => JSON.stringify(e)).join('\n') + (this.#entries.length ? '\n' : '');
-    fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, this.#filePath);
+    try {
+      fs.mkdirSync(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
+      const body = this.#entries.map((e) => JSON.stringify(e)).join('\n') + (this.#entries.length ? '\n' : '');
+      fs.writeFileSync(tmp, body, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, this.#filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      this.#loaded = false;
+      throw err;
+    }
+  }
+
+  #isVisibleInRecall(entry) {
+    if (entry.kind !== 'fact') return true;
+    return entry.metadata?.status === 'approved';
   }
 
   recent(limit = 20, { kinds = null } = {}) {
     this.load();
     const safeLimit = Math.max(1, Math.min(200, Number(limit) || 20));
     const kindSet = Array.isArray(kinds) && kinds.length > 0 ? new Set(kinds) : null;
-    const filtered = kindSet ? this.#entries.filter((e) => kindSet.has(e.kind)) : this.#entries;
+    const filtered = this.#entries.filter(
+      (e) => this.#isVisibleInRecall(e) && (!kindSet || kindSet.has(e.kind))
+    );
     return filtered.slice(-safeLimit).reverse();
   }
 
@@ -183,7 +263,9 @@ export class LocalMemoryStore {
       return this.recent(safeLimit, { kinds });
     }
 
-    const candidates = kindSet ? this.#entries.filter((e) => kindSet.has(e.kind)) : this.#entries;
+    const candidates = this.#entries.filter(
+      (e) => this.#isVisibleInRecall(e) && (!kindSet || kindSet.has(e.kind))
+    );
     const scored = [];
     for (const entry of candidates) {
       let lexicalScore = 0;

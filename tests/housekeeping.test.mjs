@@ -8,6 +8,7 @@ import {
   runHousekeeping,
   runAndroidHousekeeping,
   capJsonlFile,
+  isFactLine,
   APT_ARCHIVE_MAX_AGE_MS,
   KEEP_LOG_BYTES,
   TIER2_INTERVAL_MS,
@@ -638,6 +639,38 @@ test('PailaDevOpsService housekeepingConfig cannot override pruneArtifacts or st
     assert.ok(ran.bytesFreed > 1024 * 1024);
     assert.equal(fs.existsSync(path.join(stateDir, 'housekeeping-state.json')), true);
     assert.equal(fs.existsSync(path.join(otherStateDir, 'housekeeping-state.json')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('capJsonlFile with isFactLine preserves oldest facts over 5 MB including one straddling the cut boundary', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-hk-facts-'));
+  const memFile = path.join(root, 'memory.jsonl');
+  try {
+    const oldestFact = JSON.stringify({ id: 'mem_oldest000001', kind: 'fact', text: 'Oldest durable fact' }) + '\n';
+    const noteLine = JSON.stringify({ id: 'mem_note00000001', kind: 'note', text: 'n'.repeat(180) }) + '\n';
+    const cutFact = JSON.stringify({ id: 'mem_cut000000002', kind: 'fact', text: 'Fact right on the cut boundary ' + 'x'.repeat(80) }) + '\n';
+
+    const targetSize = 5 * 1024 * 1024 + 512 * 1024;
+    const keepBytes = 2.5 * 1024 * 1024;
+    const preBoundaryCount = Math.floor((targetSize - keepBytes - oldestFact.length - Math.floor(cutFact.length / 2)) / noteLine.length);
+    const prefix = oldestFact + noteLine.repeat(preBoundaryCount) + cutFact;
+    const remainingBytes = targetSize - Buffer.byteLength(prefix, 'utf8');
+    const suffixCount = Math.ceil(remainingBytes / noteLine.length);
+    fs.writeFileSync(memFile, prefix + noteLine.repeat(suffixCount));
+
+    assert.ok(fs.statSync(memFile).size > 5 * 1024 * 1024);
+    const freed = capJsonlFile(memFile, { keepLine: isFactLine });
+    assert.ok(freed > 0);
+
+    const lines = fs.readFileSync(memFile, 'utf8').trim().split('\n');
+    const parsed = lines.map((l) => JSON.parse(l));
+    assert.equal(parsed[0].id, 'mem_oldest000001');
+    assert.equal(parsed[1].id, 'mem_cut000000002');
+    assert.equal(isFactLine('{bad json'), false);
+    assert.equal(isFactLine(noteLine), false);
+    assert.equal(isFactLine(oldestFact), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

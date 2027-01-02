@@ -356,11 +356,69 @@ function releaseFileLock(lockPath) {
   }
 }
 
+export function isFactLine(line) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Boolean(parsed && typeof parsed === 'object' && parsed.kind === 'fact');
+  } catch {
+    return false;
+  }
+}
+
+function readMatchingHeadLines(filePath, headEndOffset, keepLine) {
+  if (!headEndOffset || headEndOffset <= 0 || typeof keepLine !== 'function') {
+    return Buffer.alloc(0);
+  }
+  const chunkSize = 64 * 1024;
+  const buf = Buffer.alloc(chunkSize);
+  const keptChunks = [];
+  let remainder = Buffer.alloc(0);
+  let pos = 0;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    while (pos < headEndOffset) {
+      const toRead = Math.min(chunkSize, headEndOffset - pos);
+      const n = fs.readSync(fd, buf, 0, toRead, pos);
+      if (n <= 0) break;
+      pos += n;
+      const combined = remainder.length > 0
+        ? Buffer.concat([remainder, buf.subarray(0, n)])
+        : buf.subarray(0, n);
+      let lineStart = 0;
+      while (lineStart < combined.length) {
+        const nl = combined.indexOf(0x0a, lineStart);
+        if (nl === -1) break;
+        const lineBuf = combined.subarray(lineStart, nl);
+        const lineStr = lineBuf.toString('utf8').replace(/\r$/, '');
+        if (lineStr && keepLine(lineStr)) {
+          keptChunks.push(Buffer.from(`${lineStr}\n`, 'utf8'));
+        }
+        lineStart = nl + 1;
+      }
+      remainder = lineStart < combined.length
+        ? Buffer.from(combined.subarray(lineStart))
+        : Buffer.alloc(0);
+    }
+    if (remainder.length > 0) {
+      const lineStr = remainder.toString('utf8').replace(/\r$/, '');
+      if (lineStr && keepLine(lineStr)) {
+        keptChunks.push(Buffer.from(`${lineStr}\n`, 'utf8'));
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return keptChunks.length > 0 ? Buffer.concat(keptChunks) : Buffer.alloc(0);
+}
+
 export function capJsonlFile(filePath, {
   maxBytes = MAX_MEMORY_JSONL_BYTES,
   keepBytes = KEEP_MEMORY_JSONL_BYTES,
   now = Date.now(),
   maxRetries = JSONL_CAP_MAX_RETRIES,
+  keepLine = null,
 } = {}) {
   if (!filePath || !Number.isFinite(keepBytes) || keepBytes <= 0) return 0;
   const lockPath = `${filePath}.lock`;
@@ -398,23 +456,30 @@ export function capJsonlFile(filePath, {
       }
 
       let slice = buf.subarray(0, readBytes);
+      let trimStart = 0;
       // Discard incomplete leading record unless we started at a record boundary.
       if (startOffset > 0 && prevByte !== 0x0a) {
         const firstNl = slice.indexOf(0x0a);
         if (firstNl === -1) return 0;
-        slice = slice.subarray(firstNl + 1);
+        trimStart = firstNl + 1;
+        slice = slice.subarray(trimStart);
       }
+      const tailStartOffset = startOffset + trimStart;
       // Discard incomplete trailing record if tail does not end with a newline.
       if (slice.length > 0 && slice[slice.length - 1] !== 0x0a) {
         const lastNl = slice.lastIndexOf(0x0a);
         if (lastNl === -1) return 0;
         slice = slice.subarray(0, lastNl + 1);
       }
-      if (slice.length === 0 || slice.length >= before.size) return 0;
+      const keptHead = typeof keepLine === 'function'
+        ? readMatchingHeadLines(filePath, tailStartOffset, keepLine)
+        : Buffer.alloc(0);
+      const outBuf = keptHead.length > 0 ? Buffer.concat([keptHead, slice]) : slice;
+      if (outBuf.length === 0 || outBuf.length >= before.size) return 0;
 
       const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
       try {
-        fs.writeFileSync(tmp, slice, { mode: 0o600 });
+        fs.writeFileSync(tmp, outBuf, { mode: 0o600 });
         const after = fs.lstatSync(filePath);
         if (
           after.ino !== before.ino
@@ -426,7 +491,7 @@ export function capJsonlFile(filePath, {
           continue;
         }
         fs.renameSync(tmp, filePath);
-        return Math.max(0, before.size - slice.length);
+        return Math.max(0, before.size - outBuf.length);
       } catch (err) {
         try { fs.unlinkSync(tmp); } catch { /* ignore */ }
         throw err;
@@ -696,7 +761,10 @@ export async function runHousekeeping({
         allowDirs: true,
       });
       byCategory.geminiCli += pruneGeminiCliDir(resolvedGeminiDir, { now });
-      byCategory.memoryJsonl += capJsonlFile(path.join(stateDir, 'memory.jsonl'), { now });
+      byCategory.memoryJsonl += capJsonlFile(path.join(stateDir, 'memory.jsonl'), {
+        now,
+        keepLine: isFactLine,
+      });
       nextState.lastTier2AtMs = now;
       nextState.lastTier2At = new Date(now).toISOString();
       stateChanged = true;

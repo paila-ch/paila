@@ -2,7 +2,7 @@ import { UsageStore, parseCounters } from './usage-store.mjs';
 
 export const APP_USAGE_FILE = 'app-usage.json';
 
-const SCREENS = ['wizard', 'face', 'all_today', 'support', 'settings', 'developer', 'order_detail', 'live_chat'];
+const SCREENS = ['wizard', 'face', 'all_today', 'support', 'settings', 'developer', 'order_detail', 'live_chat', 'memory'];
 
 /** The only names that are accepted. Keep in step with `AppUsage.kt` and its callers in `MainActivity.kt`. */
 const KEYS = new Set([

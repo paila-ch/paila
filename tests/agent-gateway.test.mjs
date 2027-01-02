@@ -543,6 +543,95 @@ test('AgentGateway Google API classification, clean create exceptions, 64KB cap,
   assert.equal(await readPaused({ callTool: async () => ({ ok: true, data: { paused: false } }) }), false);
 });
 
+test('AgentGateway paila_memory_propose works when clean, blocks after paila_google_api or taint, and leaves helper messaging unchanged', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-gw-facts-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  const orderStore = new OrderStore({ stateDir: tmpDir }).load();
+  const cleanOrder = orderStore.createOrder({ prompt: 'Remember and check mail', source: 'app' });
+  const googleOrder = orderStore.createOrder({ prompt: 'Google write then fact', source: 'app' });
+  const taintedOrder = orderStore.createOrder({ prompt: 'Tainted order', source: 'app', tainted: true, taintReasons: ['test'] });
+
+  const bridge = makeFakeBridge();
+  const coordinator = new ApprovalCoordinator({ bridgeClient: bridge, orderStore });
+  t.after(() => coordinator.stop());
+
+  const proposed = [];
+  const tgSent = [];
+  const gateway = new AgentGateway({
+    bridgeClient: bridge,
+    orderStore,
+    coordinator,
+    googleAccount: {
+      getStatus: () => ({ connected: true, email: 'paila@gmail.com' }),
+      callGoogleApi: async () => ({ ok: true, status: 200, data: { items: [] } }),
+    },
+    telegramChannel: {
+      getStatus: () => ({ configured: true, paired: true, ownerChatId: '100', helpers: [{ chatId: '200', name: 'Stephan' }] }),
+      sendMessage: async (chatId, text) => { tgSent.push({ chatId, text }); },
+    },
+    onFactProposal: async ({ text }) => {
+      proposed.push(text);
+      return { ok: true, fact: { id: 'mem_1234567890ab', text, status: 'pending' } };
+    },
+  });
+
+  // 1. Clean order can propose a fact
+  const okRes = await gateway.handleRpc({
+    orderId: cleanOrder.id,
+    message: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'paila_memory_propose', arguments: { text: 'Drinks tea' } } },
+  });
+  assert.equal(okRes.result.isError, false);
+  assert.deepEqual(proposed, ['Drinks tea']);
+
+  // 2. Google API read blocks paila_memory_propose in same order
+  await gateway.handleRpc({
+    orderId: cleanOrder.id,
+    message: { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'paila_google_api', arguments: { url: 'https://gmail.googleapis.com/gmail/v1/users/me/messages' } } },
+  });
+  const afterRead = await gateway.handleRpc({
+    orderId: cleanOrder.id,
+    message: { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'paila_memory_propose', arguments: { text: 'From email' } } },
+  });
+  assert.equal(afterRead.result.isError, true);
+  assert.equal(JSON.parse(afterRead.result.content[0].text).status, 'denied');
+  assert.deepEqual(proposed, ['Drinks tea']);
+
+  // 3. Even non-tainting Google API call (calendar insert) blocks paila_memory_propose without blocking helper messaging
+  await gateway.handleRpc({
+    orderId: googleOrder.id,
+    message: {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'paila_google_api', arguments: { url: 'https://www.googleapis.com/calendar/v3/calendars/primary/events', method: 'POST', body: { summary: 'Lunch' } } },
+    },
+  });
+  assert.equal(orderStore.getOrder(googleOrder.id).tainted, false);
+  const afterCal = await gateway.handleRpc({
+    orderId: googleOrder.id,
+    message: { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'paila_memory_propose', arguments: { text: 'Should block' } } },
+  });
+  assert.equal(afterCal.result.isError, true);
+  assert.equal(JSON.parse(afterCal.result.content[0].text).status, 'denied');
+
+  // Helper messaging on googleOrder still sends cleanly (not tainted)
+  const helperMsg = await gateway.handleRpc({
+    orderId: googleOrder.id,
+    message: { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'paila_telegram_send', arguments: { recipient: 'Stephan', text: 'Event added' } } },
+  });
+  assert.equal(helperMsg.result.isError, false);
+  assert.equal(tgSent.length, 1);
+
+  // 4. Tainted order refuses paila_memory_propose
+  const onTainted = await gateway.handleRpc({
+    orderId: taintedOrder.id,
+    message: { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'paila_memory_propose', arguments: { text: 'Injected' } } },
+  });
+  assert.equal(onTainted.result.isError, true);
+  assert.equal(JSON.parse(onTainted.result.content[0].text).status, 'denied');
+});
+
 test('createBrainRuntime taints email/attachment/onProgress orders and GmailChannel skips fixed reply when paused', async (t) => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'paila-rt-taint-'));
   t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));

@@ -113,7 +113,7 @@ import java.util.Locale
  */
 class MainActivity : Activity() {
 
-    private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT }
+    private enum class Screen { WIZARD, FACE, ALL_TODAY, SUPPORT, SETTINGS, DEVELOPER, ORDER_DETAIL, LIVE_CHAT, MEMORY }
     private lateinit var usage: AppUsage
     private var liveUserHeard = false
     private data class LiveChatEntry(val role: String, var text: String)
@@ -199,7 +199,9 @@ class MainActivity : Activity() {
 
     private var cachedOrders: List<PailaOrder> = emptyList()
     private var cachedProposals: List<PailaProposal> = emptyList()
+    private var cachedFacts: List<PailaFact>? = null
     private val decidingProposalIds = mutableSetOf<String>()
+    private val busyFactIds = mutableSetOf<String>()
     private var selectedOrderDetail: PailaOrder? = null
     private var cachedSetupStatus: CompanionSetupStatus? = null
     private var brainReachable: Boolean? = null
@@ -213,6 +215,7 @@ class MainActivity : Activity() {
     private var isActivityStarted = false
     private var orderPollInFlight = false
     private var proposalPollInFlight = false
+    private var factPollInFlight = false
     private var setupPollInFlight = false
     private var uiProfilePollInFlight = false
     private var uiProfileUpdatesInFlight = 0
@@ -618,6 +621,7 @@ class MainActivity : Activity() {
             Screen.DEVELOPER -> buildDeveloper(column, stickyHeader)
             Screen.ORDER_DETAIL -> buildOrderDetail(column, stickyHeader, stickyFooter)
             Screen.LIVE_CHAT -> buildLiveChat(column, stickyHeader, stickyFooter)
+            Screen.MEMORY -> buildMemory(column, stickyHeader)
         }
 
         val frame = FrameLayout(this).apply {
@@ -755,7 +759,7 @@ class MainActivity : Activity() {
             showScreen(Screen.FACE)
             true
         }
-        screen == Screen.DEVELOPER -> {
+        screen == Screen.DEVELOPER || screen == Screen.MEMORY -> {
             showScreen(Screen.SETTINGS)
             true
         }
@@ -778,6 +782,7 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val consumesBack = screen == Screen.SETTINGS ||
             screen == Screen.DEVELOPER ||
+            screen == Screen.MEMORY ||
             screen == Screen.ALL_TODAY ||
             screen == Screen.SUPPORT ||
             screen == Screen.ORDER_DETAIL ||
@@ -2178,6 +2183,22 @@ class MainActivity : Activity() {
             addView(googleSettingsBtn, ui.blockParams(bottomMarginDp = 8))
             addView(ui.pill(tr("Einrichtung erneut öffnen", "Reopen setup"), PillStyle.SECONDARY) {
                 openWizard(fromSettings = true, step = 1)
+            })
+        })
+
+        // Durable memory facts
+        column.addView(ui.card().apply {
+            addView(ui.sectionLabel(tr("Erinnerungen", "Memory")))
+            addView(ui.text(
+                tr(
+                    "Fakten ansehen, bestätigen oder löschen, die PAILA sich über dich gemerkt hat.",
+                    "View, approve or delete facts PAILA remembers about you."
+                ),
+                14f,
+                palette.textMuted
+            ), ui.blockParams(bottomMarginDp = 10))
+            addView(ui.pill(tr("Was PAILA sich merkt", "What PAILA remembers"), PillStyle.SECONDARY) {
+                showScreen(Screen.MEMORY)
             })
         })
 
@@ -5127,7 +5148,7 @@ class MainActivity : Activity() {
         Screen.FACE, Screen.ORDER_DETAIL, Screen.ALL_TODAY, Screen.LIVE_CHAT -> true
         Screen.SUPPORT -> false
         Screen.WIZARD -> wizardStep >= 3
-        Screen.SETTINGS, Screen.DEVELOPER -> true
+        Screen.SETTINGS, Screen.DEVELOPER, Screen.MEMORY -> true
     }
 
     private fun startPolling() {
@@ -5157,7 +5178,81 @@ class MainActivity : Activity() {
                 fetchSetupStatus()
                 if (screen == Screen.SETTINGS) fetchUiProfile()
             }
+            Screen.MEMORY -> fetchFacts()
             Screen.WIZARD -> if (wizardStep >= 3) fetchSetupStatus()
+        }
+    }
+
+    private fun buildMemory(column: LinearLayout, stickyHeader: LinearLayout): () -> Unit {
+        val back = ui.pill(tr("← Zurück", "← Back"), PillStyle.SECONDARY) { showScreen(Screen.SETTINGS) }
+        stickyHeader.addView(back, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        column.addView(ui.text(tr("Was PAILA sich merkt", "What PAILA remembers"), 24f, bold = true), ui.blockParams(bottomMarginDp = 12))
+        if (cachedFacts == null && !factPollInFlight) {
+            fetchFacts()
+        }
+        return MemoryScreenView.build(
+            column = column,
+            ui = ui,
+            tr = ::tr,
+            snapshot = { MemorySnapshot(cachedFacts, factPollInFlight, busyFactIds.toSet()) },
+            callbacks = MemoryCallbacks(
+                onDecide = { id, approve -> decideFact(id, approve) },
+                onDelete = { id -> deleteFact(id) }
+            )
+        )
+    }
+
+    private fun fetchFacts() {
+        if (factPollInFlight) return
+        factPollInFlight = true
+        orderApiClient.listFactsAsync { facts ->
+            factPollInFlight = false
+            if (isFinishing || isDestroyed) return@listFactsAsync
+            if (facts != null) {
+                brainReachable = true
+                cachedFacts = facts
+            } else {
+                brainReachable = false
+                cachedFacts = null
+            }
+            if (screen == Screen.MEMORY) {
+                refreshCurrentScreen()
+            }
+        }
+    }
+
+    private fun decideFact(id: String, approve: Boolean) {
+        if (!busyFactIds.add(id)) return
+        refreshCurrentScreen()
+        orderApiClient.decideFactAsync(id, approve) { res ->
+            if (isFinishing || isDestroyed) return@decideFactAsync
+            busyFactIds.remove(id)
+            if (res.ok) {
+                cachedFacts = cachedFacts?.let { list ->
+                    if (approve) list.map { if (it.id == id) it.copy(status = "approved") else it }
+                    else list.filterNot { it.id == id }
+                }
+            } else if (!res.error.isNullOrBlank()) {
+                toast(res.error)
+            }
+            fetchFacts()
+            refreshCurrentScreen()
+        }
+    }
+
+    private fun deleteFact(id: String) {
+        if (!busyFactIds.add(id)) return
+        refreshCurrentScreen()
+        orderApiClient.deleteFactAsync(id) { res ->
+            if (isFinishing || isDestroyed) return@deleteFactAsync
+            busyFactIds.remove(id)
+            if (res.ok) {
+                cachedFacts = cachedFacts?.filterNot { it.id == id }
+            } else if (!res.error.isNullOrBlank()) {
+                toast(res.error)
+            }
+            fetchFacts()
+            refreshCurrentScreen()
         }
     }
 
@@ -5380,6 +5475,7 @@ class MainActivity : Activity() {
         "voice" -> tr("Sprache", "Voice")
         "telegram" -> "Telegram"
         "proposal" -> tr("Vorschlag", "Proposal")
+        "briefing" -> tr("Tagesüberblick", "Briefing")
         else -> "App"
     }
 

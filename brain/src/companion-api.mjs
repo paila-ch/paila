@@ -213,6 +213,8 @@ export class CompanionApiServer {
   #appUsageStore;
   #agentSessionStore;
   #agentGateway;
+  #facts;
+  #onFactProposal;
   #compat;
   #timezone;
   #isOrderBusy;
@@ -252,6 +254,8 @@ export class CompanionApiServer {
     appUsageStore = null,
     agentSessionStore = null,
     agentGateway = null,
+    facts = null,
+    onFactProposal = null,
     compat = null,
     timezone = 'Europe/Zurich',
     isOrderBusy = null,
@@ -293,6 +297,8 @@ export class CompanionApiServer {
     this.#appUsageStore = appUsageStore;
     this.#agentSessionStore = agentSessionStore;
     this.#agentGateway = agentGateway;
+    this.#facts = facts;
+    this.#onFactProposal = onFactProposal;
     const rawCompat = compat || loadCompat();
     this.#compat = {
       brainApi: Number.isInteger(rawCompat?.brainApi) && rawCompat.brainApi >= 0 ? rawCompat.brainApi : 0,
@@ -597,6 +603,91 @@ export class CompanionApiServer {
         });
       }
       return sendJson(res, body.approve ? 202 : 200, result);
+    }
+
+    if (method === 'GET' && pathname === '/memory/facts') {
+      if (!this.#facts) {
+        return sendJson(res, 501, { ok: false, error: 'Durable facts are not enabled' });
+      }
+      const statusParam = (parsedUrl.searchParams.get('status') || '').trim().toLowerCase();
+      if (statusParam && statusParam !== 'pending' && statusParam !== 'approved') {
+        return sendJson(res, 400, { ok: false, error: 'Invalid status filter' });
+      }
+      const list = this.#facts.list({ status: statusParam || null }).map((f) => ({
+        id: f.id,
+        text: f.text,
+        status: f.status,
+        createdAt: f.createdAt,
+        approvedAt: f.approvedAt ?? null,
+      }));
+      return sendJson(res, 200, {
+        ok: true,
+        facts: list,
+        remainingToday: this.#facts.remainingToday(),
+      });
+    }
+
+    if (method === 'POST' && pathname === '/memory/facts') {
+      if (!this.#facts) {
+        return sendJson(res, 501, { ok: false, error: 'Durable facts are not enabled' });
+      }
+      const body = await readJsonBody(req);
+      const text = typeof body.text === 'string' ? body.text : '';
+      const result = this.#onFactProposal
+        ? await this.#onFactProposal({ text })
+        : this.#facts.propose({ text, origin: 'agy' });
+      if (result?.ok) {
+        return sendJson(res, result.duplicate ? 200 : 201, {
+          ok: true,
+          fact: result.fact,
+          ...(result.duplicate ? { duplicate: true } : {}),
+        });
+      }
+      const status = result?.code === 'NOT_ALLOWED'
+        ? 403
+        : result?.code === 'DAILY_LIMIT'
+          ? 429
+          : 400;
+      return sendJson(res, status, {
+        ok: false,
+        code: result?.code || 'INVALID',
+        error: result?.error || 'Could not propose fact',
+      });
+    }
+
+    const factDecideMatch = pathname.match(/^\/memory\/facts\/([^/]+)\/decide$/);
+    if (method === 'POST' && factDecideMatch) {
+      if (!this.#facts) {
+        return sendJson(res, 501, { ok: false, error: 'Durable facts are not enabled' });
+      }
+      const factId = this.#decodeParam(factDecideMatch[1]);
+      const body = await readJsonBody(req);
+      if (typeof body.approve !== 'boolean') {
+        return sendJson(res, 400, { ok: false, error: 'approve boolean is required' });
+      }
+      const result = this.#facts.decide(factId, { approve: body.approve, decidedBy: 'app' });
+      if (!result?.ok) {
+        const status = result?.code === 'NOT_FOUND' ? 404 : result?.code === 'ALREADY_DECIDED' ? 409 : 400;
+        return sendJson(res, status, {
+          ok: false,
+          code: result?.code || 'NOT_FOUND',
+          error: result?.error || 'Fact not found',
+        });
+      }
+      return sendJson(res, 200, result);
+    }
+
+    const factDeleteMatch = pathname.match(/^\/memory\/facts\/([^/]+)$/);
+    if (method === 'DELETE' && factDeleteMatch) {
+      if (!this.#facts) {
+        return sendJson(res, 501, { ok: false, error: 'Durable facts are not enabled' });
+      }
+      const factId = this.#decodeParam(factDeleteMatch[1]);
+      const removed = this.#facts.remove(factId);
+      if (!removed) {
+        return sendJson(res, 404, { ok: false, error: 'Fact not found' });
+      }
+      return sendJson(res, 200, { ok: true, deleted: true, id: factId });
     }
 
     if (method === 'GET' && pathname === '/papers') {

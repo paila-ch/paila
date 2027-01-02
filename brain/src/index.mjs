@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { PailaMcpClient } from '../../bridge-client/src/mcp-client.mjs';
 import { loadConfig, redactConfig } from './config.mjs';
 import { LocalMemoryStore } from './memory-store.mjs';
+import { DurableFacts } from './durable-facts.mjs';
 import { ModeController } from './mode-controller.mjs';
 import { IntelligenceRouter } from './router.mjs';
 import { EdgeVoicePipeline, detectWakeWord } from './edge-voice.mjs';
@@ -159,6 +160,7 @@ export function createBrainRuntime(
     bridgeToken: cfg.bridgeToken,
   });
   const memory = new LocalMemoryStore({ stateDir: cfg.stateDir }).load();
+  const facts = new DurableFacts({ memory, stateDir: cfg.stateDir });
   const modeController = new ModeController(cfg.mode);
   const router = new IntelligenceRouter({ memory, llmClient: llmClient ?? createHttpLlmClient(cfg.llm) });
   const voice = new EdgeVoicePipeline({ config: cfg.edgeVoice, bridgeClient });
@@ -304,6 +306,7 @@ export function createBrainRuntime(
   let inFlightOrderId = null;
   let inFlightPromise = null;
   let inFlightAbortController = null;
+  let inFlightFactsAllowed = false;
   const isOrderBusy = () => Boolean(inFlightOrderId);
   const cancelOrder = (orderId) => {
     agentSessionStore.revokeForOrder(orderId);
@@ -532,6 +535,9 @@ export function createBrainRuntime(
             history: priorMessages,
           });
         } else {
+        const isFactSource = source === 'app' || source === 'voice' || source === 'telegram';
+        const hasPhotoHint = /\[Attached files:[^\]]*\.(?:jpe?g|png|webp|gif|heic)/i.test(promptText);
+        inFlightFactsAllowed = isFactSource && !hasPhotoHint;
         let effectivePrompt = promptText;
         if (isVoiceTurn) {
           effectivePrompt = `${effectivePrompt}\n\n[Format: On your very first line, output ONLY "[TRANSCRIPT] " followed by a verbatim transcript of the user's voice message (no quotes or extra labels), then a blank line, then your reply.]`;
@@ -585,6 +591,10 @@ export function createBrainRuntime(
           }
         }
         if (source === 'app' || source === 'voice' || source === 'telegram') {
+          const factsBlock = facts.promptBlock();
+          if (factsBlock) {
+            effectivePrompt = `${effectivePrompt}\n\n${factsBlock}`;
+          }
           try {
             const tgStatus = telegramChannel?.getStatus?.();
             const helperNames = tgStatus?.configured && tgStatus?.paired && Array.isArray(tgStatus.helpers)
@@ -651,6 +661,7 @@ export function createBrainRuntime(
           inFlightOrderId = null;
           inFlightPromise = null;
           inFlightAbortController = null;
+          inFlightFactsAllowed = false;
         }
       }
 
@@ -1160,6 +1171,10 @@ export function createBrainRuntime(
         return { ok: false, error: err instanceof TypeError ? err.message : 'Could not save UI profile' };
       }
     },
+    onFactDecision: ({ id, approve }) => facts.decide(id, { approve, decidedBy: 'telegram' }),
+    onFactRemember: ({ text }) => facts.addByOwner({ text }),
+    onFactList: () => facts.list(),
+    onFactDelete: ({ id }) => facts.remove(id),
   });
 
   const lanSetupServer = new LanSetupServer({
@@ -1351,6 +1366,37 @@ export function createBrainRuntime(
       })
     : null;
 
+  async function handleFactProposal({ text } = {}) {
+    if (!inFlightFactsAllowed || !inFlightOrderId) {
+      return { ok: false, code: 'NOT_ALLOWED', error: 'Fact proposals are not allowed in this turn' };
+    }
+    const order = orderStore.getOrder(inFlightOrderId);
+    if (!order || order.tainted || order.untrusted) {
+      return { ok: false, code: 'NOT_ALLOWED', error: 'Fact proposals are not allowed in a tainted turn' };
+    }
+    const result = facts.propose({
+      text,
+      origin: 'agy',
+      orderId: inFlightOrderId,
+    });
+    if (result.ok && !result.duplicate && result.fact) {
+      const tgStatus = telegramChannel?.getStatus?.();
+      if (tgStatus?.configured && tgStatus?.paired && tgStatus?.ownerChatId) {
+        const msg = proposalLang === 'de'
+          ? `Soll ich mir merken:\n„${result.fact.text}“`
+          : `Should I remember:\n"${result.fact.text}"`;
+        const replyMarkup = {
+          inline_keyboard: [[
+            { text: proposalLang === 'de' ? 'Ja' : 'Yes', callback_data: `fact:yes:${result.fact.id}` },
+            { text: proposalLang === 'de' ? 'Nein' : 'No', callback_data: `fact:no:${result.fact.id}` },
+          ]],
+        };
+        await telegramChannel.sendMessage(tgStatus.ownerChatId, msg, { replyMarkup }).catch(() => {});
+      }
+    }
+    return result;
+  }
+
   const agentGateway = new AgentGateway({
     bridgeClient,
     googleAccount,
@@ -1359,6 +1405,7 @@ export function createBrainRuntime(
     skillManager,
     orderStore,
     coordinator: approvalCoordinator,
+    onFactProposal: handleFactProposal,
     capturesDir,
     stateDir: cfg.stateDir,
   });
@@ -1379,6 +1426,8 @@ export function createBrainRuntime(
     appUsageStore: new AppUsageStore({ stateDir: cfg.stateDir }),
     agentSessionStore,
     agentGateway,
+    facts,
+    onFactProposal: handleFactProposal,
     timezone: cfg.tolino?.timezone,
     agyRunner: runner,
     httpRunner: httpAgent,
@@ -1405,6 +1454,7 @@ export function createBrainRuntime(
     cfg,
     bridgeClient,
     memory,
+    facts,
     modeController,
     router,
     voice,

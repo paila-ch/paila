@@ -55,6 +55,18 @@ data class ProposalDecisionResult(
     val orderId: String = ""
 )
 
+data class PailaFact(
+    val id: String,
+    val text: String,
+    val status: String,
+    val createdAtMs: Long
+)
+
+data class FactActionResult(
+    val ok: Boolean,
+    val error: String? = null
+)
+
 data class CompanionSetupStatus(
     val reachable: Boolean,
     val agyInstalled: Boolean,
@@ -378,6 +390,64 @@ class OrderApiClient(
 
     fun decideProposalAsync(id: String, approve: Boolean, callback: (ProposalDecisionResult) -> Unit) {
         runAsync({ decideProposal(id, approve) }, callback)
+    }
+
+    fun listFacts(): List<PailaFact>? {
+        val res = request("GET", "/memory/facts") ?: return null
+        if (res.code !in 200..299) return null
+        return parseFacts(res.body)
+    }
+
+    fun listFactsAsync(callback: (List<PailaFact>?) -> Unit) {
+        runAsync({ listFacts() }, callback)
+    }
+
+    fun decideFact(id: String, approve: Boolean): FactActionResult {
+        if (id.isBlank()) return FactActionResult(ok = false, error = "Invalid fact ID")
+        val encoded = encodePathSegment(id)
+        val body = JSONObject().put("approve", approve)
+        val res = request("POST", "/memory/facts/$encoded/decide", body, timeoutMs = 10_000)
+            ?: return FactActionResult(ok = false, error = "Brain unreachable")
+        return parseFactActionResult(res)
+    }
+
+    fun decideFactAsync(id: String, approve: Boolean, callback: (FactActionResult) -> Unit) {
+        runAsync({ decideFact(id, approve) }, callback)
+    }
+
+    fun deleteFact(id: String): FactActionResult {
+        if (id.isBlank()) return FactActionResult(ok = false, error = "Invalid fact ID")
+        val encoded = encodePathSegment(id)
+        val res = request("DELETE", "/memory/facts/$encoded", timeoutMs = 10_000)
+            ?: return FactActionResult(ok = false, error = "Brain unreachable")
+        return parseFactActionResult(res)
+    }
+
+    fun deleteFactAsync(id: String, callback: (FactActionResult) -> Unit) {
+        runAsync({ deleteFact(id) }, callback)
+    }
+
+    private fun parseFactActionResult(res: HttpResponse): FactActionResult {
+        return try {
+            val trimmed = res.body.trim()
+            if (trimmed.isEmpty()) {
+                return FactActionResult(
+                    ok = res.code in 200..299,
+                    error = if (res.code in 200..299) null else "HTTP ${res.code}"
+                )
+            }
+            val obj = JSONObject(trimmed)
+            val ok = res.code in 200..299 && obj.optBoolean("ok", true)
+            FactActionResult(
+                ok = ok,
+                error = if (ok) null else optCleanString(obj, "error").ifBlank { "HTTP ${res.code}" }
+            )
+        } catch (_: Exception) {
+            FactActionResult(
+                ok = res.code in 200..299,
+                error = if (res.code in 200..299) null else "HTTP ${res.code}"
+            )
+        }
     }
 
     /** Returns null cleanly on 404/network/parse error so older brains never break. */
@@ -1081,7 +1151,30 @@ class OrderApiClient(
     private fun encodePathSegment(segment: String): String =
         URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
 
-    private companion object {
+    internal companion object {
         const val TIMEOUT_MS = 4000
+
+        internal fun parseFacts(json: String): List<PailaFact>? {
+            val trimmed = json.trim()
+            if (trimmed.isEmpty()) return null
+            return try {
+                val root = JSONObject(trimmed)
+                if (!root.optBoolean("ok", false)) return null
+                val arr = root.optJSONArray("facts") ?: return null
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val id = if (item.isNull("id")) "" else item.optString("id", "").trim()
+                        val text = if (item.isNull("text")) "" else item.optString("text", "").trim()
+                        if (id.isBlank() || text.isBlank()) continue
+                        val status = if (item.isNull("status")) "approved" else item.optString("status", "approved").trim().ifBlank { "approved" }
+                        val createdAtMs = item.optLong("createdAt", item.optLong("createdAtMs", 0L))
+                        add(PailaFact(id = id, text = text, status = status, createdAtMs = createdAtMs))
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
     }
 }
