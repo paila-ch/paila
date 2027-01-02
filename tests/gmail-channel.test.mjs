@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   GmailChannel,
+  authenticateSender,
   detectBounceInfo,
   extractEmailAddress,
   extractPlainTextBody,
@@ -164,7 +165,7 @@ test('seeds existing unread emails on first run without executing them', async (
     from: 'Admin <admin@example.com>',
     subject: 'Ferien',
     body: 'Bitte eintragen',
-    extraHeaders: [{ name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' }],
+    extraHeaders: [{ name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' }],
   });
   ga.state.unreadIds.unshift('new_1');
 
@@ -240,7 +241,13 @@ test('does not double-prefix Re: and persists seenIds across restarts', async ()
   const ga = createMockGoogleAccount({
     unreadIds: ['m1'],
     messages: {
-      m1: makeMessage({ id: 'm1', from: 'admin@example.com', subject: 'Re: Hello', body: 'Ping' }),
+      m1: makeMessage({
+        id: 'm1',
+        from: 'admin@example.com',
+        subject: 'Re: Hello',
+        body: 'Ping',
+        extraHeaders: [{ name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' }],
+      }),
     },
   });
   const orders = [];
@@ -298,7 +305,7 @@ test('reports delivery failure bounces via onBounce instead of ignoring Auto-Sub
         extraHeaders: [
           { name: 'Auto-Submitted', value: 'auto-replied' },
           { name: 'X-Failed-Recipients', value: 'stefan@tauscher.ch' },
-          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' },
+          { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=googlemail.com' },
         ],
       }),
       m_forged_bounce: makeMessage({
@@ -418,7 +425,7 @@ test('detectBounceInfo handles DSN parts and rejects non-bounces, forwarded boun
           headers: [
             { name: 'From', value: 'admin@example.com' },
             { name: 'Subject', value: 'Why did this bounce?' },
-            { name: 'Authentication-Results', value: 'mx.google.com; spf=pass; dkim=pass' },
+            { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
           ],
           parts: [
             { mimeType: 'text/plain', body: { data: b64url('Why did this bounce?') } },
@@ -464,7 +471,7 @@ test('detectBounceInfo handles DSN parts and rejects non-bounces, forwarded boun
         extraHeaders: [
           { name: 'Auto-Submitted', value: 'auto-replied' },
           { name: 'X-Failed-Recipients', value: 'real@example.ch' },
-          { name: 'Authentication-Results', value: 'mx.google.com; spf=pass; dkim=pass' },
+          { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=googlemail.com' },
         ],
       }),
     },
@@ -501,4 +508,190 @@ test('detectBounceInfo handles DSN parts and rejects non-bounces, forwarded boun
   });
   const resNoBounce = await chNoBounce.pollOnce();
   assert.equal(resNoBounce[0]?.action, 'ignored_bounce');
+});
+
+test('authenticateSender enforces single strict From and trusted domain auth', () => {
+  assert.deepEqual(
+    authenticateSender([
+      { name: 'From', value: 'Admin <admin@example.com>' },
+      { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
+    ]),
+    { ok: true, address: 'admin@example.com', reason: 'ok' }
+  );
+
+  assert.deepEqual(
+    authenticateSender([
+      { name: 'From', value: 'admin@example.com' },
+      { name: 'From', value: 'other@example.com' },
+      { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
+    ]),
+    { ok: false, address: '', reason: 'bad_from' }
+  );
+
+  assert.deepEqual(
+    authenticateSender([
+      { name: 'From', value: 'admin@example.com, evil@y.com' },
+      { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
+    ]),
+    { ok: false, address: '', reason: 'bad_from' }
+  );
+
+  assert.deepEqual(
+    authenticateSender([{ name: 'From', value: 'admin@example.com' }]),
+    { ok: false, address: 'admin@example.com', reason: 'missing_auth' }
+  );
+
+  assert.deepEqual(
+    authenticateSender([
+      { name: 'From', value: 'admin@example.com' },
+      { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' },
+    ]),
+    { ok: false, address: 'admin@example.com', reason: 'auth_failed' }
+  );
+});
+
+test('rejects unaligned, missing, forged, or dmarc-failed auth for allowlisted senders with zero onOrder/sendGmail', async () => {
+  const dir = makeTmpDir();
+  const ga = createMockGoogleAccount({
+    unreadIds: [
+      'm_two_from',
+      'm_display_spoof',
+      'm_dmarc_fail',
+      'm_forged_second',
+      'm_missing_auth',
+      'm_unaligned',
+    ],
+    messages: {
+      m_unaligned: makeMessage({
+        id: 'm_unaligned',
+        from: 'admin@example.com',
+        subject: 'Unaligned',
+        body: 'Do thing',
+        extraHeaders: [{ name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' }],
+      }),
+      m_missing_auth: makeMessage({
+        id: 'm_missing_auth',
+        from: 'admin@example.com',
+        subject: 'No auth',
+        body: 'Do thing',
+      }),
+      m_forged_second: makeMessage({
+        id: 'm_forged_second',
+        from: 'admin@example.com',
+        subject: 'Forged second',
+        body: 'Do thing',
+        extraHeaders: [
+          { name: 'Authentication-Results', value: 'mx.google.com.evil; dmarc=pass header.from=example.com' },
+          { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
+        ],
+      }),
+      m_dmarc_fail: makeMessage({
+        id: 'm_dmarc_fail',
+        from: 'admin@example.com',
+        subject: 'DMARC fail',
+        body: 'Do thing',
+        extraHeaders: [
+          {
+            name: 'Authentication-Results',
+            value: 'mx.google.com; dkim=pass header.d=example.com; dmarc=fail header.from=example.com',
+          },
+        ],
+      }),
+      m_display_spoof: makeMessage({
+        id: 'm_display_spoof',
+        from: '"<admin@example.com>" <evil@y.com>',
+        subject: 'Display spoof',
+        body: 'Do thing',
+        extraHeaders: [{ name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=y.com' }],
+      }),
+      m_two_from: {
+        id: 'm_two_from',
+        snippet: 'Two froms',
+        payload: {
+          mimeType: 'text/plain',
+          headers: [
+            { name: 'From', value: 'admin@example.com' },
+            { name: 'From', value: 'evil@y.com' },
+            { name: 'Subject', value: 'Two froms' },
+            { name: 'Authentication-Results', value: 'mx.google.com; dmarc=pass header.from=example.com' },
+          ],
+          body: { data: b64url('Do thing') },
+        },
+      },
+    },
+  });
+
+  const orders = [];
+  const memories = [];
+  const ch = new GmailChannel({
+    googleAccount: ga,
+    stateDir: dir,
+    allowedSenders: ['admin@example.com'],
+    seedExistingOnFirstRun: false,
+    memory: { remember: (e) => memories.push(e) },
+    onOrder: async (o) => { orders.push(o); return { id: 'ord', summary: 'reply' }; },
+  });
+
+  const results = await ch.pollOnce();
+  assert.equal(results.find((r) => r.id === 'm_unaligned')?.action, 'rejected_auth');
+  assert.equal(results.find((r) => r.id === 'm_missing_auth')?.action, 'rejected_auth');
+  assert.equal(results.find((r) => r.id === 'm_forged_second')?.action, 'rejected_auth');
+  assert.equal(results.find((r) => r.id === 'm_dmarc_fail')?.action, 'rejected_auth');
+  assert.equal(results.find((r) => r.id === 'm_display_spoof')?.action, 'ignored_sender');
+  assert.equal(results.find((r) => r.id === 'm_two_from')?.action, 'ignored_self');
+
+  assert.equal(orders.length, 0);
+  assert.equal(ga.sent.length, 0);
+  assert.equal(memories.filter((m) => m.text.includes('[auth failed]')).length, 4);
+});
+
+test('bounces with missing trusted header are reported as unverified, while unaligned bounces fail bounce auth', async () => {
+  const dir = makeTmpDir();
+  const ga = createMockGoogleAccount({
+    unreadIds: ['m_unaligned_bounce', 'm_no_auth_bounce'],
+    messages: {
+      m_no_auth_bounce: makeMessage({
+        id: 'm_no_auth_bounce',
+        from: 'mailer-daemon@googlemail.com',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for unknown@example.ch',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'unknown@example.ch' },
+        ],
+      }),
+      m_unaligned_bounce: makeMessage({
+        id: 'm_unaligned_bounce',
+        from: 'mailer-daemon@googlemail.com',
+        subject: 'Delivery Status Notification (Failure)',
+        body: 'Failed for spoofed@example.ch',
+        extraHeaders: [
+          { name: 'Auto-Submitted', value: 'auto-replied' },
+          { name: 'X-Failed-Recipients', value: 'spoofed@example.ch' },
+          { name: 'Authentication-Results', value: 'mx.google.com; dkim=pass; spf=pass' },
+        ],
+      }),
+    },
+  });
+
+  const bounces = [];
+  const orders = [];
+  const ch = new GmailChannel({
+    googleAccount: ga,
+    stateDir: dir,
+    allowedSenders: ['admin@example.com'],
+    seedExistingOnFirstRun: false,
+    onOrder: async (o) => { orders.push(o); return { id: 'o', summary: 'r' }; },
+    onBounce: async (b) => { bounces.push(b); },
+  });
+
+  const results = await ch.pollOnce();
+  assert.equal(orders.length, 0);
+  assert.equal(ga.sent.length, 0);
+  assert.equal(bounces.length, 1);
+  assert.deepEqual(bounces[0].failedRecipients, ['unknown@example.ch']);
+  assert.equal(bounces[0].unverified, true);
+  assert.equal(results.find((r) => r.id === 'm_no_auth_bounce')?.action, 'bounce_reported');
+  assert.equal(results.find((r) => r.id === 'm_no_auth_bounce')?.unverified, true);
+  assert.equal(results.find((r) => r.id === 'm_unaligned_bounce')?.action, 'ignored_auto');
 });

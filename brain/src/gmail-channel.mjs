@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  extractAddress,
+  isSenderDomainAuthenticated,
+  selectTrustedAuthResults,
+} from './email-auth.mjs';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 const DEFAULT_POLL_INTERVAL_MS = 60_000;
@@ -124,32 +129,40 @@ export function extractPlainTextBody(payload, fallbackSnippet = '') {
   return text;
 }
 
-function failsEmailAuth(authResultsHeader) {
-  const raw = String(authResultsHeader || '').toLowerCase();
-  if (!raw) return false;
-  const hasPass = /\b(?:spf|dkim|dmarc)=pass\b/.test(raw);
-  if (hasPass) return false;
-  const spfFail = /\bspf=(?:fail|softfail|permerror)\b/.test(raw);
-  const dkimFail = /\bdkim=(?:fail|permerror)\b/.test(raw);
-  return spfFail && dkimFail;
-}
-
 function formatReplySubject(subject) {
   const clean = String(subject || '').replace(/[\r\n]+/g, ' ').trim();
   if (!clean) return 'Re: (no subject)';
   return /^re:/i.test(clean) ? clean : `Re: ${clean}`;
 }
 
+export function authenticateSender(headers) {
+  const fromHeaders = (Array.isArray(headers) ? headers : []).filter(
+    (h) => String(h?.name || '').toLowerCase() === 'from'
+  );
+  if (fromHeaders.length !== 1) {
+    return { ok: false, address: '', reason: 'bad_from' };
+  }
+  const address = extractAddress(fromHeaders[0]?.value);
+  if (!address) {
+    return { ok: false, address: '', reason: 'bad_from' };
+  }
+  const trustedAuth = selectTrustedAuthResults(headers);
+  if (!trustedAuth) {
+    return { ok: false, address, reason: 'missing_auth' };
+  }
+  if (!isSenderDomainAuthenticated(address, trustedAuth)) {
+    return { ok: false, address, reason: 'auth_failed' };
+  }
+  return { ok: true, address, reason: 'ok' };
+}
+
 const BOUNCE_LOCAL_PARTS = new Set(['mailer-daemon', 'postmaster', 'mail-daemon']);
 const BOUNCE_SUBJECT_RE = /(?:delivery status notification|undeliver(?:able|ed)|mail delivery failed|returned mail|failure notice|unzustellbar|nicht zugestellt|zustellungsbenachrichtigung|übermittlungsfehler)/i;
 const SIMPLE_EMAIL_RE = /^[^\s<>@,"';:.][^\s<>@,"';:]*@[^\s<>@,"';:.]+(?:\.[^\s<>@,"';:.]+)*\.[^\s<>@,"';:.]{2,63}$/;
 
-function failsBounceAuth(authResultsHeader) {
-  const raw = String(authResultsHeader || '').toLowerCase();
-  if (!raw) return false;
-  if (/\bdmarc=fail\b/.test(raw)) return true;
-  if (/\b(?:spf|dkim|dmarc)=pass\b/.test(raw)) return false;
-  return /\b(?:spf=(?:fail|softfail|permerror)|dkim=(?:fail|permerror))\b/.test(raw);
+function failsBounceAuth(trustedAuth, senderEmail) {
+  if (!trustedAuth) return false;
+  return !isSenderDomainAuthenticated(senderEmail, trustedAuth);
 }
 
 function collectDeliveryStatusText(payload) {
@@ -410,11 +423,11 @@ export class GmailChannel {
     const msg = res.data;
     const headers = msg.payload?.headers || [];
     const fromHeader = getHeader(headers, 'From');
-    const senderEmail = extractEmailAddress(fromHeader);
+    const senderAuth = authenticateSender(headers);
+    const senderEmail = senderAuth.address;
     const subject = getHeader(headers, 'Subject').trim();
     const dateHeader = getHeader(headers, 'Date').trim();
     const autoSubmitted = getHeader(headers, 'Auto-Submitted').trim().toLowerCase();
-    const authResults = getHeader(headers, 'Authentication-Results');
     const snippet = String(msg.snippet || '').trim();
 
     if (!senderEmail || (selfEmail && senderEmail === selfEmail)) {
@@ -424,19 +437,34 @@ export class GmailChannel {
     }
 
     const bounce = detectBounceInfo(headers, msg.payload, snippet, selfEmail);
-    if (bounce && !failsBounceAuth(authResults)) {
-      this.#markSeen(messageId);
-      this.#saveState();
-      if (this.#onBounce) {
-        await this.#onBounce({
-          messageId,
-          from: senderEmail,
-          subject: bounce.subject,
+    if (bounce) {
+      const trustedAuth = selectTrustedAuthResults(headers);
+      if (!failsBounceAuth(trustedAuth, senderEmail)) {
+        const unverified = !trustedAuth;
+        this.#markSeen(messageId);
+        this.#saveState();
+        if (this.#onBounce) {
+          await this.#onBounce({
+            messageId,
+            from: senderEmail,
+            subject: bounce.subject,
+            failedRecipients: bounce.failedRecipients,
+            unverified,
+          });
+          return {
+            id: messageId,
+            action: 'bounce_reported',
+            failedRecipients: bounce.failedRecipients,
+            unverified,
+          };
+        }
+        return {
+          id: messageId,
+          action: 'ignored_bounce',
           failedRecipients: bounce.failedRecipients,
-        });
-        return { id: messageId, action: 'bounce_reported', failedRecipients: bounce.failedRecipients };
+          unverified,
+        };
       }
-      return { id: messageId, action: 'ignored_bounce', failedRecipients: bounce.failedRecipients };
     }
 
     if (autoSubmitted && autoSubmitted !== 'no') {
@@ -445,18 +473,18 @@ export class GmailChannel {
       return { id: messageId, action: 'ignored_auto' };
     }
 
-    if (failsEmailAuth(authResults)) {
-      this.#markSeen(messageId);
-      this.#saveState();
-      this.#recordUntrusted(messageId, fromHeader, subject, '[auth failed]');
-      return { id: messageId, action: 'rejected_auth', from: senderEmail };
-    }
-
     if (!allowedSet.has(senderEmail)) {
       this.#markSeen(messageId);
       this.#saveState();
       this.#recordUntrusted(messageId, fromHeader, subject, snippet);
       return { id: messageId, action: 'ignored_sender', from: senderEmail };
+    }
+
+    if (!senderAuth.ok) {
+      this.#markSeen(messageId);
+      this.#saveState();
+      this.#recordUntrusted(messageId, fromHeader, subject, '[auth failed]');
+      return { id: messageId, action: 'rejected_auth', from: senderEmail };
     }
 
     // Mark seen before dispatching so a slow/crashed turn won't cause duplicate replies.
@@ -543,7 +571,7 @@ export class GmailChannel {
     const unseenIds = ids.filter((id) => !seenSet.has(id));
     if (unseenIds.length === 0) return [];
 
-    const selfEmail = extractEmailAddress(status.email);
+    const selfEmail = extractAddress(status.email);
     const allowedSet = new Set(this.getAllowedSenders());
     const results = [];
 
