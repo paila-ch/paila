@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { OrderStore } from '../brain/src/order-store.mjs';
@@ -418,6 +419,117 @@ describe('Order recovery and never auto-rerun (Item 6)', () => {
       assert.equal(finalOrd.messages.filter((m) => m.role === 'user').length, 1);
     } finally {
       await rt?.companionApi?.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('10. a retried order is not stuck on an approval from before the restart', async () => {
+    const dir = makeTmpDir();
+    try {
+      const store = new OrderStore({ stateDir: dir }).load();
+      const running = store.createOrder({ prompt: 'Send report', source: 'app' });
+      store.addPendingApproval(running.id, 'apr_lost');
+      store.updateOrder(running.id, { updatedAt: 1000 });
+      const failed = store.createOrder({ prompt: 'Failed earlier', source: 'app' });
+      store.addPendingApproval(failed.id, 'apr_lost_2');
+      store.updateOrder(failed.id, { status: 'error', updatedAt: 1000 });
+
+      const cfg = loadConfig({ env: { PAILA_STATE_DIR: dir, PAILA_BRIDGE_TOKEN: 'tok_test' } });
+      const rt = createBrainRuntime(
+        { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
+        { agyRunner: makeFakeRunner() }
+      );
+      rt.recoverInterruptedOrders({ beforeMs: 2000 });
+      assert.deepEqual(rt.orderStore.getOrder(failed.id).pendingApprovalIds, []);
+      assert.equal(rt.orderStore.getOrder(failed.id).updatedAt, 1000);
+
+      const retry = rt.retryInterruptedOrder(running.id);
+      assert.equal(retry.ok, true);
+      await retry.done;
+      assert.equal(rt.orderStore.getOrder(running.id).status, 'done');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('11. orders saved before taint tracking load as tainted when their conversation can be resumed', () => {
+    const dir = makeTmpDir();
+    try {
+      const base = { source: 'app', status: 'done', createdAt: 1, updatedAt: 1, steps: [], messages: [] };
+      fs.writeFileSync(path.join(dir, 'orders.json'), JSON.stringify({
+        orders: [
+          { ...base, id: 'ord_aaaaaaaaaaaa', prompt: 'old chat', conversationId: 'conv_old' },
+          { ...base, id: 'ord_bbbbbbbbbbbb', prompt: 'old, no chat', conversationId: null },
+          { ...base, id: 'ord_cccccccccccc', prompt: 'new chat', conversationId: 'conv_new', tainted: false },
+        ],
+      }));
+      const store = new OrderStore({ stateDir: dir }).load();
+      assert.equal(store.getOrder('ord_aaaaaaaaaaaa').tainted, true);
+      assert.equal(store.getOrder('ord_bbbbbbbbbbbb').tainted, false);
+      assert.equal(store.getOrder('ord_cccccccccccc').tainted, false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('12. a proposal waiting for an approval is not reported as failed and settles with the order', async () => {
+    const dir = makeTmpDir();
+    const bridge = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true, approval: { id: 'apr_1', toolName: 'phone.call_place', executor: 'bridge', status: 'denied' } }));
+    });
+    await new Promise((r) => bridge.listen(0, '127.0.0.1', r));
+    try {
+      const sent = [];
+      const fetchFn = async (url, init = {}) => {
+        if (String(url).includes('/sendMessage')) sent.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
+      };
+      let rt;
+      const runner = makeFakeRunner({
+        onRun: () => {
+          const ord = rt.orderStore.listOrders({ limit: 1 })[0];
+          rt.approvalCoordinator.track({
+            approval: { id: 'apr_1', toolName: 'phone.call_place', executor: 'bridge', status: 'pending' },
+            orderId: ord.id,
+          });
+          return { ok: true, text: 'Needs your OK.', summary: 'Needs your OK.' };
+        },
+      });
+      const cfg = loadConfig({
+        env: {
+          PAILA_STATE_DIR: dir,
+          PAILA_BRIDGE_URL: `http://127.0.0.1:${bridge.address().port}`,
+          PAILA_BRIDGE_TOKEN: 'tok_prop',
+          PAILA_TELEGRAM_BOT_TOKEN: '123:tok',
+          PAILA_TELEGRAM_OWNER_CHAT_ID: '10001',
+          PAILA_TELEGRAM_HELPERS: '20002:Anna',
+          PAILA_UI_LANG: 'en',
+        },
+      });
+      rt = createBrainRuntime(cfg, { agyRunner: runner, fetchFn });
+      const prop = rt.proposalStore.createProposal({
+        helperChatId: '20002', helperName: 'Anna', rawText: 'x', draftAction: 'call the doctor',
+      });
+      const res = await rt.telegramChannel.handleUpdate({
+        update_id: 1,
+        callback_query: { id: 'cb', from: { id: 10001 }, message: { chat: { id: 10001 }, message_id: 5 }, data: `prop:yes:${prop.id}` },
+      });
+      assert.equal(res.accepted, true);
+      for (let i = 0; i < 80 && rt.proposalStore.getProposal(prop.id).status === 'running'; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const waiting = rt.proposalStore.getProposal(prop.id);
+      assert.equal(waiting.status, 'approved');
+      assert.equal(sent.some((m) => /Could not complete|failed/.test(m.text)), false);
+
+      const outcomes = await rt.approvalCoordinator.pollOnce();
+      assert.equal(outcomes[0]?.status, 'denied');
+      assert.equal(rt.proposalStore.getProposal(prop.id).status, 'error');
+      assert.equal(sent.some((m) => m.chat_id === '20002' && /Could not complete/.test(m.text)), true);
+      rt.approvalCoordinator.stop();
+    } finally {
+      await new Promise((r) => bridge.close(r));
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });

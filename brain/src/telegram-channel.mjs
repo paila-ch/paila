@@ -1523,6 +1523,9 @@ export class TelegramChannel {
       };
     }
 
+    // Quoted or `/fwd` spans in a caption are third-party text and must not reach the agent prompt.
+    const ownerCaption = foreign ? foreign.ownerText : String(msg.caption || '').trim();
+
     // Owner chat: document handling (PDF via io lane, image document via photo order lane)
     if (msg.document && typeof msg.document === 'object' && msg.document.file_id) {
       this.#fwdArmedUntil = 0;
@@ -1551,7 +1554,7 @@ export class TelegramChannel {
         return this.#handlePhotoItems(
           chatId,
           [{ fileId: doc.file_id, rawName: rawName || 'photo.jpg', fileSize: Number(doc.file_size || 0) }],
-          String(msg.caption || '').trim(),
+          ownerCaption,
           msg.media_group_id,
           { background, updateId: update.update_id, onSettled }
         );
@@ -1580,7 +1583,6 @@ export class TelegramChannel {
         await this.sendMessage(chatId, 'Voice exceeds the 10 MB Telegram download limit.');
         return { accepted: false, reason: 'media_too_large' };
       }
-      const caption = String(msg.caption || '').trim();
       return this.#runLong('order', 'voice', async () => {
         const downloadedPath = await this.#downloadTelegramFile(voice.file_id, {
           rawName: 'voice.ogg',
@@ -1593,7 +1595,7 @@ export class TelegramChannel {
           },
         });
         return this.#executeOrderAndReply(chatId, {
-          prompt: caption,
+          prompt: ownerCaption,
           source: 'telegram',
           replyChatId: chatId,
           attachments: [{ path: downloadedPath, name: 'voice.ogg', mime: 'audio/ogg', kind: 'voice' }],
@@ -1618,7 +1620,6 @@ export class TelegramChannel {
         await this.sendMessage(chatId, 'Audio exceeds the 10 MB Telegram download limit.');
         return { accepted: false, reason: 'media_too_large' };
       }
-      const caption = String(msg.caption || '').trim();
       const rawName = String(audio.file_name || 'audio.bin').trim();
       return this.#runLong('order', 'audio', async () => {
         const downloadedPath = await this.#downloadTelegramFile(audio.file_id, {
@@ -1627,7 +1628,7 @@ export class TelegramChannel {
           label: 'Audio',
         });
         return this.#executeOrderAndReply(chatId, {
-          prompt: caption,
+          prompt: ownerCaption,
           source: 'telegram',
           replyChatId: chatId,
           attachments: [{
@@ -1660,7 +1661,7 @@ export class TelegramChannel {
       return this.#handlePhotoItems(
         chatId,
         [{ fileId: largest.file_id, rawName: 'photo.jpg', fileSize: Number(largest.file_size || 0) }],
-        String(msg.caption || '').trim(),
+        ownerCaption,
         msg.media_group_id,
         { background, updateId: update.update_id, onSettled }
       );

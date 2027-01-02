@@ -114,6 +114,43 @@ describe('ApprovalCoordinator', () => {
     }
   });
 
+  it('reports outcome unknown when the claim response is lost, without executing', async () => {
+    const tmpDir = makeTempDir();
+    try {
+      const orderStore = new OrderStore({ stateDir: tmpDir }).load();
+      const order = orderStore.createOrder({ prompt: 'Send telegram', source: 'app' });
+      let status = 'approved';
+      let executeCount = 0;
+      const coordinator = new ApprovalCoordinator({
+        bridgeClient: {
+          async getApproval(id) {
+            return { id, toolName: 'paila.telegram_send', executor: 'brain', status };
+          },
+          async claimApproval() {
+            status = 'executing';
+            throw new Error('timeout');
+          },
+        },
+        orderStore,
+        pollMs: 60_000,
+      });
+      coordinator.track({
+        approval: { id: 'apr_lost', toolName: 'paila.telegram_send', executor: 'brain', status: 'pending' },
+        orderId: order.id,
+        execute: async () => { executeCount += 1; return { ok: true }; },
+      });
+      await coordinator.pollOnce();
+      const outcomes = await coordinator.pollOnce();
+      assert.equal(outcomes[0]?.status, 'unknown');
+      assert.equal(executeCount, 0);
+      assert.equal(coordinator.trackedCount(), 0);
+      assert.deepEqual(orderStore.getOrder(order.id).pendingApprovalIds, []);
+      coordinator.stop();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('never retries after a successful claim even when execution times out, and reports outcome unknown', async () => {
     const tmpDir = makeTempDir();
     try {
@@ -226,6 +263,9 @@ describe('ApprovalCoordinator', () => {
         { ...cfg, companionApi: { host: '127.0.0.1', port: 0 }, telegram: { botToken: '', ownerChatId: '' } },
         {}
       );
+      // --status and other one-shot commands must not touch a running daemon's orders.
+      assert.equal(rt.orderStore.getOrder(o2.id).status, 'waiting_approval');
+      rt.recoverInterruptedOrders({ beforeMs: Date.now() + 1000 });
       const recovered = rt.orderStore.getOrder(o2.id);
       assert.equal(recovered.status, 'error');
       assert.match(recovered.summary, /interrupted, please ask again/i);

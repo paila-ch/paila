@@ -377,6 +377,7 @@ export class OrderStore {
     }
     order.messages = lastUserIdx >= 0 ? order.messages.slice(0, lastUserIdx + 1) : [];
     order.summary = '';
+    order.pendingApprovalIds = [];
     delete order.interruption;
     order.status = 'running';
     order.updatedAt = Date.now();
@@ -411,6 +412,7 @@ export class OrderStore {
     order.messages.push({ role: 'assistant', text: cleanNote, ts: at });
     order.summary = cleanNote;
     order.status = 'interrupted';
+    order.pendingApprovalIds = [];
     order.interruption = { at, reason: cleanReason, notified: false };
     order.updatedAt = at;
   }
@@ -602,6 +604,8 @@ export class OrderStore {
           })
       : [];
     const quarantined = raw.quarantined === true;
+    // Orders saved before taint tracking: a resumable conversation may hold untrusted content.
+    const unknownTaint = typeof raw.tainted !== 'boolean' && typeof raw.conversationId === 'string' && raw.conversationId !== '';
     const untrusted = raw.untrusted === true || quarantined || messages.some((m) => m.untrusted === true);
     const rawInt = raw.interruption;
     const validInterruption = Boolean(
@@ -629,8 +633,8 @@ export class OrderStore {
         ? [...new Set(raw.pendingApprovalIds.map((v) => String(v || '').trim()).filter(Boolean))]
         : [],
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
-      tainted: raw.tainted === true,
-      taintReasons: normalizeTaintReasons(raw.taintReasons),
+      tainted: raw.tainted === true || unknownTaint,
+      taintReasons: unknownTaint ? ['legacy:unknown'] : normalizeTaintReasons(raw.taintReasons),
       ...(validInterruption
         ? { interruption: { at: rawInt.at, reason: rawInt.reason, notified: rawInt.notified } }
         : {}),

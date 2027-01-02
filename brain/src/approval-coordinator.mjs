@@ -161,6 +161,14 @@ export class ApprovalCoordinator {
         }
 
         if (status === 'executing') {
+          if (entry.executor === 'brain' || entry.execute) {
+            // Our claim response was lost (or someone else claimed): never execute, never wait forever.
+            outcomes.push(
+              await this.#finalizeEntry(entry, 'unknown', {
+                text: this.#unknownOutcomeText(entry, 'claim not confirmed'),
+              })
+            );
+          }
           continue;
         }
 

@@ -469,4 +469,49 @@ describe('Encrypted off-device backup and tested restore (Item 5)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('10. restored env values keep inner quotes', () => {
+    const dir = makeTmpDir('paila-bk-quote-');
+    try {
+      const stateDir = path.join(dir, 'state');
+      const envFile = path.join(dir, 'paila.env');
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      applyRestore({
+        files: [{ path: 'env/paila.env', data: Buffer.from(`PAILA_SIP_PASSWORD="it's a 'pass' word"\n`) }],
+        pailaHome: dir,
+        stateDir,
+        envFile,
+      });
+      assert.equal(fs.readFileSync(envFile, 'utf8'), `PAILA_SIP_PASSWORD='it's a 'pass' word'\n`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('11. keeps only 2 local backups when uploads keep failing', async () => {
+    const dir = makeTmpDir('paila-bk-prune-');
+    try {
+      const stateDir = path.join(dir, 'state');
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      const { publicKey } = generateRecoveryKey();
+      let now = Date.UTC(2027, 0, 2, 8, 0);
+      const svc = new BackupService({
+        stateDir,
+        pailaHome: dir,
+        publicKey,
+        nowFn: () => now,
+        telegramChannel: {
+          getStatus: () => ({ configured: true, paired: true, ownerChatId: '1234' }),
+          sendMedia: async () => ({ ok: false, error: 'offline' }),
+        },
+      });
+      for (let i = 0; i < 4; i += 1) {
+        assert.equal((await svc.runOnce()).error, 'offline');
+        now += 3_600_000;
+      }
+      assert.equal(fs.readdirSync(path.join(dir, 'backups')).length, 2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

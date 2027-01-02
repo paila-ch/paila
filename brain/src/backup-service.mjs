@@ -307,7 +307,8 @@ function parseEnvEntries(text) {
 function formatEnvValue(val) {
   const clean = String(val ?? '').replace(/[\r\n\u0000]/g, '');
   if (/^[A-Za-z0-9_./:@,+-]*$/.test(clean)) return clean;
-  return `'${clean.replace(/'/g, '')}'`;
+  // run-brain.sh strips only the outer quotes, so inner quotes must stay unescaped.
+  return `'${clean}'`;
 }
 
 function mergeEnvContent(targetText, backupText) {
@@ -623,10 +624,6 @@ export class BackupService {
           uploaded = true;
         }
 
-        if (!outFile) {
-          this.#pruneLocalBackups();
-        }
-
         const sha256 = crypto.createHash('sha256').update(diskBuf).digest('hex');
         this.#state = {
           lastAttemptAtMs: now,
@@ -660,6 +657,10 @@ export class BackupService {
         }
         return { ok: false, error: safeMsg };
       } finally {
+        // Also after a failed upload: the hourly retry would otherwise fill the disk.
+        if (!outFile) {
+          try { this.#pruneLocalBackups(); } catch { /* best effort */ }
+        }
         this.#running = false;
         this.#runPromise = null;
       }

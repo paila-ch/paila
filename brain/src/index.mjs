@@ -166,25 +166,6 @@ export function createBrainRuntime(
   const router = new IntelligenceRouter({ memory, llmClient: llmClient ?? createHttpLlmClient(cfg.llm) });
   const voice = new EdgeVoicePipeline({ config: cfg.edgeVoice, bridgeClient });
   const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
-  for (const stale of orderStore.listOrders({ limit: 100 })) {
-    if (stale.status === 'waiting_approval') {
-      try {
-        orderStore.addStep(stale.id, { label: 'Interrupted by restart', ok: false });
-        orderStore.appendMessage(stale.id, {
-          role: 'assistant',
-          text: 'Interrupted, please ask again.',
-          untrusted: true,
-        });
-        orderStore.updateOrder(stale.id, {
-          status: 'error',
-          summary: 'interrupted, please ask again',
-          pendingApprovalIds: [],
-        });
-      } catch {
-        // Ignore recovery errors
-      }
-    }
-  }
   let telegramChannel = null;
   const approvalRelay = new ApprovalRelay({
     config: cfg.ownerApproval,
@@ -204,7 +185,8 @@ export function createBrainRuntime(
     bridgeClient,
     orderStore,
     approvalRelay,
-    notifyOwner: async (text) => {
+    notifyOwner: async (text, { orderId = null, status = '' } = {}) => {
+      await settleWaitingProposal(orderId, { approvalStatus: status });
       const tgStatus = telegramChannel?.getStatus?.();
       if (tgStatus?.configured && tgStatus?.paired && tgStatus?.ownerChatId) {
         await telegramChannel.sendMessage(tgStatus.ownerChatId, text);
@@ -337,6 +319,7 @@ export function createBrainRuntime(
       } catch {
         // Never let a runner abort error prevent marking the order cancelled.
       }
+      settleWaitingProposal(orderId).catch(() => {});
       return { ok: true, order, title: order.title };
     }
     return { ok: false, order, title: order.title };
@@ -843,6 +826,26 @@ export function createBrainRuntime(
 
   function recoverInterruptedOrders({ beforeMs = Date.now() } = {}) {
     const excludeIds = inFlightOrderId ? [inFlightOrderId] : [];
+    // Approvals are tracked in memory only, so none from before the restart can still be resolved.
+    for (const stale of orderStore.listOrders({ limit: 100 })) {
+      if (!(stale.updatedAt < beforeMs) || stale.status === 'running') continue;
+      if (stale.status === 'waiting_approval') {
+        orderStore.addStep(stale.id, { label: 'Interrupted by restart', ok: false });
+        orderStore.appendMessage(stale.id, {
+          role: 'assistant',
+          text: 'Interrupted, please ask again.',
+          untrusted: true,
+        });
+        orderStore.updateOrder(stale.id, {
+          status: 'error',
+          summary: 'interrupted, please ask again',
+          pendingApprovalIds: [],
+        });
+        settleWaitingProposal(stale.id).catch(() => {});
+      } else if (stale.pendingApprovalIds.length > 0) {
+        orderStore.updateOrder(stale.id, { pendingApprovalIds: [], updatedAt: stale.updatedAt });
+      }
+    }
     const orders = orderStore.recoverInterrupted({
       beforeMs,
       note: INTERRUPTION_NOTE,
@@ -1134,7 +1137,40 @@ export function createBrainRuntime(
       return { proposal: proposalStore.getProposal(proposal.id) || proposal, order: updated };
     }
 
-    const succeeded = updated?.status === 'done';
+    if (updated?.status === 'waiting_approval') {
+      // Not failed: the outcome follows in settleWaitingProposal once the owner has decided.
+      const waiting = proposalStore.updateProposal(proposal.id, {
+        status: 'approved',
+        summary: updated.summary,
+        error: '',
+      });
+      const tgStatus = telegramChannel.getStatus();
+      if (tgStatus.configured) {
+        const helperMsg = proposalLang === 'de'
+          ? `Wartet noch auf eine Freigabe: ${proposal.draftAction}`
+          : `Still waiting for an approval: ${proposal.draftAction}`;
+        await telegramChannel.sendMessage(proposal.helperChatId, helperMsg).catch(() => {});
+      }
+      return { proposal: waiting, order: updated };
+    }
+
+    return reportProposalOutcome(proposal, updated);
+  }
+
+  async function settleWaitingProposal(orderId, { approvalStatus = '' } = {}) {
+    const order = orderId ? orderStore.getOrder(orderId) : null;
+    if (!order || order.source !== 'proposal') return;
+    if (order.status === 'waiting_approval' || order.status === 'running') return;
+    const proposal = proposalStore.listProposals({ status: 'approved', limit: 100 })
+      .find((p) => p.orderId === order.id);
+    if (!proposal) return;
+    // The owner already hears about the approval outcome itself.
+    // A declined approval leaves the order `done`, but the proposed action did not happen.
+    await reportProposalOutcome(proposal, order, { tellOwner: false, declined: approvalStatus === 'denied' });
+  }
+
+  async function reportProposalOutcome(proposal, updated, { tellOwner = true, declined = false } = {}) {
+    const succeeded = updated?.status === 'done' && !declined;
     const summaryText = String(updated?.summary || (succeeded ? 'Done.' : 'Execution failed.')).trim();
     const finalProposal = proposalStore.updateProposal(proposal.id, {
       status: succeeded ? 'done' : 'error',
@@ -1153,7 +1189,7 @@ export function createBrainRuntime(
           : `Could not complete (${proposal.draftAction}):\n\n${summaryText}`);
       await telegramChannel.sendMessage(proposal.helperChatId, helperMsg).catch(() => {});
 
-      if (tgStatus.paired && tgStatus.ownerChatId) {
+      if (tellOwner && tgStatus.paired && tgStatus.ownerChatId) {
         const ownerMsg = succeeded
           ? (proposalLang === 'de'
             ? `Vorschlag von ${proposal.helperName} erledigt (${proposal.draftAction}):\n\n${summaryText}`
@@ -1488,7 +1524,8 @@ export function createBrainRuntime(
       if (updated?.status === 'cancelled') {
         return { ok: false, cancelled: true };
       }
-      if (updated?.status === 'done') {
+      // Waiting for an approval means the briefing itself ran; a retry would repeat it.
+      if (updated?.status === 'done' || updated?.status === 'waiting_approval') {
         return { ok: true, orderId: updated.id };
       }
       return { ok: false, error: updated?.summary || 'Briefing failed' };
