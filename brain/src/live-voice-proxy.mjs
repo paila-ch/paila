@@ -392,7 +392,7 @@ export function conversationForLive(order) {
   const lines = [];
   let left = MAX_CONVERSATION_CHARS;
   for (const m of [...(order?.messages || [])].reverse()) {
-    if (m.draft || !m.text?.trim() || left <= 0) continue;
+    if (m.draft || m.untrusted || !m.text?.trim() || left <= 0) continue;
     const line = `${m.role === 'assistant' ? 'PAILA' : 'Nutzer'}: ${m.text.trim()}`.slice(0, left);
     lines.unshift(line);
     left -= line.length;

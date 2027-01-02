@@ -23,10 +23,12 @@ function mentionsCustomLabel(text, paper) {
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'iu').test(text);
 }
 
-function sanitizeUntrustedBlock(raw) {
+export function sanitizeUntrustedBlock(raw, tagName = 'untrusted_paper_content') {
+  const safeTag = String(tagName || 'untrusted_paper_content').replace(/[^a-zA-Z0-9_-]/g, '');
+  const tagRe = new RegExp(`<\\/?\\s*${safeTag}\\b[^>]*>`, 'gi');
   return String(raw || '')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ')
-    .replace(/<\/?\s*untrusted_paper_content\b[^>]*>/gi, '')
+    .replace(tagRe, '')
     .replace(/[<>]/g, ' ')
     .trim();
 }

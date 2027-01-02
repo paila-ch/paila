@@ -106,10 +106,13 @@ export class OrderStore {
     return this;
   }
 
-  createOrder({ prompt, source = 'app', tainted = false, taintReasons = [] } = {}) {
+  createOrder({ prompt, source = 'app', tainted = false, taintReasons = [], foreign = null } = {}) {
     this.load();
     const cleanPrompt = String(prompt ?? '').trim();
-    if (!cleanPrompt) {
+    const hasForeign = Boolean(foreign && typeof foreign === 'object');
+    const foreignText = hasForeign ? String(foreign.text ?? '').trim() : '';
+    const foreignKind = hasForeign ? (String(foreign.kind ?? 'forward').trim().toLowerCase() || 'forward') : '';
+    if (!cleanPrompt && !foreignText) {
       throw new TypeError('Order prompt must be non-empty');
     }
     const cleanSource = source == null ? 'app' : String(source).trim().toLowerCase();
@@ -118,21 +121,32 @@ export class OrderStore {
     }
 
     const now = Date.now();
-    const normalizedReasons = normalizeTaintReasons(taintReasons);
-    const isTainted = Boolean(tainted) || normalizedReasons.length > 0;
+    const normalizedReasons = normalizeTaintReasons([
+      ...(Array.isArray(taintReasons) ? taintReasons : []),
+      ...(hasForeign ? [`foreign:${foreignKind}`] : []),
+    ]);
+    const isTainted = Boolean(tainted) || hasForeign || normalizedReasons.length > 0;
+    const messages = [];
+    if (cleanPrompt) {
+      messages.push({ role: 'user', text: cleanPrompt, ts: now });
+    }
+    if (foreignText) {
+      messages.push({ role: 'user', text: foreignText, ts: now, untrusted: true });
+    }
     const order = {
       id: `ord_${crypto.randomBytes(6).toString('hex')}`,
       source: cleanSource,
-      title: makeTitle(cleanPrompt, cleanSource),
+      title: makeTitle(cleanPrompt || foreignText, cleanSource),
       prompt: cleanPrompt,
       status: 'running',
       summary: '',
       steps: [],
-      messages: [{ role: 'user', text: cleanPrompt, ts: now }],
+      messages,
       pendingApprovalIds: [],
       conversationId: null,
       tainted: isTainted,
       taintReasons: normalizedReasons,
+      ...(hasForeign ? { quarantined: true, untrusted: true } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -252,6 +266,12 @@ export class OrderStore {
         break;
       }
     }
+    if (lastUserIdx >= 0 && order.messages[lastUserIdx]?.untrusted === true) {
+      const err = new Error('Cannot edit an untrusted message');
+      err.status = 409;
+      err.code = 'UNTRUSTED_MESSAGE';
+      throw err;
+    }
     const now = Date.now();
     if (lastUserIdx >= 0) {
       order.messages = order.messages.slice(0, lastUserIdx);
@@ -285,6 +305,12 @@ export class OrderStore {
         lastUserIdx = i;
         break;
       }
+    }
+    if (lastUserIdx >= 0 && order.messages[lastUserIdx]?.untrusted === true) {
+      const err = new Error('Cannot edit an untrusted message');
+      err.status = 409;
+      err.code = 'UNTRUSTED_MESSAGE';
+      throw err;
     }
     if (lastUserIdx < 0) return structuredClone(order);
     const orig = String(order.messages[lastUserIdx].text || '');
@@ -492,11 +518,12 @@ export class OrderStore {
             return msg;
           })
       : [];
-    const untrusted = raw.untrusted === true || messages.some((m) => m.untrusted === true);
+    const quarantined = raw.quarantined === true;
+    const untrusted = raw.untrusted === true || quarantined || messages.some((m) => m.untrusted === true);
     return {
       id: String(raw.id),
       source: VALID_SOURCES.has(raw.source) ? raw.source : 'app',
-      title: makeTitle(raw.title || raw.prompt, raw.source),
+      title: makeTitle(raw.title || raw.prompt || (messages[0]?.text ?? ''), raw.source),
       prompt: String(raw.prompt),
       status: VALID_STATUSES.has(raw.status) ? raw.status : 'error',
       summary: typeof raw.summary === 'string' ? raw.summary : '',
@@ -512,6 +539,7 @@ export class OrderStore {
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
       tainted: raw.tainted === true,
       taintReasons: normalizeTaintReasons(raw.taintReasons),
+      ...(quarantined ? { quarantined: true } : {}),
       ...(untrusted ? { untrusted: true } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
       updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : now,

@@ -29,6 +29,7 @@ import { PailaDevOpsService } from './devops-service.mjs';
 import { PailaSkillManager } from './skill-manager.mjs';
 import { VoiceAdvisor } from './voice-advisor.mjs';
 import { PAPER_STEP, PreparedAnswers, isPersonalAnswer } from './prepared-answers.mjs';
+import { runQuarantined } from './quarantine.mjs';
 import { LiveVoiceProxy } from './live-voice-proxy.mjs';
 import { UiProfileStore } from './ui-profile-store.mjs';
 import { NewspaperStore } from './newspaper-store.mjs';
@@ -428,6 +429,7 @@ export function createBrainRuntime(
       };
 
       let isIsolatedPaper = false;
+      let isQuarantinedTurn = false;
       try {
         orderStore.addStep(orderId, { label: 'Sent to PAILA', ok: true });
         if (source === 'email') {
@@ -437,12 +439,39 @@ export function createBrainRuntime(
           orderStore.taintOrder(orderId, 'attachment');
         }
 
+        const messagesList = Array.isArray(current.messages) ? current.messages : [];
+        const lastMsg = messagesList.length > 0 ? messagesList[messagesList.length - 1] : null;
+        const hasPriorAssistant = messagesList.some((m) => m.role === 'assistant');
+        isQuarantinedTurn = Boolean(lastMsg?.role === 'user' && lastMsg?.untrusted === true)
+          || Boolean(current.quarantined && !hasPriorAssistant);
+
         const activeUiProfile = uiProfileStore?.getProfile?.()?.profile || 'standard';
         const priorMessages = Array.isArray(current.messages) ? current.messages.slice(0, -1) : [];
-        const prepared = source === 'app' && priorMessages.length === 0 ? await preparedAnswers.answer(promptText) : null;
+        const prepared = !isQuarantinedTurn && source === 'app' && priorMessages.length === 0
+          ? await preparedAnswers.answer(promptText)
+          : null;
         const afterPersonal = isPersonalAnswer(current.steps);
         const isTolinoSource = source === 'app' || source === 'voice' || source === 'telegram';
-        if (prepared) {
+        if (isQuarantinedTurn) {
+          isIsolatedPaper = true;
+          orderStore.addStep(orderId, { label: 'Reading forwarded text (isolated)', ok: true });
+          if (abortController.signal.aborted || orderStore.getOrder(orderId)?.status === 'cancelled') {
+            return orderStore.finalizeDraftMessage(orderId, '');
+          }
+          const untrustedForeignText = lastMsg?.untrusted === true ? String(lastMsg.text || '') : '';
+          const trustedOwnerText = lastMsg?.untrusted === true
+            ? (messagesList.length >= 2 && !messagesList[messagesList.length - 2]?.untrusted
+              ? String(messagesList[messagesList.length - 2].text || '')
+              : '')
+            : String(promptText || current.prompt || '');
+          res = await runQuarantined({
+            ownerText: trustedOwnerText,
+            foreignText: untrustedForeignText,
+            httpRunner: httpAgent,
+            language: proposalLang,
+            signal: abortController.signal,
+          });
+        } else if (prepared) {
           // Mails, events and articles are written by others: like newspaper text, never shown to `agy`.
           isIsolatedPaper = true;
           orderStore.addStep(orderId, { label: prepared.step, ok: true });
@@ -518,14 +547,14 @@ export function createBrainRuntime(
           }
         }
         if (!current.conversationId && Array.isArray(current.messages) && current.messages.length > 1) {
-          const prior = current.messages
-            .slice(0, -1)
-            .filter((m) => !(m.role === 'assistant' && m.untrusted))
+          const rawPrior = current.messages.slice(0, -1);
+          if (rawPrior.some((m) => m.untrusted)) {
+            orderStore.taintOrder(orderId, 'untrusted_memory');
+          }
+          const prior = rawPrior
+            .filter((m) => !m.untrusted)
             .slice(-8);
           if (prior.length > 0) {
-            if (prior.some((m) => m.untrusted)) {
-              orderStore.taintOrder(orderId, 'untrusted_memory');
-            }
             const transcript = prior
               .map((m) => `${m.role === 'assistant' ? 'PAILA' : 'User'}: ${String(m.text || '').slice(0, 1200)}`)
               .join('\n\n');
@@ -631,7 +660,7 @@ export function createBrainRuntime(
           // Ignore bridge TTS errors when Android bridge is unavailable
         }
       }
-      if ((source === 'app' || source === 'voice') && updated.summary) {
+      if (!isQuarantinedTurn && (source === 'app' || source === 'voice') && updated.summary) {
         try {
           memory.remember({
             kind: 'order',
@@ -913,11 +942,15 @@ export function createBrainRuntime(
     helpers: cfg.telegram?.helpers || [],
     stateDir: cfg.stateDir,
     fetchFn,
-    onOrder: async ({ prompt, source }) => {
+    onOrder: async ({ prompt, source, foreign }) => {
       while (inFlightPromise) {
         await inFlightPromise.catch(() => {});
       }
-      const order = orderStore.createOrder({ prompt, source: source || 'telegram' });
+      const order = orderStore.createOrder({
+        prompt,
+        source: source || 'telegram',
+        ...(foreign ? { foreign } : {}),
+      });
       return executeOrder(order);
     },
     onDocument: async ({ filePath, filename, caption }) => {

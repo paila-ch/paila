@@ -2,10 +2,12 @@ import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { classifyForeign } from './telegram-foreign.mjs';
 
 const POLL_REQUEST_TIMEOUT_MS = 35_000;
 const DOCUMENT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_TELEGRAM_PDF_BYTES = 20 * 1024 * 1024;
+const FWD_ARM_TTL_MS = 5 * 60 * 1000;
 const TRANSIENT_POLL_LOG_THRESHOLD = 3;
 const TRANSIENT_POLL_CODES = new Set([
   'ECONNRESET',
@@ -52,6 +54,11 @@ function ipv4GetJson(url, { signal, timeoutMs = POLL_REQUEST_TIMEOUT_MS } = {}) 
     });
     req.on('error', reject);
   });
+}
+
+function extractBotIdFromToken(token) {
+  const m = String(token || '').trim().match(/^(\d+):/);
+  return m ? m[1] : '';
 }
 
 function generatePairingCode() {
@@ -141,6 +148,7 @@ export class TelegramChannel {
   #filePath = '';
   #botToken = '';
   #botUsername = '';
+  #botId = '';
   #ownerChatId = '';
   #helpers = [];
   #pairingCode = '';
@@ -151,6 +159,8 @@ export class TelegramChannel {
   #onProposalDecision;
   #onUiProfile;
   #awaitingSupportNote = false;
+  #fwdArmedUntil = 0;
+  #nowFn = Date.now;
   #fetchFn;
   #running = false;
   #offset = 0;
@@ -171,6 +181,7 @@ export class TelegramChannel {
     onProposalDecision = null,
     onUiProfile = null,
     fetchFn = fetch,
+    nowFn = Date.now,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#filePath = path.join(stateDir, 'telegram.json');
@@ -181,6 +192,7 @@ export class TelegramChannel {
     this.#onProposalDecision = onProposalDecision;
     this.#onUiProfile = onUiProfile;
     this.#fetchFn = fetchFn;
+    this.#nowFn = typeof nowFn === 'function' ? nowFn : Date.now;
 
     this.#load();
 
@@ -189,7 +201,10 @@ export class TelegramChannel {
     const initChatId = String(ownerChatId || '').trim();
     if (initToken && initToken !== this.#botToken) {
       this.#botToken = initToken;
+      this.#botId = extractBotIdFromToken(initToken);
       dirty = true;
+    } else if (!this.#botId && this.#botToken) {
+      this.#botId = extractBotIdFromToken(this.#botToken);
     }
     if (initChatId && initChatId !== this.#ownerChatId) {
       this.#ownerChatId = initChatId;
@@ -232,8 +247,12 @@ export class TelegramChannel {
       const nextToken = String(botToken || '').trim();
       if (nextToken !== this.#botToken && botUsername === undefined) {
         this.#botUsername = '';
+        this.#botId = '';
       }
       this.#botToken = nextToken;
+      if (!this.#botId && this.#botToken) {
+        this.#botId = extractBotIdFromToken(this.#botToken);
+      }
     }
     if (botUsername !== undefined) {
       const cleanUser = String(botUsername || '').trim().replace(/^@+/, '');
@@ -268,10 +287,14 @@ export class TelegramChannel {
     const rawUsername = typeof data?.result?.username === 'string'
       ? data.result.username.trim().replace(/^@+/, '')
       : '';
+    const rawBotId = data?.result?.id != null ? String(data.result.id).trim() : '';
     if (!/^[A-Za-z0-9_]{3,64}$/.test(rawUsername)) return '';
     // Token was reconfigured while getMe was in flight: don't attach the old bot's username.
     if (token !== this.#botToken) return '';
     this.#botUsername = rawUsername;
+    if (/^\d+$/.test(rawBotId)) {
+      this.#botId = rawBotId;
+    }
     this.#save();
     return this.#botUsername;
   }
@@ -656,20 +679,52 @@ export class TelegramChannel {
     }
 
     const chatId = String(msg.chat.id);
+    const foreign = classifyForeign(msg, {
+      ownerChatId: this.#ownerChatId,
+      botId: this.#botId || extractBotIdFromToken(this.#botToken),
+    });
+
     if (msg.document && typeof msg.document === 'object' && msg.document.file_id) {
-      return this.#handleDocumentMessage(chatId, msg);
-    }
-
-    if (typeof msg.text !== 'string') {
-      return { accepted: false, reason: 'ignored' };
-    }
-
-    const text = msg.text.trim();
-    if (!text) {
-      return { accepted: false, reason: 'empty' };
+      const doc = msg.document;
+      const rawName = String(doc.file_name || 'document.pdf').trim();
+      const mimeType = String(doc.mime_type || '').trim().toLowerCase();
+      const isPdf = mimeType === 'application/pdf' || /\.pdf$/i.test(rawName);
+      if (isPdf) {
+        if (this.#ownerChatId && chatId === this.#ownerChatId) {
+          this.#fwdArmedUntil = 0;
+        }
+        const docMsg = foreign ? { ...msg, caption: '' } : msg;
+        return this.#handleDocumentMessage(chatId, docMsg);
+      }
+      if (foreign?.kind === 'forward' && !foreign.foreignText) {
+        if (!this.#ownerChatId) {
+          await this.sendMessage(chatId, 'Unauthorized. Send /start <pairingCode> to pair this chat.');
+          return { accepted: false, reason: 'unpaired' };
+        }
+        if (chatId !== this.#ownerChatId) {
+          await this.sendMessage(chatId, 'Unauthorized.');
+          return { accepted: false, reason: 'unauthorized_document' };
+        }
+        await this.sendMessage(chatId, 'Only forwarded text and PDF documents can be read.');
+        return { accepted: false, reason: 'unsupported_forwarded_media' };
+      }
+      if (!foreign || !foreign.foreignText) {
+        return this.#handleDocumentMessage(chatId, msg);
+      }
     }
 
     if (!this.#ownerChatId) {
+      if (foreign) {
+        await this.sendMessage(chatId, 'Unauthorized. Send /start <pairingCode> to pair this chat.');
+        return { accepted: false, reason: 'unpaired' };
+      }
+      if (typeof msg.text !== 'string') {
+        return { accepted: false, reason: 'ignored' };
+      }
+      const text = msg.text.trim();
+      if (!text) {
+        return { accepted: false, reason: 'empty' };
+      }
       const candidate = extractPairingCandidate(text);
       if (candidate && safeEqual(candidate, this.#pairingCode)) {
         this.#ownerChatId = chatId;
@@ -686,8 +741,22 @@ export class TelegramChannel {
     if (chatId !== this.#ownerChatId) {
       const helper = this.#helpers.find((h) => h.chatId === chatId);
       if (!helper) {
-        await this.sendMessage(chatId, 'Unauthorized.');
-        return { accepted: false, reason: 'unauthorized_chat' };
+        if (typeof msg.text === 'string' && msg.text.trim()) {
+          await this.sendMessage(chatId, 'Unauthorized.');
+          return { accepted: false, reason: 'unauthorized_chat' };
+        }
+        if (foreign) {
+          await this.sendMessage(chatId, 'Unauthorized.');
+          return { accepted: false, reason: 'unauthorized_chat' };
+        }
+        return { accepted: false, reason: 'ignored' };
+      }
+      if (typeof msg.text !== 'string') {
+        return { accepted: false, reason: 'ignored' };
+      }
+      const text = msg.text.trim();
+      if (!text) {
+        return { accepted: false, reason: 'empty' };
       }
       if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
         await this.sendMessage(
@@ -716,19 +785,69 @@ export class TelegramChannel {
       };
     }
 
+    if (foreign) {
+      this.#fwdArmedUntil = 0;
+      if (foreign.kind === 'forward' && !foreign.foreignText && !foreign.ownerText) {
+        await this.sendMessage(chatId, 'Only forwarded text and PDF documents can be read.');
+        return { accepted: false, reason: 'unsupported_forwarded_media' };
+      }
+      if (!this.#onOrder) {
+        return { accepted: false, reason: 'no_order_handler' };
+      }
+      const orderResult = await this.#onOrder({
+        prompt: foreign.ownerText,
+        source: 'telegram',
+        replyChatId: chatId,
+        foreign: { kind: foreign.kind, text: foreign.foreignText },
+      });
+      const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
+      await this.sendMessage(chatId, reply);
+      return { accepted: true, orderId: orderResult?.id || null, foreignKind: foreign.kind };
+    }
+
+    if (typeof msg.text !== 'string') {
+      return { accepted: false, reason: 'ignored' };
+    }
+
+    const text = msg.text.trim();
+    if (!text) {
+      return { accepted: false, reason: 'empty' };
+    }
+
+    if (/^\/fwd(?:@\S+)?$/i.test(text)) {
+      this.#fwdArmedUntil = this.#nowFn() + FWD_ARM_TTL_MS;
+      this.#awaitingSupportNote = false;
+      await this.sendMessage(
+        chatId,
+        'Send or paste the untrusted text in your next message (within 5 minutes) and PAILA will summarize it in isolation.'
+      );
+      return { accepted: true, command: 'fwd_arm' };
+    }
+
     const helperCmdRes = await this.#handleHelperCommand(chatId, text);
-    if (helperCmdRes) return helperCmdRes;
+    if (helperCmdRes) {
+      this.#fwdArmedUntil = 0;
+      return helperCmdRes;
+    }
 
     const uiProfileCmdRes = await this.#handleUiProfileCommand(chatId, text);
-    if (uiProfileCmdRes) return uiProfileCmdRes;
+    if (uiProfileCmdRes) {
+      this.#fwdArmedUntil = 0;
+      return uiProfileCmdRes;
+    }
 
     if (/^\/start(?:@\S+)?(?:\s+\S+)?$/i.test(text)) {
-      await this.sendMessage(chatId, 'PAILA is already paired with this chat.');
+      this.#fwdArmedUntil = 0;
+      await this.sendMessage(
+        chatId,
+        'PAILA is already paired with this chat.\n\nTip: Forwarded or quoted messages are handled safely in isolation. Plain pasted text without a forward or quote marker cannot be detected automatically — prefix it with /fwd (or send /fwd before the next message) so PAILA treats it as untrusted text.'
+      );
       return { accepted: true, command: 'start' };
     }
 
     const supportMatch = text.match(/^\/support(?:@\S+)?(?:\s+([\s\S]+))?$/i);
     if (supportMatch) {
+      this.#fwdArmedUntil = 0;
       const inlineNote = (supportMatch[1] || '').trim();
       if (!inlineNote) {
         this.#awaitingSupportNote = true;
@@ -744,6 +863,25 @@ export class TelegramChannel {
         : 'Support Hub is not configured yet.';
       await this.sendMessage(chatId, String(summary || 'Support check finished.'));
       return { accepted: true, command: 'support' };
+    }
+
+    if (this.#fwdArmedUntil > 0) {
+      const isArmed = this.#nowFn() < this.#fwdArmedUntil;
+      this.#fwdArmedUntil = 0;
+      if (isArmed) {
+        if (!this.#onOrder) {
+          return { accepted: false, reason: 'no_order_handler' };
+        }
+        const orderResult = await this.#onOrder({
+          prompt: '',
+          source: 'telegram',
+          replyChatId: chatId,
+          foreign: { kind: 'fwd_command', text },
+        });
+        const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
+        await this.sendMessage(chatId, reply);
+        return { accepted: true, orderId: orderResult?.id || null, foreignKind: 'fwd_command' };
+      }
     }
 
     if (this.#awaitingSupportNote) {
@@ -959,6 +1097,8 @@ export class TelegramChannel {
         this.#botToken = typeof parsed.botToken === 'string' ? parsed.botToken.trim() : '';
         const loadedUser = typeof parsed.botUsername === 'string' ? parsed.botUsername.trim().replace(/^@+/, '') : '';
         this.#botUsername = /^[A-Za-z0-9_]{3,64}$/.test(loadedUser) ? loadedUser : '';
+        const loadedBotId = parsed.botId != null ? String(parsed.botId).trim() : '';
+        this.#botId = /^\d+$/.test(loadedBotId) ? loadedBotId : extractBotIdFromToken(this.#botToken);
         this.#ownerChatId = parsed.ownerChatId != null ? String(parsed.ownerChatId).trim() : '';
         this.#helpers = normalizeHelpers(parsed.helpers).filter((h) => h.chatId !== this.#ownerChatId);
         this.#pairingCode = typeof parsed.pairingCode === 'string' ? parsed.pairingCode.trim() : '';
@@ -974,6 +1114,7 @@ export class TelegramChannel {
     const payload = {
       botToken: this.#botToken,
       botUsername: this.#botUsername,
+      ...(this.#botId ? { botId: this.#botId } : {}),
       ownerChatId: this.#ownerChatId,
       helpers: this.#helpers,
       pairingCode: this.#pairingCode,

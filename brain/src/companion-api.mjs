@@ -832,7 +832,15 @@ export class CompanionApiServer {
       if (!text) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
       }
-      let updated = this.#orderStore.editLastUserMessage(id, text);
+      let updated;
+      try {
+        updated = this.#orderStore.editLastUserMessage(id, text);
+      } catch (err) {
+        return sendJson(res, err?.status === 409 ? 409 : 400, {
+          ok: false,
+          error: err?.message || 'Cannot edit message',
+        });
+      }
       if (hasAttachments(body.attachments)) {
         updated = this.#orderStore.taintOrder(id, 'attachment');
       }
