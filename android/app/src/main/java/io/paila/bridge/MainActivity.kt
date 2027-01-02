@@ -73,9 +73,13 @@ import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.FaceCallbacks
 import io.paila.bridge.ui.FaceSnapshot
+import io.paila.bridge.ui.MemoryCallbacks
+import io.paila.bridge.ui.MemoryScreenView
+import io.paila.bridge.ui.MemorySnapshot
 import io.paila.bridge.ui.UploadedAttachment
 import io.paila.bridge.ui.OrderApiClient
 import io.paila.bridge.ui.PailaFaceView
+import io.paila.bridge.ui.PailaFact
 import io.paila.bridge.ui.PailaProposal
 import io.paila.bridge.ui.PinnedAction
 import io.paila.bridge.ui.RemoteUiProfile
