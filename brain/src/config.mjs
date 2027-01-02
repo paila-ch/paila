@@ -105,6 +105,10 @@ export const DEFAULT_CONFIG = Object.freeze({
     intervalMs: 7 * 86_400_000,
     configError: '',
   }),
+  briefing: Object.freeze({
+    time: '08:00',
+    timeZone: 'Europe/Zurich',
+  }),
 });
 
 function toPositiveInt(raw, fallback, { min = 1, max = 86_400_000 } = {}) {
@@ -622,6 +626,21 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
   });
 
   cfg.backup = parseBackupConfig({ env, fileCfg });
+
+  const rawBriefingTime = String(
+    env.PAILA_BRIEFING_TIME ?? fileCfg.briefing?.time ?? DEFAULT_CONFIG.briefing.time
+  ).trim();
+  const rawBriefingTz = String(
+    env.PAILA_BRIEFING_TIMEZONE ?? fileCfg.briefing?.timeZone ?? DEFAULT_CONFIG.briefing.timeZone
+  ).trim();
+  cfg.briefing = {
+    time: /^([01]\d|2[0-3]):[0-5]\d$/.test(rawBriefingTime)
+      ? rawBriefingTime
+      : DEFAULT_CONFIG.briefing.time,
+    timeZone: rawBriefingTz && isValidTimeZone(rawBriefingTz)
+      ? rawBriefingTz
+      : DEFAULT_CONFIG.briefing.timeZone,
+  };
 
   return cfg;
 }

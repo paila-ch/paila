@@ -46,3 +46,8 @@ Enforced in native Kotlin code, never in prompts:
 19. `phone.device_owner_clear` (T2) — Release Android Device Owner and clear managed policies without a factory reset (requires explicit owner approval).
 20. `phone.audio_stop` (T1) — Stop active and queued on-device TTS playback; returns `stopped`.
 21. `phone.audio_synthesize` (T1) — Records up to 2000 characters as speech and returns base64 AAC (`audioBase64`, `sampleRate`) without playing it; answers `busy` while PAILA speaks.
+
+## Brain Meta-Tools (`AgentGateway`)
+In addition to `phone.*` tools, `AgentGateway` exposes Brain-side meta-tools to active per-order `agy` sessions:
+- `paila_google_gmail_send`, `paila_google_api`, `paila_telegram_send`, `paila_devops_check`, `paila_skills_manage`
+- `paila_memory_propose` (`{text}`) — Propose one lasting owner fact for explicit owner approval (`POST /memory/facts` path). Blocked whenever the session is tainted, after any `paila_google_api` call (`taintState.factsBlocked`), during email/proposal/briefing/photo turns, or when `source !== "trusted"`. No fact approve, list, or delete tools are exposed to `agy`.

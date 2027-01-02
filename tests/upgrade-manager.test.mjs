@@ -836,3 +836,102 @@ test('PailaUpgradeManager compat gate defers when app too old, deduplicates noti
   assert.equal(unknownRaisedRes.decision, 'defer');
   assert.equal(unknownRaisedRes.stagingTestsPassed, null);
 });
+
+test('PailaUpgradeManager routes stability nudge and testsFailed via onNonUrgent when accepted, falls back when false, and keeps urgent kinds immediate', async (t) => {
+  const { devDir, liveDir, pailaHome, stateDir } = setupGitFixture(t);
+  let now = 1_700_000_000_000;
+  const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+
+  // 1. onNonUrgent returns true -> queues stability nudge & testsFailed, records nudge timestamp
+  const tg1 = makeFakeTelegram();
+  const queued = [];
+  let acceptNonUrgent = true;
+  const mgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'main',
+    stabilityNudgeMs: SEVEN_DAYS,
+    nowFn: () => now,
+    telegramChannel: tg1,
+    onNonUrgent: async (item) => {
+      queued.push(item);
+      return acceptNonUrgent;
+    },
+  });
+
+  await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  now += SEVEN_DAYS;
+  const nudge1 = await mgr.evaluateStabilityNudge({ isClean: true, currentCommit: 'abc1234' });
+  assert.equal(nudge1.nudged, true);
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].id, 'stability-nudge');
+  assert.equal(tg1.sent.length, 0, 'accepted non-urgent notice must not send immediately');
+
+  // Failing tests commit -> routed to onNonUrgent
+  fs.writeFileSync(
+    path.join(devDir, 'tests', 'sample.test.mjs'),
+    `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('fails', () => { assert.equal(1, 2); });\n`
+  );
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'chore: failing test']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const failRes = await mgr.checkAndUpgrade({ applyUpdates: true, force: true });
+  assert.equal(failRes.decision, 'reject');
+  assert.equal(failRes.bossNotified, true);
+  assert.equal(queued.length, 2);
+  assert.equal(queued[1].id, 'upgrade-testsFailed');
+  assert.equal(tg1.sent.length, 0);
+
+  // 2. onNonUrgent returns false -> falls back to immediate Telegram send
+  acceptNonUrgent = false;
+  const failFallback = await mgr.checkAndUpgrade({ applyUpdates: true, force: true });
+  assert.equal(failFallback.bossNotified, true);
+  assert.equal(tg1.sent.length, 1);
+  assert.match(tg1.sent[0].text, /tests failed/i);
+
+  // 3. Urgent kind ('security') bypasses onNonUrgent even when it returns true
+  acceptNonUrgent = true;
+  fs.writeFileSync(
+    path.join(devDir, 'tests', 'sample.test.mjs'),
+    `import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('passes', () => { assert.equal(1, 1); });\n`
+  );
+  git(devDir, ['add', '.']);
+  git(devDir, ['commit', '-m', 'feat: security concern test']);
+  git(devDir, ['push', 'origin', 'main']);
+
+  const queuedBeforeSecurity = queued.length;
+  const tgBeforeSecurity = tg1.sent.length;
+  const secMgr = new PailaUpgradeManager({
+    stateDir,
+    pailaHome,
+    repoRoot: liveDir,
+    channel: 'main',
+    nowFn: () => now,
+    telegramChannel: tg1,
+    onNonUrgent: async (item) => {
+      queued.push(item);
+      return true;
+    },
+    agyRunner: {
+      checkAvailable: async () => ({ installed: true, loggedIn: true }),
+      runPrompt: async () => ({
+        ok: true,
+        text: JSON.stringify({
+          decision: 'reject',
+          security: 'concern',
+          securityNote: 'Leaks secret',
+          risk: 'high',
+          reason: 'Leaks secret',
+          summary: 'Bad',
+        }),
+      }),
+    },
+  });
+  const secRes = await secMgr.checkAndUpgrade({ applyUpdates: true, force: true });
+  assert.equal(secRes.decision, 'reject');
+  assert.equal(queued.length, queuedBeforeSecurity, 'security concern must bypass onNonUrgent');
+  assert.equal(tg1.sent.length, tgBeforeSecurity + 1);
+  assert.match(tg1.sent.at(-1).text, /security check/i);
+});

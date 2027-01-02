@@ -11,7 +11,9 @@ Quick browser-local QR onboarding: **[`https://paila.io/setup/`](https://paila.i
 - `bridge-client/` — Zero-dependency Node.js 22+ MCP client and CLI (`npm run bridge:cli`). Works identically over localhost (Phase 2 on-phone) or over an encrypted tunnel (Phase 1 remote brain).
 - `brain/` — Phase 2 standalone on-phone Linux brain (Termux / Pixel AVF Linux):
   - `mode-controller.mjs` — Pocket / Docked / Low-Power state machine + 24/7 battery charge-cap alerts
-  - `memory-store.mjs` — Zero-native-dependency local-first JSONL episodic + hybrid semantic memory
+  - `memory-store.mjs` & `durable-facts.mjs` — Local-first JSONL episodic memory and approval-gated durable owner facts
+  - `briefing-scheduler.mjs` — Opt-in local-time daily briefing scheduler with catch-up window and notice deduplication
+  - `telegram-channel.mjs` — 6-digit pairing lock, inline commands, FIFO order lane, and voice/photo/PDF media intake
   - `router.mjs` — 3-tier Edge/Fast/Frontier router with strict untrusted-input taint propagation
   - `edge-voice.mjs` — Edge Tier-0 PCM16 VAD, wake-word detection, local STT/TTS adapters
   - `live-voice-proxy.mjs` — Bearer-authenticated loopback WebSocket `/voice/live` (status: `GET /voice/live/status`) to the Gemini Live API; the key stays in `llm.json`. REST fallback: `POST /voice/transcribe` (`{dataBase64, mimeType?, language?, model?}`)

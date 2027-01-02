@@ -70,7 +70,7 @@ async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return parsed;
 }
 
-function formatPromptWithAttachments(rawText, rawAttachments, fallbackText) {
+export function formatPromptWithAttachments(rawText, rawAttachments, fallbackText) {
   const attachments = Array.isArray(rawAttachments)
     ? rawAttachments.filter((a) => a && typeof a.path === 'string' && a.path.trim()).slice(0, 5)
     : [];
@@ -79,8 +79,8 @@ function formatPromptWithAttachments(rawText, rawAttachments, fallbackText) {
   const attachNote = attachments.length > 0
     ? `\n[Attached files: ${attachments.map((a) => {
         const p = a.path.replace(/[\r\n]+/g, ' ').trim();
-        const name = String(a.filename || path.basename(p)).replace(/[\r\n]+/g, ' ').trim();
-        const mime = String(a.mimeType || 'file').replace(/[\r\n]+/g, ' ').trim();
+        const name = String(a.filename || a.name || path.basename(p)).replace(/[\r\n]+/g, ' ').trim();
+        const mime = String(a.mimeType || a.mime || 'file').replace(/[\r\n]+/g, ' ').trim();
         return `${p} (${name}, ${mime})`;
       }).join(', ')}]`
     : '';
@@ -215,6 +215,7 @@ export class CompanionApiServer {
   #agentGateway;
   #facts;
   #onFactProposal;
+  #briefingScheduler;
   #compat;
   #timezone;
   #isOrderBusy;
@@ -256,6 +257,7 @@ export class CompanionApiServer {
     agentGateway = null,
     facts = null,
     onFactProposal = null,
+    briefingScheduler = null,
     compat = null,
     timezone = 'Europe/Zurich',
     isOrderBusy = null,
@@ -299,6 +301,7 @@ export class CompanionApiServer {
     this.#agentGateway = agentGateway;
     this.#facts = facts;
     this.#onFactProposal = onFactProposal;
+    this.#briefingScheduler = briefingScheduler;
     const rawCompat = compat || loadCompat();
     this.#compat = {
       brainApi: Number.isInteger(rawCompat?.brainApi) && rawCompat.brainApi >= 0 ? rawCompat.brainApi : 0,
@@ -541,6 +544,17 @@ export class CompanionApiServer {
       if (!order) {
         return sendJson(res, 404, { ok: false, error: 'Order not found' });
       }
+      if (this.#onCancelOrder) {
+        let handled = null;
+        try {
+          handled = this.#onCancelOrder(orderId);
+        } catch {
+          // Never let a runner abort error prevent marking the order cancelled.
+        }
+        if (handled && typeof handled === 'object' && handled.order) {
+          return sendJson(res, 200, { ok: true, order: handled.order });
+        }
+      }
       if (order.status === 'running' || order.status === 'waiting_approval' || order.status === 'pending') {
         this.#orderStore.finalizeDraftMessage(orderId, '');
         this.#orderStore.addStep(orderId, { label: 'Cancelled by user', ok: false });
@@ -548,11 +562,6 @@ export class CompanionApiServer {
           status: 'cancelled',
           summary: order.summary || 'Cancelled by user.',
         });
-        try {
-          this.#onCancelOrder?.(orderId);
-        } catch {
-          // Never let a runner abort error prevent marking the order cancelled.
-        }
       }
       return sendJson(res, 200, { ok: true, order });
     }
@@ -1136,7 +1145,11 @@ export class CompanionApiServer {
       if (!this.#devopsService) {
         return sendJson(res, 500, { ok: false, error: 'DevOps service not available' });
       }
-      return sendJson(res, 200, this.#devopsService.getStatus());
+      const status = this.#devopsService.getStatus();
+      if (this.#briefingScheduler) {
+        status.briefing = this.#briefingScheduler.getStatus();
+      }
+      return sendJson(res, 200, status);
     }
 
     if (method === 'POST' && pathname === '/devops/run') {

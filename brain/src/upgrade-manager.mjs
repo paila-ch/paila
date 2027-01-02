@@ -189,6 +189,7 @@ export class PailaUpgradeManager {
   #language;
   #notifyDetails;
   #processStartedAtMs;
+  #onNonUrgent;
   #running = false;
 
   constructor({
@@ -208,6 +209,7 @@ export class PailaUpgradeManager {
     language = 'en',
     notifyDetails = false,
     processStartedAtMs = PROCESS_STARTED_AT_MS,
+    onNonUrgent = null,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -228,6 +230,7 @@ export class PailaUpgradeManager {
     this.#language = language === 'de' ? 'de' : 'en';
     this.#notifyDetails = Boolean(notifyDetails);
     this.#processStartedAtMs = Number(processStartedAtMs) || PROCESS_STARTED_AT_MS;
+    this.#onNonUrgent = typeof onNonUrgent === 'function' ? onNonUrgent : null;
   }
 
   getState() {
@@ -294,12 +297,12 @@ export class PailaUpgradeManager {
       const canNudgeAgain = !lastNudgeMs || (now - lastNudgeMs) >= this.#stabilityNudgeMs;
       if (canNudgeAgain) {
         const label = cleanDays >= 1 ? `${cleanDays} consecutive day(s)` : `${Math.round(elapsedMs / 1000)}s`;
-        const sent = await this.#notifyOwner(
+        const nudgeText =
           `🚀 PAILA has run cleanly on main for ${label} (commit ${currentCommit || 'unknown'}, 0 errors).\n` +
           `Ready to cut a release & promote stable?\n` +
           `1. Run: ./scripts/release.sh\n` +
-          `2. Set PAILA_UPDATE_CHANNEL=stable in ~/.paila/paila.env`
-        );
+          `2. Set PAILA_UPDATE_CHANNEL=stable in ~/.paila/paila.env`;
+        const sent = await this.#notifyNonUrgentOrImmediate({ id: 'stability-nudge', text: nudgeText });
         if (sent) {
           nudged = true;
           next.stabilityNudgeSentAtMs = now;
@@ -907,12 +910,29 @@ export class PailaUpgradeManager {
     });
   }
 
-  #notifyUpgrade({ technical = '', ...message }) {
-    return this.#notifyOwner(formatUpgradeMessage({
+  #notifyUpgrade({ kind, technical = '', ...message }) {
+    const text = formatUpgradeMessage({
+      kind,
       ...message,
       language: this.#language,
       technical: this.#notifyDetails ? technical : '',
-    }));
+    });
+    if (kind === 'testsFailed' && this.#onNonUrgent) {
+      return this.#notifyNonUrgentOrImmediate({ id: `upgrade-${kind}`, text });
+    }
+    return this.#notifyOwner(text);
+  }
+
+  async #notifyNonUrgentOrImmediate({ id, text }) {
+    if (this.#onNonUrgent) {
+      try {
+        const accepted = await this.#onNonUrgent({ id, text });
+        if (accepted) return true;
+      } catch {
+        // Fall back to immediate notification if queueing fails
+      }
+    }
+    return this.#notifyOwner(text);
   }
 
   async #notifyOwner(message) {

@@ -121,6 +121,7 @@ export class PailaDevOpsService {
     language = 'en',
     upgradeDetails = false,
     securityConfig = {},
+    onNonUrgent = null,
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#stateDir = stateDir;
@@ -175,6 +176,7 @@ export class PailaDevOpsService {
       isBusyFn: this.#isBusyFn,
       language: this.#language,
       notifyDetails: upgradeDetails,
+      onNonUrgent,
     });
     this.#lastReport = readJsonSafe(this.#reportFile);
   }

@@ -7,8 +7,28 @@ import { classifyForeign } from './telegram-foreign.mjs';
 const POLL_REQUEST_TIMEOUT_MS = 35_000;
 const DOCUMENT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_TELEGRAM_PDF_BYTES = 20 * 1024 * 1024;
+const MAX_TELEGRAM_MEDIA_BYTES = 10 * 1024 * 1024;
+const MAX_ORDER_QUEUE_SIZE = 10;
+const DEFAULT_ALBUM_WAIT_MS = 1_500;
+const MAX_ALBUM_PHOTOS = 5;
 const FWD_ARM_TTL_MS = 5 * 60 * 1000;
 const TRANSIENT_POLL_LOG_THRESHOLD = 3;
+const SUPPORTED_AUDIO_MIMES = new Set([
+  'audio/ogg',
+  'audio/opus',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/wave',
+  'audio/aac',
+  'audio/flac',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/aiff',
+  'audio/webm',
+]);
 const TRANSIENT_POLL_CODES = new Set([
   'ECONNRESET',
   'ETIMEDOUT',
@@ -105,11 +125,61 @@ function scrubToken(message, token) {
   return text.split(token).join('[REDACTED]');
 }
 
-async function readResponseBytesWithLimit(res, maxBytes) {
+function isJpegMagic(buf) {
+  return buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+}
+
+function isPngMagic(buf) {
+  return (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  );
+}
+
+function hasAnyMedia(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  return Boolean(
+    msg.voice ||
+    msg.audio ||
+    (Array.isArray(msg.photo) && msg.photo.length > 0) ||
+    msg.document ||
+    msg.video ||
+    msg.video_note ||
+    msg.sticker ||
+    msg.location ||
+    msg.contact ||
+    msg.animation ||
+    msg.venue ||
+    msg.poll
+  );
+}
+
+function isUnsupportedMedia(msg) {
+  if (!msg || typeof msg !== 'object') return false;
+  return Boolean(
+    msg.video ||
+    msg.video_note ||
+    msg.sticker ||
+    msg.location ||
+    msg.contact ||
+    msg.animation ||
+    msg.venue ||
+    msg.poll
+  );
+}
+
+async function readResponseBytesWithLimit(res, maxBytes, label = 'PDF') {
   const declaredLen = Number(res.headers?.get?.('content-length') ?? 0);
   if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
     try { await res.body?.cancel?.(); } catch { /* ignore */ }
-    throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+    throw new Error(`${label} exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
   }
   if (res.body && typeof res.body.getReader === 'function') {
     const reader = res.body.getReader();
@@ -123,7 +193,7 @@ async function readResponseBytesWithLimit(res, maxBytes) {
         total += chunk.length;
         if (total > maxBytes) {
           await reader.cancel().catch(() => {});
-          throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+          throw new Error(`${label} exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
         }
         chunks.push(chunk);
       }
@@ -134,7 +204,7 @@ async function readResponseBytesWithLimit(res, maxBytes) {
   }
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.length > maxBytes) {
-    throw new Error(`PDF exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
+    throw new Error(`${label} exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB Telegram download limit.`);
   }
   return buf;
 }
@@ -165,16 +235,26 @@ export class TelegramChannel {
   #onFactRemember;
   #onFactList;
   #onFactDelete;
+  #onStatus;
+  #onCancel;
+  #language = 'en';
+  #albumWaitMs = DEFAULT_ALBUM_WAIT_MS;
   #awaitingSupportNote = false;
   #fwdArmedUntil = 0;
   #nowFn = Date.now;
   #fetchFn;
   #running = false;
+  #stopped = false;
   #offset = 0;
   #abortController = null;
   #backoffTimer = null;
   #backoffResolve = null;
   #loopPromise = null;
+  #orderActive = false;
+  #orderWaiting = [];
+  #ioInFlight = new Set();
+  #albumGroups = new Map();
+  #idleWaiters = [];
 
   constructor({
     botToken = '',
@@ -192,6 +272,10 @@ export class TelegramChannel {
     onFactRemember = null,
     onFactList = null,
     onFactDelete = null,
+    onStatus = null,
+    onCancel = null,
+    language = 'en',
+    albumWaitMs = DEFAULT_ALBUM_WAIT_MS,
     fetchFn = fetch,
     nowFn = Date.now,
   } = {}) {
@@ -209,6 +293,10 @@ export class TelegramChannel {
     this.#onFactRemember = onFactRemember;
     this.#onFactList = onFactList;
     this.#onFactDelete = onFactDelete;
+    this.#onStatus = onStatus;
+    this.#onCancel = onCancel;
+    this.#language = language === 'de' ? 'de' : 'en';
+    this.#albumWaitMs = Math.max(10, Number(albumWaitMs) || DEFAULT_ALBUM_WAIT_MS);
     this.#fetchFn = fetchFn;
     this.#nowFn = typeof nowFn === 'function' ? nowFn : Date.now;
 
@@ -262,6 +350,7 @@ export class TelegramChannel {
   }
 
   configure({ botToken, ownerChatId, botUsername, helpers } = {}) {
+    this.#stopped = false;
     const prevBotId = this.#botId || extractBotIdFromToken(this.#botToken);
     if (botToken !== undefined) {
       const nextToken = String(botToken || '').trim();
@@ -328,6 +417,7 @@ export class TelegramChannel {
 
   start({ onError = null, onInfo = null } = {}) {
     if (!this.#botToken) return false;
+    this.#stopped = false;
     if (this.#running) return true;
     this.#running = true;
     this.#loopPromise = this.#pollLoop(onError, onInfo);
@@ -335,7 +425,16 @@ export class TelegramChannel {
   }
 
   async stop() {
+    this.#stopped = true;
     this.#running = false;
+    for (const group of this.#albumGroups.values()) {
+      if (group.timer) clearTimeout(group.timer);
+    }
+    this.#albumGroups.clear();
+    const dropped = this.#orderWaiting.splice(0);
+    for (const item of dropped) {
+      item.resolve?.({ accepted: false, reason: 'stopped' });
+    }
     if (this.#abortController) {
       try {
         this.#abortController.abort();
@@ -356,9 +455,144 @@ export class TelegramChannel {
       await this.#loopPromise.catch(() => {});
       this.#loopPromise = null;
     }
+    this.#resolveIdleIfDone();
   }
 
-  async #handleDocumentMessage(chatId, msg) {
+  async whenIdle() {
+    if (this.#isIdle()) return;
+    await new Promise((resolve) => {
+      this.#idleWaiters.push(resolve);
+    });
+  }
+
+  #isIdle() {
+    return !this.#orderActive
+      && this.#orderWaiting.length === 0
+      && this.#ioInFlight.size === 0
+      && this.#albumGroups.size === 0;
+  }
+
+  #resolveIdleIfDone() {
+    if (!this.#isIdle() || this.#idleWaiters.length === 0) return;
+    const waiters = this.#idleWaiters.splice(0);
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  async #runLong(lane, label, work, { background = false, chatId = '', onSettled = null } = {}) {
+    if (lane === 'io') {
+      if (!background) {
+        try {
+          return await work();
+        } finally {
+          onSettled?.(true);
+          this.#resolveIdleIfDone();
+        }
+      }
+      const p = (async () => {
+        try {
+          await work();
+        } catch (err) {
+          const errMsg = scrubToken(err?.message || String(err), this.#botToken);
+          if (chatId && !this.#stopped) {
+            await this.sendMessage(chatId, `Could not finish ${label}: ${errMsg}`).catch(() => {});
+          }
+        } finally {
+          this.#ioInFlight.delete(p);
+          onSettled?.(true);
+          this.#resolveIdleIfDone();
+        }
+      })();
+      this.#ioInFlight.add(p);
+      return { accepted: true, queued: true, lane: 'io' };
+    }
+
+    // Order lane: strict FIFO queue
+    const externalBusy = Boolean(this.#onStatus?.()?.busy);
+    const busy = this.#orderActive || this.#orderWaiting.length > 0 || externalBusy;
+    if (this.#orderWaiting.length >= MAX_ORDER_QUEUE_SIZE) {
+      if (chatId && !this.#stopped) {
+        const msg = this.#language === 'de'
+          ? 'Die Warteschlange ist voll (max. 10). Bitte warte kurz oder sende /cancel all.'
+          : 'The queue is full (max 10 waiting). Please wait a moment or send /cancel all.';
+        await this.sendMessage(chatId, msg).catch(() => {});
+      }
+      onSettled?.(true);
+      return { accepted: false, reason: 'queue_full' };
+    }
+
+    if (background && busy && chatId && !this.#stopped) {
+      const pos = this.#orderWaiting.length + 1;
+      const busyText = this.#language === 'de'
+        ? `Ich bin noch beschäftigt. Deine Nachricht ist Nr. ${pos} in der Reihe.`
+        : `I'm still busy. Your message is number ${pos} in line.`;
+      await this.sendMessage(chatId, busyText).catch(() => {});
+    }
+
+    let resolveItem;
+    let rejectItem;
+    const itemPromise = new Promise((resolve, reject) => {
+      resolveItem = resolve;
+      rejectItem = reject;
+    });
+
+    this.#orderWaiting.push({
+      label,
+      work,
+      chatId,
+      background,
+      onSettled,
+      resolve: resolveItem,
+      reject: rejectItem,
+    });
+    this.#drainOrderQueue();
+
+    if (background) {
+      return { accepted: true, queued: true, lane: 'order' };
+    }
+    return itemPromise;
+  }
+
+  #drainOrderQueue() {
+    if (this.#orderActive) return;
+    if (this.#orderWaiting.length === 0) {
+      this.#resolveIdleIfDone();
+      return;
+    }
+    this.#orderActive = true;
+    (async () => {
+      try {
+        while (this.#orderWaiting.length > 0 && !this.#stopped) {
+          const item = this.#orderWaiting.shift();
+          try {
+            const res = await item.work();
+            item.onSettled?.(true);
+            item.resolve(res);
+          } catch (err) {
+            item.onSettled?.(true);
+            if (!item.background) {
+              item.reject(err);
+            } else {
+              const errMsg = scrubToken(err?.message || String(err), this.#botToken);
+              if (item.chatId && !this.#stopped) {
+                const failText = this.#language === 'de'
+                  ? `Konnte nicht verarbeitet werden: ${errMsg}`
+                  : `Could not process message: ${errMsg}`;
+                await this.sendMessage(item.chatId, failText).catch(() => {});
+              }
+              item.resolve({ accepted: false, reason: 'order_error', error: errMsg });
+            }
+          }
+        }
+      } finally {
+        this.#orderActive = false;
+        this.#resolveIdleIfDone();
+      }
+    })();
+  }
+
+  async #handleDocumentMessage(chatId, msg, { background = false, onSettled = null } = {}) {
     if (!this.#ownerChatId || chatId !== this.#ownerChatId) {
       await this.sendMessage(chatId, 'Unauthorized.');
       return { accepted: false, reason: 'unauthorized_document' };
@@ -379,35 +613,46 @@ export class TelegramChannel {
       await this.sendMessage(chatId, 'PDF exceeds the 20 MB Telegram download limit.');
       return { accepted: false, reason: 'document_too_large' };
     }
-    let downloadedPath = '';
-    let res;
-    try {
-      downloadedPath = await this.#downloadDocumentFile(doc.file_id, rawName);
-      res = await this.#onDocument({
-        filePath: downloadedPath,
-        filename: rawName,
-        mimeType: mimeType || 'application/pdf',
-        caption: String(msg.caption || '').trim(),
-        chatId,
-      });
-      if (res?.ok === false) {
-        try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
+    return this.#runLong('io', 'document', async () => {
+      let downloadedPath = '';
+      let res;
+      try {
+        downloadedPath = await this.#downloadTelegramFile(doc.file_id, {
+          rawName,
+          maxBytes: MAX_TELEGRAM_PDF_BYTES,
+          label: 'PDF',
+          validate: (buf) => {
+            if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+              throw new Error('Downloaded file is not a valid PDF (missing %PDF- header)');
+            }
+          },
+        });
+        res = await this.#onDocument({
+          filePath: downloadedPath,
+          filename: rawName,
+          mimeType: mimeType || 'application/pdf',
+          caption: String(msg.caption || '').trim(),
+          chatId,
+        });
+        if (res?.ok === false) {
+          try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
+        }
+      } catch (err) {
+        if (downloadedPath) {
+          try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
+        }
+        const errMsg = scrubToken(err?.message || String(err), this.#botToken);
+        await this.sendMessage(chatId, `Could not process PDF: ${errMsg}`);
+        return { accepted: false, reason: 'document_error', error: errMsg };
       }
-    } catch (err) {
-      if (downloadedPath) {
-        try { fs.unlinkSync(downloadedPath); } catch { /* ignore */ }
-      }
-      const errMsg = scrubToken(err?.message || String(err), this.#botToken);
-      await this.sendMessage(chatId, `Could not process PDF: ${errMsg}`);
-      return { accepted: false, reason: 'document_error', error: errMsg };
-    }
-    // Outside the try: a failed reply must not delete an already ingested PDF.
-    const reply = String(res?.reply || (res?.ok === false ? (res?.error || 'Could not process PDF.') : 'PDF ready.')).trim();
-    await this.sendMessage(chatId, reply);
-    return { accepted: Boolean(res?.ok !== false), paperId: res?.paper?.id || null, filePath: downloadedPath };
+      // Outside the try: a failed reply must not delete an already ingested PDF.
+      const reply = String(res?.reply || (res?.ok === false ? (res?.error || 'Could not process PDF.') : 'PDF ready.')).trim();
+      await this.sendMessage(chatId, reply);
+      return { accepted: Boolean(res?.ok !== false), paperId: res?.paper?.id || null, filePath: downloadedPath };
+    }, { background, chatId, onSettled });
   }
 
-  async #downloadDocumentFile(fileId, rawName) {
+  async #downloadTelegramFile(fileId, { rawName = 'file.bin', maxBytes = MAX_TELEGRAM_MEDIA_BYTES, validate = null, label = 'File' } = {}) {
     if (!this.#botToken) throw new Error('Telegram bot token not configured');
     const timeoutSignal = AbortSignal.timeout(DOCUMENT_DOWNLOAD_TIMEOUT_MS);
     const getFileUrl = `https://api.telegram.org/bot${this.#botToken}/getFile?file_id=${encodeURIComponent(fileId)}`;
@@ -437,14 +682,14 @@ export class TelegramChannel {
     if (!fileRes.ok) {
       throw new Error(`Telegram file download HTTP ${fileRes.status}`);
     }
-    const buf = await readResponseBytesWithLimit(fileRes, MAX_TELEGRAM_PDF_BYTES);
+    const buf = await readResponseBytesWithLimit(fileRes, maxBytes, label);
     if (buf.length === 0) {
-      throw new Error('Downloaded PDF is empty');
+      throw new Error(`Downloaded ${label} is empty`);
     }
-    if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
-      throw new Error('Downloaded file is not a valid PDF (missing %PDF- header)');
+    if (typeof validate === 'function') {
+      validate(buf);
     }
-    const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'document.pdf';
+    const safeName = path.basename(String(rawName || 'file.bin')).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80) || 'file.bin';
     const baseDir = path.resolve(path.dirname(path.dirname(this.#filePath)));
     const uploadsDir = path.resolve(baseDir, 'uploads');
     if (!uploadsDir.startsWith(baseDir + path.sep)) {
@@ -475,6 +720,9 @@ export class TelegramChannel {
   }
 
   async sendMessage(chatId, text, { replyMarkup = null } = {}) {
+    if (this.#stopped) {
+      return { ok: false, stopped: true };
+    }
     if (!this.#botToken) {
       throw new Error('Telegram botToken is not configured');
     }
@@ -511,7 +759,7 @@ export class TelegramChannel {
   }
 
   async answerCallbackQuery(callbackQueryId, text = '') {
-    if (!this.#botToken || !callbackQueryId) return null;
+    if (this.#stopped || !this.#botToken || !callbackQueryId) return null;
     const url = `https://api.telegram.org/bot${this.#botToken}/answerCallbackQuery`;
     return this.#fetchFn(url, {
       method: 'POST',
@@ -524,7 +772,7 @@ export class TelegramChannel {
   }
 
   async clearReplyMarkup(chatId, messageId) {
-    if (!this.#botToken || !chatId || !messageId) return null;
+    if (this.#stopped || !this.#botToken || !chatId || !messageId) return null;
     const url = `https://api.telegram.org/bot${this.#botToken}/editMessageReplyMarkup`;
     return this.#fetchFn(url, {
       method: 'POST',
@@ -822,7 +1070,286 @@ export class TelegramChannel {
     return null;
   }
 
-  async handleUpdate(update) {
+  async #handleOpsCommand(chatId, text) {
+    if (/^\/status(?:@\S+)?(?:\s+.*)?$/i.test(text)) {
+      const status = await Promise.resolve(this.#onStatus?.()).catch(() => null);
+      const busy = Boolean(status?.busy || this.#orderActive);
+      const title = String(status?.title || '').trim();
+      const waiting = this.#orderWaiting.length;
+      let msg;
+      if (this.#language === 'de') {
+        msg = busy
+          ? `Status: Beschäftigt${title ? ` mit „${title}“` : ''} (${waiting} in der Warteschlange).`
+          : `Status: Bereit (${waiting} in der Warteschlange).`;
+      } else {
+        msg = busy
+          ? `Status: Busy${title ? ` with "${title}"` : ''} (${waiting} waiting in line).`
+          : `Status: Idle (${waiting} waiting in line).`;
+      }
+      await this.sendMessage(chatId, msg);
+      return { accepted: true, command: 'status', busy, waiting, title };
+    }
+
+    const cancelMatch = text.match(/^\/cancel(?:@\S+)?(?:\s+(all))?(?:\s+.*)?$/i);
+    if (cancelMatch) {
+      const isAll = Boolean(cancelMatch[1]);
+      let cleared = 0;
+      if (isAll) {
+        for (const group of this.#albumGroups.values()) {
+          if (group.timer) clearTimeout(group.timer);
+          cleared += 1;
+          for (const id of group.updateIds) {
+            this.#recordUpdate(id, true);
+          }
+        }
+        this.#albumGroups.clear();
+        const dropped = this.#orderWaiting.splice(0);
+        cleared += dropped.length;
+        for (const item of dropped) {
+          item.onSettled?.(true);
+          item.resolve?.({ accepted: false, reason: 'cancelled_queue' });
+        }
+        if (dropped.length > 0) {
+          try { this.#saveUpdatesState(); } catch { /* best effort */ }
+        }
+        this.#resolveIdleIfDone();
+      }
+      const res = await Promise.resolve(this.#onCancel?.()).catch(() => ({ ok: false }));
+      const cancelled = Boolean(res?.ok);
+      const title = String(res?.title || '').trim();
+      const waiting = this.#orderWaiting.length;
+      let msg;
+      if (this.#language === 'de') {
+        if (isAll) {
+          msg = cancelled || cleared > 0
+            ? `Abgebrochen${title ? `: „${title}“` : ''}. ${cleared} wartende Nachricht(en) entfernt.`
+            : 'Keine laufende Anfrage und Warteschlange ist leer.';
+        } else {
+          msg = cancelled
+            ? `Abgebrochen${title ? `: „${title}“` : ''}.${waiting > 0 ? ` ${waiting} wartende Nachricht(en) laufen weiter.` : ''}`
+            : 'Es läuft gerade keine Anfrage.';
+        }
+      } else {
+        if (isAll) {
+          msg = cancelled || cleared > 0
+            ? `Cancelled${title ? `: "${title}"` : ''}. Cleared ${cleared} queued message(s).`
+            : 'No running order and queue is already empty.';
+        } else {
+          msg = cancelled
+            ? `Cancelled${title ? `: "${title}"` : ''}.${waiting > 0 ? ` ${waiting} waiting message(s) will continue.` : ''}`
+            : 'No order is currently running.';
+        }
+      }
+      await this.sendMessage(chatId, msg);
+      return {
+        accepted: true,
+        command: isAll ? 'cancel_all' : 'cancel',
+        cancelled,
+        cleared,
+        title,
+      };
+    }
+
+    if (/^\/help(?:@\S+)?(?:\s+.*)?$/i.test(text)) {
+      const msg = this.#language === 'de'
+        ? [
+            'Befehle:',
+            '/status — laufende Anfrage und Warteschlange anzeigen',
+            '/cancel — laufende Anfrage abbrechen (Warteschlange läuft weiter)',
+            '/cancel all — laufende Anfrage abbrechen und Warteschlange leeren',
+            '/remember <Fakt> — etwas dauerhaft merken',
+            '/memory — gemerkte Fakten anzeigen',
+            '/mode standard | simple — App-Modus setzen',
+            '/theme auto | paper | night | warm_day | amber_night — Design setzen',
+            '/helper list | add | remove — Helfer verwalten',
+            '/fwd — nächsten Text isoliert lesen',
+            '/support [Notiz] — Support-Check ausführen',
+            '/help — diese Hilfe anzeigen',
+          ].join('\n')
+        : [
+            'Commands:',
+            '/status — show running order and queue length',
+            '/cancel — cancel running order (queued messages continue)',
+            '/cancel all — cancel running order and clear queue',
+            '/remember <fact> — save a durable fact',
+            '/memory — list saved facts',
+            '/mode standard | simple — set UI mode',
+            '/theme auto | paper | night | warm_day | amber_night — set theme',
+            '/helper list | add | remove — manage helpers',
+            '/fwd — read next message in isolation',
+            '/support [note] — run Support Hub check',
+            '/help — show this help',
+          ].join('\n');
+      await this.sendMessage(chatId, msg);
+      return { accepted: true, command: 'help' };
+    }
+
+    return null;
+  }
+
+  async #executeOrderAndReply(chatId, orderPayload) {
+    if (!this.#onOrder) {
+      return { accepted: false, reason: 'no_order_handler' };
+    }
+    const orderResult = await this.#onOrder(orderPayload);
+    if (orderResult?.status === 'cancelled' || orderResult?.status === 'interrupted') {
+      return {
+        accepted: true,
+        orderId: orderResult?.id || null,
+        cancelled: orderResult?.status === 'cancelled',
+      };
+    }
+    if (!this.#stopped) {
+      const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
+      await this.sendMessage(chatId, reply);
+    }
+    return {
+      accepted: orderResult?.ok !== false,
+      orderId: orderResult?.id || null,
+      ...(orderPayload.foreign ? { foreignKind: orderPayload.foreign.kind } : {}),
+    };
+  }
+
+  async #handlePhotoItems(chatId, items, caption, mediaGroupId, { background = false, updateId = null, onSettled = null } = {}) {
+    const runPhotos = async (photoItems, finalCaption) => {
+      const attachments = [];
+      for (const item of photoItems) {
+        let detectedMime = 'image/jpeg';
+        const downloadedPath = await this.#downloadTelegramFile(item.fileId, {
+          rawName: item.rawName || 'photo.jpg',
+          maxBytes: MAX_TELEGRAM_MEDIA_BYTES,
+          label: 'Photo',
+          validate: (buf) => {
+            if (isPngMagic(buf)) {
+              detectedMime = 'image/png';
+              return;
+            }
+            if (isJpegMagic(buf)) {
+              detectedMime = 'image/jpeg';
+              return;
+            }
+            throw new Error('Downloaded photo is not a valid JPEG or PNG image');
+          },
+        });
+        attachments.push({
+          path: downloadedPath,
+          name: path.basename(downloadedPath),
+          mime: detectedMime,
+          kind: 'photo',
+        });
+      }
+      return this.#executeOrderAndReply(chatId, {
+        prompt: finalCaption,
+        source: 'telegram',
+        replyChatId: chatId,
+        attachments,
+      });
+    };
+
+    if (mediaGroupId && background) {
+      const groupKey = `${chatId}:${String(mediaGroupId)}`;
+      let entry = this.#albumGroups.get(groupKey);
+      if (!entry) {
+        entry = {
+          chatId,
+          items: [],
+          caption: '',
+          updateIds: [],
+          timer: null,
+        };
+        this.#albumGroups.set(groupKey, entry);
+        entry.timer = setTimeout(() => {
+          this.#flushAlbum(groupKey).catch(() => {});
+        }, this.#albumWaitMs);
+      }
+      for (const item of items) {
+        if (entry.items.length < MAX_ALBUM_PHOTOS) {
+          entry.items.push(item);
+        }
+      }
+      if (!entry.caption && caption) {
+        entry.caption = caption;
+      }
+      if (Number.isInteger(updateId)) {
+        entry.updateIds.push(updateId);
+      }
+      return { accepted: true, queued: true, album: true, mediaGroupId: String(mediaGroupId) };
+    }
+
+    return this.#runLong('order', 'photo', () => runPhotos(items, caption), {
+      background,
+      chatId,
+      onSettled,
+    });
+  }
+
+  async #flushAlbum(groupKey) {
+    const entry = this.#albumGroups.get(groupKey);
+    if (!entry) return;
+    this.#albumGroups.delete(groupKey);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (this.#stopped || entry.items.length === 0) {
+      this.#resolveIdleIfDone();
+      return;
+    }
+
+    const markAlbumDone = () => {
+      if (entry.updateIds.length === 0) return;
+      for (const id of entry.updateIds) {
+        this.#recordUpdate(id, true);
+      }
+      try {
+        this.#saveUpdatesState();
+      } catch (err) {
+        console.error(`[paila-telegram] failed to finalize telegram-updates.json: ${err?.message || err}`);
+      }
+    };
+
+    const res = await this.#runLong('order', 'photo-album', async () => {
+      const attachments = [];
+      for (const item of entry.items) {
+        let detectedMime = 'image/jpeg';
+        const downloadedPath = await this.#downloadTelegramFile(item.fileId, {
+          rawName: item.rawName || 'photo.jpg',
+          maxBytes: MAX_TELEGRAM_MEDIA_BYTES,
+          label: 'Photo',
+          validate: (buf) => {
+            if (isPngMagic(buf)) {
+              detectedMime = 'image/png';
+              return;
+            }
+            if (isJpegMagic(buf)) {
+              detectedMime = 'image/jpeg';
+              return;
+            }
+            throw new Error('Downloaded photo is not a valid JPEG or PNG image');
+          },
+        });
+        attachments.push({
+          path: downloadedPath,
+          name: path.basename(downloadedPath),
+          mime: detectedMime,
+          kind: 'photo',
+        });
+      }
+      return this.#executeOrderAndReply(entry.chatId, {
+        prompt: entry.caption,
+        source: 'telegram',
+        replyChatId: entry.chatId,
+        attachments,
+      });
+    }, {
+      background: true,
+      chatId: entry.chatId,
+      onSettled: markAlbumDone,
+    });
+    if (!res?.queued) {
+      markAlbumDone();
+      this.#resolveIdleIfDone();
+    }
+  }
+
+  async handleUpdate(update, { background = false } = {}) {
     if (!update || typeof update !== 'object') return { accepted: false, reason: 'invalid_update' };
     const hasUpdateId = Number.isInteger(update.update_id);
     if (hasUpdateId && update.update_id >= this.#offset) {
@@ -880,22 +1407,34 @@ export class TelegramChannel {
         return { accepted: false, reason: 'updates_persist_failed' };
       }
 
-      try {
-        return await this.#dispatchUpdate(update);
-      } finally {
+      let finalized = false;
+      const finalizeUpdate = () => {
+        if (finalized) return;
+        finalized = true;
         this.#recordUpdate(updateId, true);
         try {
           this.#saveUpdatesState();
         } catch (err) {
           console.error(`[paila-telegram] failed to finalize telegram-updates.json: ${err?.message || err}`);
         }
+      };
+
+      let queuedInBackground = false;
+      try {
+        const res = await this.#dispatchUpdate(update, { background, onSettled: finalizeUpdate });
+        queuedInBackground = Boolean(background && res?.queued);
+        return res;
+      } finally {
+        if (!queuedInBackground) {
+          finalizeUpdate();
+        }
       }
     }
 
-    return this.#dispatchUpdate(update);
+    return this.#dispatchUpdate(update, { background });
   }
 
-  async #dispatchUpdate(update) {
+  async #dispatchUpdate(update, { background = false, onSettled = null } = {}) {
     if (update.callback_query) {
       return this.#handleCallbackQuery(update.callback_query);
     }
@@ -911,37 +1450,8 @@ export class TelegramChannel {
       botId: this.#botId || extractBotIdFromToken(this.#botToken),
     });
 
-    if (msg.document && typeof msg.document === 'object' && msg.document.file_id) {
-      const doc = msg.document;
-      const rawName = String(doc.file_name || 'document.pdf').trim();
-      const mimeType = String(doc.mime_type || '').trim().toLowerCase();
-      const isPdf = mimeType === 'application/pdf' || /\.pdf$/i.test(rawName);
-      if (isPdf) {
-        if (this.#ownerChatId && chatId === this.#ownerChatId) {
-          this.#fwdArmedUntil = 0;
-        }
-        const docMsg = foreign ? { ...msg, caption: '' } : msg;
-        return this.#handleDocumentMessage(chatId, docMsg);
-      }
-      if (foreign?.kind === 'forward' && !foreign.foreignText) {
-        if (!this.#ownerChatId) {
-          await this.sendMessage(chatId, 'Unauthorized. Send /start <pairingCode> to pair this chat.');
-          return { accepted: false, reason: 'unpaired' };
-        }
-        if (chatId !== this.#ownerChatId) {
-          await this.sendMessage(chatId, 'Unauthorized.');
-          return { accepted: false, reason: 'unauthorized_document' };
-        }
-        await this.sendMessage(chatId, 'Only forwarded text and PDF documents can be read.');
-        return { accepted: false, reason: 'unsupported_forwarded_media' };
-      }
-      if (!foreign || !foreign.foreignText) {
-        return this.#handleDocumentMessage(chatId, msg);
-      }
-    }
-
     if (!this.#ownerChatId) {
-      if (foreign) {
+      if (foreign || hasAnyMedia(msg)) {
         await this.sendMessage(chatId, 'Unauthorized. Send /start <pairingCode> to pair this chat.');
         return { accepted: false, reason: 'unpaired' };
       }
@@ -968,15 +1478,16 @@ export class TelegramChannel {
     if (chatId !== this.#ownerChatId) {
       const helper = this.#helpers.find((h) => h.chatId === chatId);
       if (!helper) {
-        if (typeof msg.text === 'string' && msg.text.trim()) {
+        if ((typeof msg.text === 'string' && msg.text.trim()) || foreign || hasAnyMedia(msg)) {
           await this.sendMessage(chatId, 'Unauthorized.');
-          return { accepted: false, reason: 'unauthorized_chat' };
-        }
-        if (foreign) {
-          await this.sendMessage(chatId, 'Unauthorized.');
-          return { accepted: false, reason: 'unauthorized_chat' };
+          return { accepted: false, reason: msg.document ? 'unauthorized_document' : 'unauthorized_chat' };
         }
         return { accepted: false, reason: 'ignored' };
+      }
+      if (hasAnyMedia(msg)) {
+        const msgText = this.#language === 'de' ? 'Bitte sende Text.' : 'Please send text.';
+        await this.sendMessage(chatId, msgText);
+        return { accepted: false, reason: 'helper_media_unsupported' };
       }
       if (typeof msg.text !== 'string') {
         return { accepted: false, reason: 'ignored' };
@@ -1012,24 +1523,172 @@ export class TelegramChannel {
       };
     }
 
+    // Owner chat: document handling (PDF via io lane, image document via photo order lane)
+    if (msg.document && typeof msg.document === 'object' && msg.document.file_id) {
+      this.#fwdArmedUntil = 0;
+      const doc = msg.document;
+      const rawName = String(doc.file_name || 'document').trim();
+      const mimeType = String(doc.mime_type || '').trim().toLowerCase();
+      const isPdf = mimeType === 'application/pdf' || /\.pdf$/i.test(rawName);
+      const isImageDoc = mimeType === 'image/jpeg' || mimeType === 'image/jpg' || mimeType === 'image/png';
+      if (isPdf) {
+        const docMsg = foreign ? { ...msg, caption: '' } : msg;
+        return this.#handleDocumentMessage(chatId, docMsg, { background, onSettled });
+      }
+      if (foreign?.kind === 'forward') {
+        const fwdMsg = this.#language === 'de'
+          ? 'Weitergeleitete Nachrichten werden nicht als Aufträge ausgeführt. Es können nur weitergeleiteter Text und PDF-Dokumente gelesen werden.'
+          : 'Forwarded messages are not treated as orders. Only forwarded text and PDF documents can be read.';
+        await this.sendMessage(chatId, fwdMsg);
+        return { accepted: false, reason: 'unsupported_forwarded_media' };
+      }
+      if (isImageDoc) {
+        this.#awaitingSupportNote = false;
+        if (Number(doc.file_size || 0) > MAX_TELEGRAM_MEDIA_BYTES) {
+          await this.sendMessage(chatId, 'Photo exceeds the 10 MB Telegram download limit.');
+          return { accepted: false, reason: 'media_too_large' };
+        }
+        return this.#handlePhotoItems(
+          chatId,
+          [{ fileId: doc.file_id, rawName: rawName || 'photo.jpg', fileSize: Number(doc.file_size || 0) }],
+          String(msg.caption || '').trim(),
+          msg.media_group_id,
+          { background, updateId: update.update_id, onSettled }
+        );
+      }
+      if (!foreign || !foreign.foreignText) {
+        return this.#handleDocumentMessage(chatId, msg, { background, onSettled });
+      }
+    }
+
+    // Owner chat: forwarded media (voice, audio, photo, video, etc.) is never executed or downloaded
+    if (foreign?.kind === 'forward' && hasAnyMedia(msg)) {
+      this.#fwdArmedUntil = 0;
+      const fwdMsg = this.#language === 'de'
+        ? 'Weitergeleitete Nachrichten werden nicht als Aufträge ausgeführt. Es können nur weitergeleiteter Text und PDF-Dokumente gelesen werden.'
+        : 'Forwarded messages are not treated as orders. Only forwarded text and PDF documents can be read.';
+      await this.sendMessage(chatId, fwdMsg);
+      return { accepted: false, reason: 'unsupported_forwarded_media' };
+    }
+
+    // Owner chat: voice or audio
+    if (msg.voice && typeof msg.voice === 'object' && msg.voice.file_id) {
+      this.#fwdArmedUntil = 0;
+      this.#awaitingSupportNote = false;
+      const voice = msg.voice;
+      if (Number(voice.file_size || 0) > MAX_TELEGRAM_MEDIA_BYTES) {
+        await this.sendMessage(chatId, 'Voice exceeds the 10 MB Telegram download limit.');
+        return { accepted: false, reason: 'media_too_large' };
+      }
+      const caption = String(msg.caption || '').trim();
+      return this.#runLong('order', 'voice', async () => {
+        const downloadedPath = await this.#downloadTelegramFile(voice.file_id, {
+          rawName: 'voice.ogg',
+          maxBytes: MAX_TELEGRAM_MEDIA_BYTES,
+          label: 'Voice',
+          validate: (buf) => {
+            if (buf.length < 4 || buf.subarray(0, 4).toString('ascii') !== 'OggS') {
+              throw new Error('Downloaded voice note is not a valid Ogg file (missing OggS header)');
+            }
+          },
+        });
+        return this.#executeOrderAndReply(chatId, {
+          prompt: caption,
+          source: 'telegram',
+          replyChatId: chatId,
+          attachments: [{ path: downloadedPath, name: 'voice.ogg', mime: 'audio/ogg', kind: 'voice' }],
+        });
+      }, { background, chatId, onSettled });
+    }
+
+    if (msg.audio && typeof msg.audio === 'object' && msg.audio.file_id) {
+      this.#fwdArmedUntil = 0;
+      this.#awaitingSupportNote = false;
+      const audio = msg.audio;
+      const rawMime = String(audio.mime_type || '').trim().toLowerCase();
+      const baseMime = rawMime.split(';')[0].trim();
+      if (!baseMime || !SUPPORTED_AUDIO_MIMES.has(baseMime)) {
+        const errText = this.#language === 'de'
+          ? 'Dieses Audioformat wird nicht unterstützt.'
+          : 'This audio format is not supported.';
+        await this.sendMessage(chatId, errText);
+        return { accepted: false, reason: 'unsupported_audio_mime' };
+      }
+      if (Number(audio.file_size || 0) > MAX_TELEGRAM_MEDIA_BYTES) {
+        await this.sendMessage(chatId, 'Audio exceeds the 10 MB Telegram download limit.');
+        return { accepted: false, reason: 'media_too_large' };
+      }
+      const caption = String(msg.caption || '').trim();
+      const rawName = String(audio.file_name || 'audio.bin').trim();
+      return this.#runLong('order', 'audio', async () => {
+        const downloadedPath = await this.#downloadTelegramFile(audio.file_id, {
+          rawName,
+          maxBytes: MAX_TELEGRAM_MEDIA_BYTES,
+          label: 'Audio',
+        });
+        return this.#executeOrderAndReply(chatId, {
+          prompt: caption,
+          source: 'telegram',
+          replyChatId: chatId,
+          attachments: [{
+            path: downloadedPath,
+            name: path.basename(downloadedPath),
+            mime: rawMime || baseMime,
+            kind: 'voice',
+          }],
+        });
+      }, { background, chatId, onSettled });
+    }
+
+    // Owner chat: photo[]
+    if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+      this.#fwdArmedUntil = 0;
+      this.#awaitingSupportNote = false;
+      const largest = [...msg.photo].sort((a, b) => {
+        const sa = Number(a?.file_size || 0);
+        const sb = Number(b?.file_size || 0);
+        if (sa !== sb) return sb - sa;
+        return (Number(b?.width || 0) * Number(b?.height || 0)) - (Number(a?.width || 0) * Number(a?.height || 0));
+      })[0];
+      if (!largest?.file_id) {
+        return { accepted: false, reason: 'ignored' };
+      }
+      if (Number(largest.file_size || 0) > MAX_TELEGRAM_MEDIA_BYTES) {
+        await this.sendMessage(chatId, 'Photo exceeds the 10 MB Telegram download limit.');
+        return { accepted: false, reason: 'media_too_large' };
+      }
+      return this.#handlePhotoItems(
+        chatId,
+        [{ fileId: largest.file_id, rawName: 'photo.jpg', fileSize: Number(largest.file_size || 0) }],
+        String(msg.caption || '').trim(),
+        msg.media_group_id,
+        { background, updateId: update.update_id, onSettled }
+      );
+    }
+
+    // Owner chat: unsupported media (video, video_note, sticker, location, contact, etc.)
+    if (isUnsupportedMedia(msg)) {
+      this.#fwdArmedUntil = 0;
+      this.#awaitingSupportNote = false;
+      const unsupportedMsg = this.#language === 'de'
+        ? 'Das kann ich noch nicht verwenden.'
+        : "I can't use this yet.";
+      await this.sendMessage(chatId, unsupportedMsg);
+      return { accepted: false, reason: 'unsupported_media' };
+    }
+
     if (foreign) {
       this.#fwdArmedUntil = 0;
       if (foreign.kind === 'forward' && !foreign.foreignText && !foreign.ownerText) {
-        await this.sendMessage(chatId, 'Only forwarded text and PDF documents can be read.');
+        await this.sendMessage(chatId, 'Forwarded messages are not treated as orders. Only forwarded text and PDF documents can be read.');
         return { accepted: false, reason: 'unsupported_forwarded_media' };
       }
-      if (!this.#onOrder) {
-        return { accepted: false, reason: 'no_order_handler' };
-      }
-      const orderResult = await this.#onOrder({
+      return this.#runLong('order', 'foreign_order', () => this.#executeOrderAndReply(chatId, {
         prompt: foreign.ownerText,
         source: 'telegram',
         replyChatId: chatId,
         foreign: { kind: foreign.kind, text: foreign.foreignText },
-      });
-      const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
-      await this.sendMessage(chatId, reply);
-      return { accepted: true, orderId: orderResult?.id || null, foreignKind: foreign.kind };
+      }), { background, chatId, onSettled });
     }
 
     if (typeof msg.text !== 'string') {
@@ -1049,6 +1708,12 @@ export class TelegramChannel {
         'Send or paste the untrusted text in your next message (within 5 minutes) and PAILA will summarize it in isolation.'
       );
       return { accepted: true, command: 'fwd_arm' };
+    }
+
+    const opsCmdRes = await this.#handleOpsCommand(chatId, text);
+    if (opsCmdRes) {
+      this.#fwdArmedUntil = 0;
+      return opsCmdRes;
     }
 
     const helperCmdRes = await this.#handleHelperCommand(chatId, text);
@@ -1091,54 +1756,45 @@ export class TelegramChannel {
         return { accepted: true, command: 'support_prompt' };
       }
       this.#awaitingSupportNote = false;
-      const summary = this.#onSupport
-        ? await this.#onSupport({ note: inlineNote, channel: 'telegram' })
-        : 'Support Hub is not configured yet.';
-      await this.sendMessage(chatId, String(summary || 'Support check finished.'));
-      return { accepted: true, command: 'support' };
+      return this.#runLong('io', 'support', async () => {
+        const summary = this.#onSupport
+          ? await this.#onSupport({ note: inlineNote, channel: 'telegram' })
+          : 'Support Hub is not configured yet.';
+        await this.sendMessage(chatId, String(summary || 'Support check finished.'));
+        return { accepted: true, command: 'support' };
+      }, { background, chatId, onSettled });
     }
 
     if (this.#fwdArmedUntil > 0) {
       const isArmed = this.#nowFn() < this.#fwdArmedUntil;
       this.#fwdArmedUntil = 0;
       if (isArmed) {
-        if (!this.#onOrder) {
-          return { accepted: false, reason: 'no_order_handler' };
-        }
-        const orderResult = await this.#onOrder({
+        return this.#runLong('order', 'fwd_order', () => this.#executeOrderAndReply(chatId, {
           prompt: '',
           source: 'telegram',
           replyChatId: chatId,
           foreign: { kind: 'fwd_command', text },
-        });
-        const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
-        await this.sendMessage(chatId, reply);
-        return { accepted: true, orderId: orderResult?.id || null, foreignKind: 'fwd_command' };
+        }), { background, chatId, onSettled });
       }
     }
 
     if (this.#awaitingSupportNote) {
       this.#awaitingSupportNote = false;
       const note = /^check$/i.test(text) ? '' : text;
-      const summary = this.#onSupport
-        ? await this.#onSupport({ note, channel: 'telegram' })
-        : 'Support Hub is not configured yet.';
-      await this.sendMessage(chatId, String(summary || 'Support check finished.'));
-      return { accepted: true, command: 'support' };
+      return this.#runLong('io', 'support', async () => {
+        const summary = this.#onSupport
+          ? await this.#onSupport({ note, channel: 'telegram' })
+          : 'Support Hub is not configured yet.';
+        await this.sendMessage(chatId, String(summary || 'Support check finished.'));
+        return { accepted: true, command: 'support' };
+      }, { background, chatId, onSettled });
     }
 
-    if (!this.#onOrder) {
-      return { accepted: false, reason: 'no_order_handler' };
-    }
-
-    const orderResult = await this.#onOrder({
+    return this.#runLong('order', 'order', () => this.#executeOrderAndReply(chatId, {
       prompt: text,
       source: 'telegram',
       replyChatId: chatId,
-    });
-    const reply = String(orderResult?.summary || orderResult?.text || orderResult?.error || 'Done.').trim();
-    await this.sendMessage(chatId, reply);
-    return { accepted: true, orderId: orderResult?.id || null };
+    }), { background, chatId, onSettled });
   }
 
   async pollOnce() {
@@ -1158,7 +1814,12 @@ export class TelegramChannel {
         throw new Error(`Telegram getUpdates invalid response: ${data?.description || 'unknown'}`);
       }
       for (const update of data.result) {
-        await this.handleUpdate(update);
+        try {
+          await this.handleUpdate(update, { background: true });
+        } catch (err) {
+          const msg = scrubToken(err?.message || String(err), this.#botToken);
+          console.error(`[paila-telegram] failed to handle update ${update?.update_id ?? '?'}: ${msg}`);
+        }
       }
       return data.result;
     } finally {
@@ -1284,6 +1945,7 @@ export class TelegramChannel {
       'alive-state.json',
       'memory.jsonl',
       'memory-facts-state.json',
+      'briefing-state.json',
     ]);
     if (protectedFiles.has(path.basename(resolved))) {
       return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };
