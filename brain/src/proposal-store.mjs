@@ -186,6 +186,39 @@ export class ProposalStore {
     return { ok: true, proposal: structuredClone(p) };
   }
 
+  recoverInterrupted({ beforeMs = Date.now() } = {}) {
+    this.load();
+    const recovered = [];
+    const now = Date.now();
+    for (const p of this.#proposals) {
+      if (p.status !== 'running') continue;
+      if (Number.isFinite(beforeMs) && !(p.updatedAt < beforeMs)) continue;
+      p.status = 'error';
+      p.error = 'interrupted';
+      p.updatedAt = now;
+      recovered.push(structuredClone(p));
+    }
+    if (recovered.length > 0) {
+      this.#save();
+    }
+    return recovered;
+  }
+
+  claimRetry(orderId) {
+    this.load();
+    const target = String(orderId || '').trim();
+    if (!target) return null;
+    const p = this.#proposals.find(
+      (item) => item.orderId === target && item.status === 'error' && item.error === 'interrupted'
+    );
+    if (!p) return null;
+    p.status = 'running';
+    p.error = '';
+    p.updatedAt = Date.now();
+    this.#save();
+    return structuredClone(p);
+  }
+
   updateProposal(id, patch = {}) {
     this.load();
     const p = this.#proposals.find((item) => item.id === String(id || '').trim());

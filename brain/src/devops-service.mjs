@@ -63,6 +63,7 @@ export class PailaDevOpsService {
   #orderStore;
   #googleAccount;
   #telegramChannel;
+  #backupService;
   #agyRunner;
   #upgradeManager;
   #intervalMs;
@@ -97,6 +98,7 @@ export class PailaDevOpsService {
     orderStore = null,
     googleAccount = null,
     telegramChannel = null,
+    backupService = null,
     agyRunner = null,
     upgradeManager = null,
     updateChannel = 'main',
@@ -154,6 +156,7 @@ export class PailaDevOpsService {
     this.#orderStore = orderStore;
     this.#googleAccount = googleAccount;
     this.#telegramChannel = telegramChannel;
+    this.#backupService = backupService;
     this.#agyRunner = agyRunner;
     this.#intervalMs = Math.max(60_000, Number(intervalMs) || DEFAULT_INTERVAL_MS);
     this.#autoUpdate = Boolean(autoUpdate);
@@ -314,6 +317,18 @@ export class PailaDevOpsService {
       if (google && !google.connected) recommendations.push('Connect PAILA Google account in Settings');
       if (telegram && !telegram.paired) recommendations.push('Pair Telegram bot in Settings');
 
+      const backupStatus = this.#backupService ? this.#backupService.getStatus() : null;
+      if (backupStatus) {
+        if (backupStatus.configError) {
+          recommendations.push(`Backup configuration error: ${backupStatus.configError}`);
+        } else if (backupStatus.enabled) {
+          const maxAgeMs = 2 * (backupStatus.intervalMs || 7 * 86_400_000);
+          if (!backupStatus.lastSuccessAtMs || (this.#nowFn() - backupStatus.lastSuccessAtMs) > maxAgeMs) {
+            recommendations.push('Encrypted backup is overdue — verify backup status and Telegram pairing');
+          }
+        }
+      }
+
       // 5b. Local security check; file permissions are repaired, the rest is reported
       const security = await runDeviceSecurityCheck({
         pailaHome: this.#pailaHome,
@@ -410,6 +425,7 @@ export class PailaDevOpsService {
         agy: agyStatus,
         googleConnected: Boolean(google?.connected),
         telegramPaired: Boolean(telegram?.paired),
+        backup: backupStatus,
         software,
         stability,
         adb,

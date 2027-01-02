@@ -3437,6 +3437,7 @@ class MainActivity : Activity() {
         "Looked up the calendar" -> tr("Im Kalender nachgeschaut", "Looked up the calendar")
         "Looked up the mails" -> tr("In den E-Mails nachgeschaut", "Looked up the mails")
         "Reading paper (isolated)" -> tr("Lese die Zeitung…", "Reading the paper…")
+        "Interrupted by restart" -> tr("Durch Neustart unterbrochen", "Interrupted by restart")
         else -> raw
     }
 
@@ -3614,7 +3615,7 @@ class MainActivity : Activity() {
                                 }
                                 isEnabled = false
                                 alpha = 0.4f
-                                orderApiClient.replyOrderAsync(order.id, lastUserMsg) { updated ->
+                                val onRetryDone: (PailaOrder?) -> Unit = { updated ->
                                     if (!isFinishing && !isDestroyed) {
                                         isEnabled = true
                                         alpha = 1f
@@ -3627,6 +3628,11 @@ class MainActivity : Activity() {
                                         }
                                         refreshCurrentScreen()
                                     }
+                                }
+                                if (order.status.trim().lowercase() == "interrupted") {
+                                    orderApiClient.retryOrderAsync(order.id, onRetryDone)
+                                } else {
+                                    orderApiClient.replyOrderAsync(order.id, lastUserMsg, callback = onRetryDone)
                                 }
                             }
                         }
@@ -4938,7 +4944,7 @@ class MainActivity : Activity() {
         for (order in orders) {
             if (!liveHandoffCalls.containsKey(order.id)) continue
             val status = order.status.trim().lowercase()
-            if (status !in setOf("done", "error", "cancelled")) {
+            if (status !in setOf("done", "error", "cancelled", "interrupted")) {
                 val step = order.steps.lastOrNull()?.label?.let { localizeStepLabel(it) }?.trim().orEmpty()
                 val tracked = liveHandoffEntries[order.id]
                 if (step.isNotEmpty() && tracked != null) {
@@ -5350,6 +5356,7 @@ class MainActivity : Activity() {
         "done", "completed", "ok", "success" -> tr("Erledigt ✓", "Done ✓") to palette.live
         "running", "in_progress", "processing", "pending", "queued" -> tr("Läuft ⏳", "Working ⏳") to palette.accent
         "waiting_approval", "awaiting_approval", "waiting", "needs_input" -> tr("Wartet ⏳", "Waiting ⏳") to palette.amber
+        "interrupted" -> tr("Unterbrochen", "Interrupted") to palette.amber
         "error", "failed", "denied", "cancelled" -> tr("Fehler !", "Error !") to coralColor()
         else -> status.ifBlank { tr("Offen", "Open") } to palette.textMuted
     }

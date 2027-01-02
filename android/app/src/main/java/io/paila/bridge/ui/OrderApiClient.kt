@@ -244,6 +244,14 @@ class OrderApiClient(
         return parseOrderResponse(res.body)
     }
 
+    fun retryOrder(id: String): PailaOrder? {
+        if (id.isBlank()) return null
+        val encoded = encodePathSegment(id)
+        val res = request("POST", "/orders/$encoded/retry", JSONObject()) ?: return null
+        if (res.code !in 200..299) return null
+        return parseOrderResponse(res.body)
+    }
+
     fun saveLiveTranscript(messages: List<Pair<String, String>>): PailaOrder? {
         if (messages.isEmpty()) return null
         val arr = JSONArray()
@@ -537,6 +545,10 @@ class OrderApiClient(
 
     fun cancelOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {
         runAsync({ cancelOrder(id) }, callback)
+    }
+
+    fun retryOrderAsync(id: String, callback: (PailaOrder?) -> Unit) {
+        runAsync({ retryOrder(id) }, callback)
     }
 
     fun saveLiveTranscriptAsync(messages: List<Pair<String, String>>, callback: (PailaOrder?) -> Unit = {}) {

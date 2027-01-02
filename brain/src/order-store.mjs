@@ -3,7 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const VALID_SOURCES = new Set(['app', 'voice', 'telegram', 'email', 'proposal']);
-const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error', 'cancelled']);
+const VALID_STATUSES = new Set(['running', 'done', 'waiting_approval', 'error', 'cancelled', 'interrupted']);
+
+const DEFAULT_INTERRUPTION_NOTE =
+  'PAILA restarted before this was finished. Part of it may already be done. Nothing was repeated automatically.';
 
 const SYNTHETIC_VOICE_PROMPTS = [
   'Bitte höre dir diese Sprachnachricht an und führe meine Anfrage direkt aus.',
@@ -332,6 +335,86 @@ export class OrderStore {
     return structuredClone(order);
   }
 
+  markInterrupted(id, { reason = 'crash', note = '', now = Date.now() } = {}) {
+    this.load();
+    const order = this.#orders.find((o) => o.id === String(id || '').trim());
+    if (!order || order.status !== 'running') return null;
+    this.#applyInterrupted(order, { reason, note, now });
+    this.#save();
+    return structuredClone(order);
+  }
+
+  recoverInterrupted({ beforeMs = Date.now(), note = '', excludeIds = [] } = {}) {
+    this.load();
+    const exclude = new Set(
+      (Array.isArray(excludeIds) ? excludeIds : []).map((v) => String(v || '').trim()).filter(Boolean)
+    );
+    const recovered = [];
+    const now = Date.now();
+    for (const order of this.#orders) {
+      if (order.status !== 'running') continue;
+      if (exclude.has(order.id)) continue;
+      if (Number.isFinite(beforeMs) && !(order.updatedAt < beforeMs)) continue;
+      this.#applyInterrupted(order, { reason: 'crash', note, now });
+      recovered.push(structuredClone(order));
+    }
+    if (recovered.length > 0) {
+      this.#save();
+    }
+    return recovered;
+  }
+
+  beginRetry(id) {
+    this.load();
+    const order = this.#orders.find((o) => o.id === String(id || '').trim());
+    if (!order || order.status !== 'interrupted') return null;
+    let lastUserIdx = -1;
+    for (let i = order.messages.length - 1; i >= 0; i--) {
+      if (order.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    order.messages = lastUserIdx >= 0 ? order.messages.slice(0, lastUserIdx + 1) : [];
+    order.summary = '';
+    delete order.interruption;
+    order.status = 'running';
+    order.updatedAt = Date.now();
+    this.#save();
+    return structuredClone(order);
+  }
+
+  markInterruptionNotified(id) {
+    this.load();
+    const order = this.#orders.find((o) => o.id === String(id || '').trim());
+    if (!order || order.status !== 'interrupted' || !order.interruption) return null;
+    if (order.interruption.notified === true) return structuredClone(order);
+    order.interruption = { ...order.interruption, notified: true };
+    order.updatedAt = Date.now();
+    this.#save();
+    return structuredClone(order);
+  }
+
+  #applyInterrupted(order, { reason = 'crash', note = '', now = Date.now() } = {}) {
+    const cleanReason = reason === 'shutdown' ? 'shutdown' : 'crash';
+    const cleanNote = String(note || '').trim() || DEFAULT_INTERRUPTION_NOTE;
+    const at = Number.isFinite(now) ? now : Date.now();
+    let lastUserIdx = -1;
+    for (let i = order.messages.length - 1; i >= 0; i--) {
+      if (order.messages[i]?.role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    order.messages = lastUserIdx >= 0 ? order.messages.slice(0, lastUserIdx + 1) : [];
+    order.steps.push({ ts: at, label: 'Interrupted by restart', ok: false });
+    order.messages.push({ role: 'assistant', text: cleanNote, ts: at });
+    order.summary = cleanNote;
+    order.status = 'interrupted';
+    order.interruption = { at, reason: cleanReason, notified: false };
+    order.updatedAt = at;
+  }
+
   hasRunningOrder() {
     this.load();
     return this.#orders.some((o) => o.status === 'running' || o.status === 'pending');
@@ -520,6 +603,15 @@ export class OrderStore {
       : [];
     const quarantined = raw.quarantined === true;
     const untrusted = raw.untrusted === true || quarantined || messages.some((m) => m.untrusted === true);
+    const rawInt = raw.interruption;
+    const validInterruption = Boolean(
+      rawInt
+      && typeof rawInt === 'object'
+      && !Array.isArray(rawInt)
+      && Number.isFinite(rawInt.at)
+      && (rawInt.reason === 'crash' || rawInt.reason === 'shutdown')
+      && typeof rawInt.notified === 'boolean'
+    );
     return {
       id: String(raw.id),
       source: VALID_SOURCES.has(raw.source) ? raw.source : 'app',
@@ -539,6 +631,9 @@ export class OrderStore {
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
       tainted: raw.tainted === true,
       taintReasons: normalizeTaintReasons(raw.taintReasons),
+      ...(validInterruption
+        ? { interruption: { at: rawInt.at, reason: rawInt.reason, notified: rawInt.notified } }
+        : {}),
       ...(quarantined ? { quarantined: true } : {}),
       ...(untrusted ? { untrusted: true } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,

@@ -77,3 +77,6 @@ PAILA's Brain (`PAILA_RUNNER=auto`) supports two backends seamlessly:
   ```
 - Optional game **Bergretter** (`io.paila.bergretter`, offline, no permissions): install `bergretter-debug.apk` from the `latest` release (`adb -s <TOLINO> install -r bergretter-debug.apk`). Start it with five quick taps on the date on the start page. Without the app nothing happens. See `docs/BERGRETTER.md`.
 - Let the light buttons change the system brightness: `adb -s <TOLINO> shell appops set io.paila.tolino WRITE_SETTINGS allow`.
+
+## 8. Encrypted Off-Device Backup & Restore
+- See [`docs/BACKUP_RESTORE.md`](BACKUP_RESTORE.md) for setting up `PAILA_BACKUP_PUBLIC_KEY`, running manual backups, verifying backups yearly with your offline recovery key, and restoring onto a new phone.

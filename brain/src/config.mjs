@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { validatePublicKey } from './backup-format.mjs';
 
 export const DEFAULT_CONFIG = Object.freeze({
   bridgeUrl: 'http://127.0.0.1:8765',
@@ -93,6 +94,11 @@ export const DEFAULT_CONFIG = Object.freeze({
     editionTime: '06:15',
     timezone: 'Europe/Zurich',
     audio: 'off',
+    configError: '',
+  }),
+  backup: Object.freeze({
+    publicKey: '',
+    intervalMs: 7 * 86_400_000,
     configError: '',
   }),
 });
@@ -299,6 +305,50 @@ function parseTolinoConfig({ env, fileCfg, bridgeToken, companionPort }) {
     editionTime: editionTimeStr,
     timezone: timezoneStr,
     audio,
+    configError: '',
+  };
+}
+
+function parseBackupConfig({ env, fileCfg }) {
+  const rawPub = env.PAILA_BACKUP_PUBLIC_KEY ?? fileCfg.backup?.publicKey ?? '';
+  const publicKey = String(rawPub ?? '').trim();
+  const rawDays = env.PAILA_BACKUP_INTERVAL_DAYS ?? fileCfg.backup?.intervalDays;
+  const defaultIntervalMs = 7 * 86_400_000;
+
+  let intervalMs = defaultIntervalMs;
+  if (rawDays !== undefined && rawDays !== null && String(rawDays).trim() !== '') {
+    const days = Number(rawDays);
+    if (!Number.isFinite(days) || !Number.isInteger(days) || days < 1 || days > 30) {
+      return {
+        publicKey: '',
+        intervalMs: defaultIntervalMs,
+        configError: 'PAILA_BACKUP_INTERVAL_DAYS must be an integer between 1 and 30',
+      };
+    }
+    intervalMs = days * 86_400_000;
+  }
+
+  if (!publicKey) {
+    return {
+      publicKey: '',
+      intervalMs,
+      configError: '',
+    };
+  }
+
+  try {
+    validatePublicKey(publicKey);
+  } catch (err) {
+    return {
+      publicKey: '',
+      intervalMs,
+      configError: err?.message || 'Invalid PAILA_BACKUP_PUBLIC_KEY',
+    };
+  }
+
+  return {
+    publicKey,
+    intervalMs,
     configError: '',
   };
 }
@@ -554,6 +604,8 @@ export function loadConfig({ env = process.env, configPath = env.PAILA_CONFIG_PA
     bridgeToken: cfg.bridgeToken,
     companionPort: cfg.companionApi.port,
   });
+
+  cfg.backup = parseBackupConfig({ env, fileCfg });
 
   return cfg;
 }

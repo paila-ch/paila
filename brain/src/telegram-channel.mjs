@@ -146,6 +146,8 @@ async function readResponseBytesWithLimit(res, maxBytes) {
  */
 export class TelegramChannel {
   #filePath = '';
+  #updatesFilePath = '';
+  #updatesState = { v: 1, botId: '', ignoreBeforeMs: 0, updates: [] };
   #botToken = '';
   #botUsername = '';
   #botId = '';
@@ -153,6 +155,7 @@ export class TelegramChannel {
   #helpers = [];
   #pairingCode = '';
   #onOrder;
+  #onOrderRetry;
   #onDocument;
   #onSupport;
   #onHelperProposal;
@@ -175,6 +178,7 @@ export class TelegramChannel {
     helpers = [],
     stateDir = '',
     onOrder = null,
+    onOrderRetry = null,
     onDocument = null,
     onSupport = null,
     onHelperProposal = null,
@@ -185,7 +189,9 @@ export class TelegramChannel {
   } = {}) {
     if (!stateDir) throw new TypeError('stateDir is required');
     this.#filePath = path.join(stateDir, 'telegram.json');
+    this.#updatesFilePath = path.join(stateDir, 'telegram-updates.json');
     this.#onOrder = onOrder;
+    this.#onOrderRetry = onOrderRetry;
     this.#onDocument = onDocument;
     this.#onSupport = onSupport;
     this.#onHelperProposal = onHelperProposal;
@@ -224,6 +230,7 @@ export class TelegramChannel {
     if (dirty || !fs.existsSync(this.#filePath)) {
       this.#save();
     }
+    this.#loadUpdatesState();
   }
 
   getStatus() {
@@ -243,6 +250,7 @@ export class TelegramChannel {
   }
 
   configure({ botToken, ownerChatId, botUsername, helpers } = {}) {
+    const prevBotId = this.#botId || extractBotIdFromToken(this.#botToken);
     if (botToken !== undefined) {
       const nextToken = String(botToken || '').trim();
       if (nextToken !== this.#botToken && botUsername === undefined) {
@@ -252,6 +260,13 @@ export class TelegramChannel {
       this.#botToken = nextToken;
       if (!this.#botId && this.#botToken) {
         this.#botId = extractBotIdFromToken(this.#botToken);
+      }
+    }
+    const nextBotId = this.#botId || extractBotIdFromToken(this.#botToken);
+    if (nextBotId && prevBotId && nextBotId !== prevBotId) {
+      this.#updatesState = { v: 1, botId: nextBotId, ignoreBeforeMs: 0, updates: [] };
+      if (fs.existsSync(this.#updatesFilePath)) {
+        try { this.#saveUpdatesState(); } catch { /* best effort */ }
       }
     }
     if (botUsername !== undefined) {
@@ -523,6 +538,30 @@ export class TelegramChannel {
       await this.answerCallbackQuery(cb.id, 'Unauthorized.');
       return { accepted: false, reason: 'unauthorized_callback' };
     }
+    const retryMatch = data.match(/^ord:retry:(ord_[a-f0-9]+)$/i);
+    if (retryMatch) {
+      const orderId = retryMatch[1].toLowerCase();
+      if (!this.#onOrderRetry) {
+        await this.answerCallbackQuery(cb.id, 'Retry is not enabled.');
+        return { accepted: false, reason: 'no_retry_handler', orderId };
+      }
+      let result;
+      try {
+        result = await Promise.resolve(this.#onOrderRetry({ orderId }));
+      } catch (err) {
+        result = { ok: false, error: err?.message || 'Retry failed' };
+      }
+      if (result?.ok) {
+        if (cb.message?.message_id) {
+          await this.clearReplyMarkup(chatId, cb.message.message_id);
+        }
+        await this.answerCallbackQuery(cb.id, 'Retrying…');
+        return { accepted: true, command: 'order_retry', orderId };
+      }
+      const errMsg = result?.error || 'Could not retry order.';
+      await this.answerCallbackQuery(cb.id, errMsg);
+      return { accepted: false, reason: 'order_retry_failed', orderId, error: errMsg };
+    }
     const match = data.match(/^prop:(yes|no):(prop_[a-f0-9]+)$/i);
     if (!match) {
       await this.answerCallbackQuery(cb.id);
@@ -665,10 +704,78 @@ export class TelegramChannel {
 
   async handleUpdate(update) {
     if (!update || typeof update !== 'object') return { accepted: false, reason: 'invalid_update' };
-    if (Number.isInteger(update.update_id) && update.update_id >= this.#offset) {
+    const hasUpdateId = Number.isInteger(update.update_id);
+    if (hasUpdateId && update.update_id >= this.#offset) {
       this.#offset = update.update_id + 1;
     }
 
+    if (hasUpdateId) {
+      const updateId = update.update_id;
+      const existing = this.#updatesState.updates.find((u) => u.id === updateId);
+      if (existing) {
+        if (existing.done) {
+          return { accepted: false, reason: 'duplicate_update' };
+        }
+        existing.done = true;
+        try {
+          this.#saveUpdatesState();
+        } catch (err) {
+          console.error(`[paila-telegram] failed to persist telegram-updates.json: ${err?.message || err}`);
+          return { accepted: false, reason: 'updates_persist_failed' };
+        }
+        if (this.#ownerChatId) {
+          await this.sendMessage(
+            this.#ownerChatId,
+            'That Telegram message was not finished before the restart and was not repeated automatically. You can retry it in the PAILA app or send it again.'
+          ).catch(() => {});
+        }
+        return { accepted: false, reason: 'interrupted_update' };
+      }
+
+      const msgDateSec = Number(update.message?.date);
+      if (this.#updatesState.ignoreBeforeMs > 0 && Number.isFinite(msgDateSec) && msgDateSec * 1000 < this.#updatesState.ignoreBeforeMs) {
+        this.#recordUpdate(updateId, true);
+        try {
+          this.#saveUpdatesState();
+        } catch (err) {
+          console.error(`[paila-telegram] failed to persist telegram-updates.json: ${err?.message || err}`);
+          return { accepted: false, reason: 'updates_persist_failed' };
+        }
+        if (this.#ownerChatId) {
+          await this.sendMessage(
+            this.#ownerChatId,
+            'That Telegram message was not finished before the restart and was not repeated automatically. You can retry it in the PAILA app or send it again.'
+          ).catch(() => {});
+        }
+        return { accepted: false, reason: 'before_ignore_ms' };
+      }
+
+      this.#recordUpdate(updateId, false);
+      try {
+        this.#saveUpdatesState();
+      } catch (err) {
+        // Remove the uncommitted entry from memory so we do not diverge from disk.
+        this.#updatesState.updates = this.#updatesState.updates.filter((u) => u.id !== updateId);
+        console.error(`[paila-telegram] failed to persist telegram-updates.json: ${err?.message || err}`);
+        return { accepted: false, reason: 'updates_persist_failed' };
+      }
+
+      try {
+        return await this.#dispatchUpdate(update);
+      } finally {
+        this.#recordUpdate(updateId, true);
+        try {
+          this.#saveUpdatesState();
+        } catch (err) {
+          console.error(`[paila-telegram] failed to finalize telegram-updates.json: ${err?.message || err}`);
+        }
+      }
+    }
+
+    return this.#dispatchUpdate(update);
+  }
+
+  async #dispatchUpdate(update) {
     if (update.callback_query) {
       return this.#handleCallbackQuery(update.callback_query);
     }
@@ -1046,6 +1153,9 @@ export class TelegramChannel {
       'tolino-handoff.json',
       'tolino-usage.json',
       'app-usage.json',
+      'telegram-updates.json',
+      'backup-state.json',
+      'alive-state.json',
     ]);
     if (protectedFiles.has(path.basename(resolved))) {
       return { ok: false, error: `Refusing to send protected credential file: ${path.basename(resolved)}` };
@@ -1085,6 +1195,72 @@ export class TelegramChannel {
     } catch (err) {
       return { ok: false, error: err?.message || 'Telegram upload failed' };
     }
+  }
+
+  #recordUpdate(id, done) {
+    const existing = this.#updatesState.updates.find((u) => u.id === id);
+    if (existing) {
+      existing.done = Boolean(done);
+    } else {
+      this.#updatesState.updates.push({ id, done: Boolean(done) });
+    }
+    if (this.#updatesState.updates.length > 200) {
+      this.#updatesState.updates = this.#updatesState.updates.slice(-200);
+    }
+  }
+
+  #currentBotId() {
+    return this.#botId || extractBotIdFromToken(this.#botToken);
+  }
+
+  #loadUpdatesState() {
+    const currentBotId = this.#currentBotId();
+    this.#updatesState = { v: 1, botId: currentBotId, ignoreBeforeMs: 0, updates: [] };
+    if (!fs.existsSync(this.#updatesFilePath)) return;
+    try {
+      const raw = fs.readFileSync(this.#updatesFilePath, 'utf8').trim();
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      const fileBotId = parsed.botId != null ? String(parsed.botId).trim() : '';
+      const ignoreBeforeMs = Number.isFinite(parsed.ignoreBeforeMs) && parsed.ignoreBeforeMs > 0
+        ? parsed.ignoreBeforeMs
+        : 0;
+      if (currentBotId && fileBotId && currentBotId !== fileBotId) {
+        this.#updatesState = { v: 1, botId: currentBotId, ignoreBeforeMs, updates: [] };
+        return;
+      }
+      const rawUpdates = Array.isArray(parsed.updates) ? parsed.updates : [];
+      const seen = new Set();
+      const normalized = [];
+      for (const item of rawUpdates) {
+        if (!item || typeof item !== 'object' || !Number.isInteger(item.id) || seen.has(item.id)) continue;
+        seen.add(item.id);
+        normalized.push({ id: item.id, done: Boolean(item.done) });
+      }
+      this.#updatesState = {
+        v: 1,
+        botId: currentBotId || fileBotId,
+        ignoreBeforeMs,
+        updates: normalized.slice(-200),
+      };
+    } catch {
+      // Ignore corrupt updates state and start fresh
+    }
+  }
+
+  #saveUpdatesState() {
+    const dir = path.dirname(this.#updatesFilePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${this.#updatesFilePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const payload = {
+      v: 1,
+      botId: this.#currentBotId(),
+      ignoreBeforeMs: this.#updatesState.ignoreBeforeMs || 0,
+      updates: this.#updatesState.updates.slice(-200),
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, this.#updatesFilePath);
   }
 
   #load() {

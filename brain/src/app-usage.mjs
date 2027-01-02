@@ -47,7 +47,9 @@ export function countOrders(orders, { timezone = 'Europe/Zurich' } = {}) {
       continue;
     }
     add(at, `order.${order.source}`);
-    if (order.status === 'error' || order.status === 'cancelled') add(at, `order.${order.status}`);
+    if (order.status === 'error' || order.status === 'cancelled' || order.status === 'interrupted') {
+      add(at, `order.${order.status}`);
+    }
     if (order.source === 'proposal') continue;
 
     const messages = order.messages || [];

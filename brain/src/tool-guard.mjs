@@ -12,6 +12,7 @@ const SECRET_NAMES = [
   /^[\w-]*\.env(?:[.*].*)?$/, /^\.?credentials\.json$/, /^\.git-credentials$/, /^client_secret.*\.json$/,
   /^google-(?:account|oauth-client)\.json$/, /^(?:llm|telegram)\.json$/, /derbund.*session.*\.json$/,
   /oauth[-_]token/, /^oauth_creds.*\.json$/, /^id_[\w-]+$/, /\.(?:pem|jks|keystore)$/, /^environ$/,
+  /^paila-recovery.*\.(?:key|txt)$/,
 ];
 const PUBLIC_NAMES = /\.env\.(?:example|sample|template)$|public\.pem$/;
 

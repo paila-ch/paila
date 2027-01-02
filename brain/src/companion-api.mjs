@@ -217,6 +217,7 @@ export class CompanionApiServer {
   #onExecuteOrder;
   #onReplyOrder;
   #onEditLastOrder;
+  #onRetryOrder;
   #onCancelOrder;
   #onDecideProposal;
   #onExpireProposals;
@@ -254,6 +255,7 @@ export class CompanionApiServer {
     onExecuteOrder = null,
     onReplyOrder = null,
     onEditLastOrder = null,
+    onRetryOrder = null,
     onCancelOrder = null,
     onDecideProposal = null,
     onExpireProposals = null,
@@ -293,6 +295,7 @@ export class CompanionApiServer {
     this.#onExecuteOrder = onExecuteOrder;
     this.#onReplyOrder = onReplyOrder;
     this.#onEditLastOrder = onEditLastOrder;
+    this.#onRetryOrder = onRetryOrder;
     this.#onCancelOrder = onCancelOrder;
     this.#onDecideProposal = onDecideProposal;
     this.#onExpireProposals = onExpireProposals;
@@ -785,6 +788,24 @@ export class CompanionApiServer {
       return sendJson(res, 202, { ok: true, order });
     }
 
+    const retryMatch = pathname.match(/^\/orders\/([^/]+)\/retry$/);
+    if (method === 'POST' && retryMatch) {
+      const id = this.#decodeParam(retryMatch[1]);
+      if (!this.#onRetryOrder) {
+        const existing = this.#orderStore?.getOrder(id);
+        if (!existing) return sendJson(res, 404, { ok: false, error: 'Order not found' });
+        return sendJson(res, 409, { ok: false, error: 'Order retry is not enabled' });
+      }
+      const result = await Promise.resolve(this.#onRetryOrder(id));
+      if (!result?.ok) {
+        return sendJson(res, result?.status || 409, {
+          ok: false,
+          error: result?.error || 'Cannot retry order',
+        });
+      }
+      return sendJson(res, 202, { ok: true, order: result.order });
+    }
+
     const replyMatch = pathname.match(/^\/orders\/([^/]+)\/reply$/);
     if (method === 'POST' && replyMatch) {
       if (this.#isOrderBusy?.()) {
@@ -803,6 +824,19 @@ export class CompanionApiServer {
       const text = formatPromptWithAttachments(body.text, body.attachments, 'Please inspect the attached file(s).');
       if (!text) {
         return sendJson(res, 400, { ok: false, error: 'text is required' });
+      }
+      if (existing.status === 'interrupted' && this.#onRetryOrder) {
+        const lastUser = [...(existing.messages || [])].reverse().find((m) => m && m.role === 'user');
+        if (lastUser && String(lastUser.text || '').trim() === text) {
+          const result = await Promise.resolve(this.#onRetryOrder(id));
+          if (!result?.ok) {
+            return sendJson(res, result?.status || 409, {
+              ok: false,
+              error: result?.error || 'Cannot retry order',
+            });
+          }
+          return sendJson(res, 202, { ok: true, order: result.order });
+        }
       }
       this.#orderStore.appendMessage(id, { role: 'user', text });
       const updated = this.#orderStore.updateOrder(id, {

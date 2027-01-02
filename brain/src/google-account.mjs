@@ -559,6 +559,9 @@ export class GoogleAccountManager {
       'tolino-handoff.json',
       'tolino-usage.json',
       'app-usage.json',
+      'telegram-updates.json',
+      'backup-state.json',
+      'alive-state.json',
     ]);
 
     let rawMime;
