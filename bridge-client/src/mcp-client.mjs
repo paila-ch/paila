@@ -58,7 +58,7 @@ export class PailaMcpClient {
    * Call a smartphone hardware tool on paila-bridge.
    * @param {string} name - e.g. 'phone.device_status'
    * @param {Record<string, unknown>} [args]
-   * @param {{ source?: 'trusted'|'untrusted', approvalId?: string, approvalToken?: string }} [meta]
+   * @param {{ source?: 'trusted'|'untrusted' }} [meta]
    */
   async callTool(name, args = {}, meta = {}) {
     if (!name || typeof name !== 'string' || !name.trim()) {
@@ -93,6 +93,66 @@ export class PailaMcpClient {
   async listApprovals() {
     const res = await this.#request('GET', '/approvals', { auth: 'bridge_or_owner' });
     return res?.approvals ?? [];
+  }
+
+  async getApproval(id) {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      throw new BridgeError('approvalId must be a non-empty string');
+    }
+    const res = await this.#request('GET', `/approvals/${encodeURIComponent(id.trim())}`, {
+      auth: 'bridge_or_owner',
+    });
+    return res?.approval ?? res;
+  }
+
+  async requestApproval({ toolName, arguments: args = {}, source = 'untrusted' } = {}) {
+    if (!toolName || typeof toolName !== 'string' || !toolName.trim()) {
+      throw new BridgeError('toolName must be a non-empty string');
+    }
+    if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
+      throw new BridgeError('arguments must be a JSON object');
+    }
+    const res = await this.#request('POST', '/approvals/request', {
+      auth: 'bridge',
+      body: {
+        toolName: toolName.trim(),
+        arguments: args ?? {},
+        source: String(source || 'untrusted'),
+      },
+    });
+    return res?.approval ?? res;
+  }
+
+  async claimApproval(id) {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      throw new BridgeError('approvalId must be a non-empty string');
+    }
+    const res = await this.#request('POST', `/approvals/${encodeURIComponent(id.trim())}/claim`, {
+      auth: 'bridge',
+    });
+    return res?.approval ?? res;
+  }
+
+  async completeApproval(id, { ok, result = {} } = {}) {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      throw new BridgeError('approvalId must be a non-empty string');
+    }
+    return this.#request('POST', `/approvals/${encodeURIComponent(id.trim())}/complete`, {
+      auth: 'bridge',
+      body: {
+        ok: Boolean(ok),
+        result: result && typeof result === 'object' && !Array.isArray(result) ? result : {},
+      },
+    });
+  }
+
+  async cancelApproval(id) {
+    if (!id || typeof id !== 'string' || !id.trim()) {
+      throw new BridgeError('approvalId must be a non-empty string');
+    }
+    return this.#request('POST', `/approvals/${encodeURIComponent(id.trim())}/cancel`, {
+      auth: 'bridge',
+    });
   }
 
   async decideApproval(approvalId, approve) {

@@ -2,8 +2,10 @@ package io.paila.bridge
 
 import io.paila.bridge.mcp.ToolDefinition
 import io.paila.bridge.mcp.ToolRegistry
+import io.paila.bridge.policy.ApprovalStatus
 import io.paila.bridge.policy.CallContext
 import io.paila.bridge.policy.CapabilityTier
+import io.paila.bridge.policy.DecisionOutcome
 import io.paila.bridge.policy.PolicyDecision
 import io.paila.bridge.policy.PolicyGate
 import io.paila.bridge.provisioning.ProvisioningConfig
@@ -155,7 +157,6 @@ class ProvisioningPayloadTest {
             arguments = callArgs,
             context = CallContext(source = "trusted")
         ) as PolicyDecision.RequireApproval
-        val (_, approvedToken) = gate.decide(pending.request.id, approve = true)
 
         gate.paused = true
 
@@ -183,18 +184,10 @@ class ProvisioningPayloadTest {
         )
         assertTrue(tier2 is PolicyDecision.Deny)
 
-        // Pre-approved token must also be denied (without consuming it) while paused
-        val preApprovedWhilePaused = gate.evaluate(
-            toolName = "phone.call_place",
-            defaultTier = CapabilityTier.TIER_2_APPROVAL,
-            arguments = callArgs,
-            context = CallContext(
-                source = "trusted",
-                approvalId = pending.request.id,
-                approvalToken = approvedToken
-            )
-        )
-        assertTrue(preApprovedWhilePaused is PolicyDecision.Deny)
+        // Yes while paused returns Paused and leaves PENDING
+        val pausedDecide = gate.decide(pending.request.id, approve = true)
+        assertTrue(pausedDecide is DecisionOutcome.Paused)
+        assertEquals(ApprovalStatus.PENDING, pending.request.status)
 
         gate.paused = false
         val resumed = gate.evaluate(
@@ -206,18 +199,10 @@ class ProvisioningPayloadTest {
         assertTrue(resumed is PolicyDecision.Allow)
         assertFalse(gate.paused)
 
-        // Pre-approved token was not consumed while paused and succeeds after resume
-        val preApprovedAfterResume = gate.evaluate(
-            toolName = "phone.call_place",
-            defaultTier = CapabilityTier.TIER_2_APPROVAL,
-            arguments = callArgs,
-            context = CallContext(
-                source = "trusted",
-                approvalId = pending.request.id,
-                approvalToken = approvedToken
-            )
-        )
-        assertTrue(preApprovedAfterResume is PolicyDecision.Allow)
+        // Approving after resume transitions to EXECUTING
+        val approvedAfterResume = gate.decide(pending.request.id, approve = true)
+        assertTrue(approvedAfterResume is DecisionOutcome.Execute)
+        assertEquals(ApprovalStatus.EXECUTING, pending.request.status)
     }
 
     @Test
@@ -268,14 +253,12 @@ class ProvisioningPayloadTest {
         assertFalse(kioskNeedsApproval.ok)
         assertEquals("approval_required", kioskNeedsApproval.payload.getString("status"))
         val approvalId = kioskNeedsApproval.payload.getJSONObject("approval").getString("id")
-        val (_, token) = gate.decide(approvalId, approve = true)
+        val outcome = gate.decide(approvalId, approve = true)
+        assertTrue(outcome is DecisionOutcome.Execute)
 
-        val kioskApproved = registry.execute(
-            "phone.kiosk_mode",
-            JSONObject().put("enable", true),
-            JSONObject().put("approvalId", approvalId).put("approvalToken", token)
-        )
+        val kioskApproved = registry.executeApproved((outcome as DecisionOutcome.Execute).request)
         assertTrue(kioskApproved.ok)
         assertTrue(kioskApproved.payload.getBoolean("kioskModeRequested"))
+        assertEquals(ApprovalStatus.EXECUTED, gate.getApproval(approvalId)?.status)
     }
 }

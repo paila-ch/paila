@@ -1046,4 +1046,34 @@ describe('Phase 4: Orders, agy Runner, Telegram Channel, and Companion HTTP API'
     assert.equal(reloaded.messages[1].text, 'Half a reply');
     assert.equal(reloaded.messages[1].draft, undefined);
   });
+
+  it('OrderStore keeps waiting_approval while pendingApprovalIds is non-empty and protects running turns from late results', () => {
+    const stateDir = path.join(tmpDir, 'pending-approvals-state');
+    const store = new OrderStore({ stateDir }).load();
+
+    const o1 = store.createOrder({ prompt: 'Two approvals', source: 'app' });
+    store.addPendingApproval(o1.id, 'apr_1');
+    store.addPendingApproval(o1.id, 'apr_2');
+    const waiting = store.updateOrder(o1.id, { status: 'done' });
+    assert.equal(waiting.status, 'waiting_approval');
+    assert.deepEqual(waiting.pendingApprovalIds, ['apr_1', 'apr_2']);
+
+    // Resolving one leaves waiting_approval
+    const afterOne = store.resolvePendingApproval(o1.id, 'apr_1', { nextStatus: 'done' });
+    assert.equal(afterOne.status, 'waiting_approval');
+    assert.deepEqual(afterOne.pendingApprovalIds, ['apr_2']);
+
+    // Resolving second transitions to done
+    const afterTwo = store.resolvePendingApproval(o1.id, 'apr_2', { nextStatus: 'done', summary: 'All done' });
+    assert.equal(afterTwo.status, 'done');
+    assert.deepEqual(afterTwo.pendingApprovalIds, []);
+
+    // Late result on a running turn must not change its running status
+    const o2 = store.createOrder({ prompt: 'Running turn', source: 'app' });
+    store.addPendingApproval(o2.id, 'apr_late');
+    assert.equal(store.getOrder(o2.id).status, 'running');
+    const afterLate = store.resolvePendingApproval(o2.id, 'apr_late', { nextStatus: 'error', summary: 'Late error' });
+    assert.equal(afterLate.status, 'running');
+    assert.deepEqual(afterLate.pendingApprovalIds, []);
+  });
 });

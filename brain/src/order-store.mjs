@@ -113,6 +113,7 @@ export class OrderStore {
       summary: '',
       steps: [],
       messages: [{ role: 'user', text: cleanPrompt, ts: now }],
+      pendingApprovalIds: [],
       conversationId: null,
       createdAt: now,
       updatedAt: now,
@@ -144,7 +145,7 @@ export class OrderStore {
       .map((o) => structuredClone(o));
   }
 
-  appendMessage(id, { role, text } = {}) {
+  appendMessage(id, { role, text, untrusted = false } = {}) {
     this.load();
     const order = this.#findMutable(id);
     const cleanRole = String(role || '').trim().toLowerCase();
@@ -156,7 +157,11 @@ export class OrderStore {
       throw new TypeError('Message text must be non-empty');
     }
     const now = Date.now();
-    order.messages.push({ role: cleanRole, text: cleanText, ts: now });
+    const msg = { role: cleanRole, text: cleanText, ts: now };
+    if (untrusted === true) {
+      msg.untrusted = true;
+    }
+    order.messages.push(msg);
     order.updatedAt = now;
     this.#save();
     return structuredClone(order);
@@ -341,6 +346,43 @@ export class OrderStore {
     return structuredClone(order);
   }
 
+  addPendingApproval(id, approvalId) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanApprovalId = String(approvalId || '').trim();
+    if (!cleanApprovalId) {
+      throw new TypeError('approvalId must be non-empty');
+    }
+    if (!order.pendingApprovalIds.includes(cleanApprovalId)) {
+      order.pendingApprovalIds.push(cleanApprovalId);
+    }
+    if (order.status === 'done') {
+      order.status = 'waiting_approval';
+    }
+    order.updatedAt = Date.now();
+    this.#save();
+    return structuredClone(order);
+  }
+
+  resolvePendingApproval(id, approvalId, { nextStatus = 'done', summary = null } = {}) {
+    this.load();
+    const order = this.#findMutable(id);
+    const cleanApprovalId = String(approvalId || '').trim();
+    if (cleanApprovalId) {
+      order.pendingApprovalIds = order.pendingApprovalIds.filter((x) => x !== cleanApprovalId);
+    }
+    if (order.status === 'waiting_approval' && order.pendingApprovalIds.length === 0) {
+      const target = String(nextStatus || 'done').trim().toLowerCase();
+      order.status = VALID_STATUSES.has(target) ? target : 'done';
+      if (summary !== null && summary !== undefined) {
+        order.summary = String(summary);
+      }
+    }
+    order.updatedAt = Date.now();
+    this.#save();
+    return structuredClone(order);
+  }
+
   updateOrder(id, patch = {}) {
     this.load();
     const order = this.#findMutable(id);
@@ -348,12 +390,19 @@ export class OrderStore {
       throw new TypeError('Order patch must be an object');
     }
 
+    if (Array.isArray(patch.pendingApprovalIds)) {
+      order.pendingApprovalIds = [...new Set(
+        patch.pendingApprovalIds.map((v) => String(v || '').trim()).filter(Boolean)
+      )];
+    }
     if (patch.status !== undefined) {
       const cleanStatus = String(patch.status).trim().toLowerCase();
       if (!VALID_STATUSES.has(cleanStatus)) {
         throw new TypeError(`Invalid order status "${patch.status}"`);
       }
-      order.status = cleanStatus;
+      order.status = order.pendingApprovalIds.length > 0 && cleanStatus === 'done'
+        ? 'waiting_approval'
+        : cleanStatus;
     }
     if (patch.summary !== undefined) {
       order.summary = String(patch.summary ?? '');
@@ -409,6 +458,9 @@ export class OrderStore {
             .map((s) => ({ ts: Number.isFinite(s.ts) ? s.ts : now, label: s.label, ok: s.ok !== false }))
         : [],
       messages,
+      pendingApprovalIds: Array.isArray(raw.pendingApprovalIds)
+        ? [...new Set(raw.pendingApprovalIds.map((v) => String(v || '').trim()).filter(Boolean))]
+        : [],
       conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
       ...(untrusted ? { untrusted: true } : {}),
       createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,

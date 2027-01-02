@@ -2,6 +2,7 @@ package io.paila.bridge.ui
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.util.Locale
 
 /** UI language of PAILA's on-phone companion face. */
@@ -150,7 +151,10 @@ object PailaHumanFormatter {
         "phone.device_owner_status" to ActivityCopy("Einrichtung geprüft", "Einrichtung prüfen", "Checked setup", "check setup"),
         "phone.device_reboot" to ActivityCopy("Gerät neu gestartet", "Gerät neu starten", "Rebooted device", "reboot the device"),
         "phone.kiosk_mode" to ActivityCopy("Vollbild-Modus umgeschaltet", "Vollbild-Modus umschalten", "Switched kiosk mode", "switch kiosk mode"),
-        "phone.device_owner_clear" to ActivityCopy("Device Owner freigegeben", "Device Owner freigeben", "Released Device Owner", "release Device Owner")
+        "phone.device_owner_clear" to ActivityCopy("Device Owner freigegeben", "Device Owner freigeben", "Released Device Owner", "release Device Owner"),
+        "paila.gmail_send" to ActivityCopy("E-Mail gesendet", "E-Mail senden", "Sent an email", "send an email"),
+        "paila.google_api" to ActivityCopy("Google-Anfrage ausgeführt", "Google-Anfrage ausführen", "Ran Google request", "run Google request"),
+        "paila.telegram_send" to ActivityCopy("Telegram-Nachricht gesendet", "Telegram-Nachricht senden", "Sent Telegram message", "send Telegram message")
     )
 
     fun untrustedCautionNote(locale: UiLocale): String = pick(
@@ -227,6 +231,44 @@ object PailaHumanFormatter {
                     else -> ""
                 }
                 pick(locale, de = "Darf ich die Kamera verwenden?", en = "May I use the camera?") to detail
+            }
+            "paila.gmail_send" -> {
+                val to = args.value("to") ?: unknown
+                val subject = args.preview("subject")
+                val body = args.preview("body")
+                val detail = listOfNotNull(
+                    subject?.let { pick(locale, de = "Betreff: $it", en = "Subject: $it") },
+                    messagePreview(body, locale).ifBlank { null }
+                ).joinToString("\n")
+                pick(locale, de = "Darf ich eine E-Mail an $to senden?", en = "May I send an email to $to?") to detail
+            }
+            "paila.telegram_send" -> {
+                val recipient = args.value("recipient")
+                val title = if (recipient != null) {
+                    pick(
+                        locale,
+                        de = "Darf ich eine Telegram-Nachricht an $recipient senden?",
+                        en = "May I send a Telegram message to $recipient?"
+                    )
+                } else {
+                    pick(
+                        locale,
+                        de = "Darf ich dir eine Telegram-Nachricht senden?",
+                        en = "May I send you a Telegram message?"
+                    )
+                }
+                val text = args.preview("text") ?: args.preview("caption")
+                title to messagePreview(text, locale)
+            }
+            "paila.google_api" -> {
+                val method = (args.value("method") ?: "GET").uppercase(Locale.ROOT)
+                val hostAndPath = formatHostAndPath(args.raw("url"))
+                val detail = if (hostAndPath.isNotBlank()) "$method $hostAndPath" else method
+                pick(
+                    locale,
+                    de = "Darf ich eine Google-Anfrage ausführen?",
+                    en = "May I run a Google request?"
+                ) to detail
             }
             else -> {
                 val name = humanToolName(toolName)
@@ -717,8 +759,26 @@ object PailaHumanFormatter {
     }
 
     private class ParsedArgs(val fields: Map<String, String>, val truncated: Boolean = false) {
+        fun raw(key: String): String? = fields[key]
         fun value(key: String): String? = fields[key]?.let { sanitize(it, MAX_VALUE_CHARS) }?.ifBlank { null }
         fun preview(key: String): String? = fields[key]?.let { sanitize(it, MAX_PREVIEW_CHARS) }?.ifBlank { null }
+    }
+
+    private fun formatHostAndPath(rawUrl: String?): String {
+        val clean = rawUrl?.trim().orEmpty()
+        if (clean.isEmpty()) return ""
+        val parsed = try {
+            val uri = URI(clean)
+            val host = uri.host?.trim().orEmpty()
+            val path = uri.rawPath?.trim().orEmpty()
+            if (host.isNotEmpty()) "$host$path" else ""
+        } catch (_: Exception) {
+            ""
+        }
+        val target = parsed.ifEmpty {
+            clean.removePrefix("https://").removePrefix("http://").substringBefore('?').substringBefore('#')
+        }
+        return sanitize(target, MAX_PREVIEW_CHARS)
     }
 
     private fun parseArgs(raw: String): ParsedArgs {

@@ -18,15 +18,20 @@ enum class CapabilityTier(val level: Int) {
 enum class ApprovalStatus {
     PENDING,
     APPROVED,
+    EXECUTING,
+    EXECUTED,
+    FAILED,
     DENIED,
-    EXPIRED,
-    CONSUMED
+    EXPIRED
+}
+
+enum class ApprovalExecutor {
+    BRIDGE,
+    BRAIN
 }
 
 data class CallContext(
     val source: String = "trusted",
-    val approvalId: String? = null,
-    val approvalToken: String? = null,
     val activePackage: String? = null
 ) {
     val isUntrusted: Boolean
@@ -42,9 +47,15 @@ data class ApprovalRequest(
     val source: String,
     val createdAtMs: Long,
     val expiresAtMs: Long,
+    val executor: ApprovalExecutor = ApprovalExecutor.BRIDGE,
+    private val canonicalArgsJson: String = "{}",
     @Volatile var status: ApprovalStatus = ApprovalStatus.PENDING,
-    @Volatile var tokenHash: ByteArray? = null
+    @Volatile var decidedAtMs: Long? = null,
+    @Volatile var completedAtMs: Long? = null,
+    @Volatile var result: JSONObject? = null
 ) {
+    fun argumentsCopy(): JSONObject = JSONObject(canonicalArgsJson)
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("toolName", toolName)
@@ -52,9 +63,26 @@ data class ApprovalRequest(
         .put("argsSummary", argsSummary)
         .put("reason", reason)
         .put("source", source)
+        .put("executor", executor.name.lowercase())
         .put("createdAtMs", createdAtMs)
         .put("expiresAtMs", expiresAtMs)
         .put("status", status.name.lowercase())
+        .apply {
+            if (decidedAtMs != null) put("decidedAtMs", decidedAtMs)
+        }
+
+    fun toDetailJson(): JSONObject = toJson().apply {
+        if (result != null) put("result", JSONObject(result.toString()))
+    }
+}
+
+sealed class DecisionOutcome {
+    data class Execute(val request: ApprovalRequest) : DecisionOutcome()
+    data class AwaitingBrain(val request: ApprovalRequest) : DecisionOutcome()
+    data class Denied(val request: ApprovalRequest) : DecisionOutcome()
+    data class AlreadyDecided(val request: ApprovalRequest) : DecisionOutcome()
+    object Paused : DecisionOutcome()
+    object NotFound : DecisionOutcome()
 }
 
 sealed class PolicyDecision {
@@ -69,10 +97,12 @@ sealed class PolicyDecision {
  * - Tier 0: Autonomous read-only observation.
  * - Tier 1: Bounded actions (allowed for trusted callers within allowlists/safe packages).
  * - Tier 2: Sensitive actions or any non-Tier-0 action triggered by untrusted input;
- *   requires a single-use, TTL-bound owner approval tied to exact tool + canonical args hash.
+ *   requires owner approval bound to exact tool + canonical args stored in native memory.
  */
 class PolicyGate(
     private val approvalTtlMs: Long = 5 * 60 * 1000L,
+    private val approvedClaimTtlMs: Long = 60 * 1000L,
+    private val finishedRetentionMs: Long = 30 * 60 * 1000L,
     private val maxPendingApprovals: Int = 50,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     allowedRecipients: Set<String> = emptySet(),
@@ -113,24 +143,20 @@ class PolicyGate(
             return PolicyDecision.Deny("PAILA is paused via physical mute switch on the dedicated phone")
         }
 
+        if (toolName == "phone.ui_act") {
+            val activePkg = context.activePackage?.trim().orEmpty()
+            val argPkg = arguments.optNonNullString("packageName", "").trim()
+            if (activePkg.isBlank() ||
+                activePkg.equals(BRIDGE_PACKAGE, ignoreCase = true) ||
+                argPkg.equals(BRIDGE_PACKAGE, ignoreCase = true)
+            ) {
+                return PolicyDecision.Deny("UI automation requires an active non-PAILA app window")
+            }
+        }
+
         val escalationReason = computeEscalationReason(toolName, defaultTier, arguments, context)
         if (escalationReason == null) {
             return PolicyDecision.Allow
-        }
-
-        val argsHash = sha256Hex(canonicalizeJson(arguments))
-        val hasApprovalId = !context.approvalId.isNullOrBlank()
-        val hasApprovalToken = !context.approvalToken.isNullOrBlank()
-        if (hasApprovalId != hasApprovalToken) {
-            return PolicyDecision.Deny("Both approvalId and approvalToken are required")
-        }
-        if (hasApprovalId && hasApprovalToken) {
-            return verifyAndConsumeApproval(
-                approvalId = context.approvalId!!,
-                approvalToken = context.approvalToken!!,
-                toolName = toolName,
-                argsHash = argsHash
-            )
         }
 
         val pendingCount = approvals.values.count { it.status == ApprovalStatus.PENDING }
@@ -138,6 +164,8 @@ class PolicyGate(
             return PolicyDecision.Deny("Too many pending owner approvals ($maxPendingApprovals limit reached)")
         }
 
+        val canonicalArgs = canonicalizeJson(arguments)
+        val argsHash = sha256Hex(canonicalArgs)
         val now = clockMs()
         val request = ApprovalRequest(
             id = "apr_${randomUrlToken(12)}",
@@ -147,7 +175,48 @@ class PolicyGate(
             reason = escalationReason,
             source = context.source,
             createdAtMs = now,
-            expiresAtMs = now + approvalTtlMs
+            expiresAtMs = now + approvalTtlMs,
+            executor = ApprovalExecutor.BRIDGE,
+            canonicalArgsJson = canonicalArgs
+        )
+        approvals[request.id] = request
+        return PolicyDecision.RequireApproval(request)
+    }
+
+    fun requestExternal(toolName: String, arguments: JSONObject, source: String): PolicyDecision {
+        purgeExpired()
+
+        if (paused) {
+            return PolicyDecision.Deny("PAILA is paused via physical mute switch on the dedicated phone")
+        }
+        if (toolName !in EXTERNAL_APPROVAL_TOOLS) {
+            return PolicyDecision.Deny("Unsupported external approval tool: $toolName")
+        }
+        val pendingCount = approvals.values.count { it.status == ApprovalStatus.PENDING }
+        if (pendingCount >= maxPendingApprovals) {
+            return PolicyDecision.Deny("Too many pending owner approvals ($maxPendingApprovals limit reached)")
+        }
+
+        val cleanSource = source.trim().ifEmpty { "untrusted" }
+        val canonicalArgs = canonicalizeJson(arguments)
+        val argsHash = sha256Hex(canonicalArgs)
+        val now = clockMs()
+        val reason = if (!cleanSource.equals("trusted", ignoreCase = true)) {
+            "Untrusted input source '$cleanSource' cannot invoke $toolName without owner approval"
+        } else {
+            "Action $toolName requires explicit owner approval"
+        }
+        val request = ApprovalRequest(
+            id = "apr_${randomUrlToken(12)}",
+            toolName = toolName,
+            argsHash = argsHash,
+            argsSummary = summarizeArgs(arguments),
+            reason = reason,
+            source = cleanSource,
+            createdAtMs = now,
+            expiresAtMs = now + approvalTtlMs,
+            executor = ApprovalExecutor.BRAIN,
+            canonicalArgsJson = canonicalArgs
         )
         approvals[request.id] = request
         return PolicyDecision.RequireApproval(request)
@@ -155,38 +224,120 @@ class PolicyGate(
 
     /**
      * Owner decision endpoint (invoked by local UI or authenticated with the separate owner token).
-     * Returns the single-use approval token when approved, or null when denied/invalid.
+     * Never returns any approval token.
      */
-    fun decide(approvalId: String, approve: Boolean): Pair<ApprovalRequest?, String?> {
+    fun decide(approvalId: String, approve: Boolean): DecisionOutcome {
         purgeExpired()
-        val req = approvals[approvalId] ?: return null to null
+        val req = approvals[approvalId] ?: return DecisionOutcome.NotFound
         var changed = false
         val outcome = synchronized(req) {
-            if (req.status != ApprovalStatus.PENDING) {
-                req to null
-            } else if (clockMs() > req.expiresAtMs) {
-                req.status = ApprovalStatus.EXPIRED
-                changed = true
-                req to null
-            } else if (approve) {
-                val rawToken = "pat_${randomUrlToken(24)}"
-                req.tokenHash = sha256Bytes(rawToken)
-                req.status = ApprovalStatus.APPROVED
-                changed = true
-                req to rawToken
-            } else {
-                req.status = ApprovalStatus.DENIED
-                changed = true
-                req to null
+            val now = clockMs()
+            when {
+                req.status != ApprovalStatus.PENDING -> DecisionOutcome.AlreadyDecided(req)
+                now > req.expiresAtMs -> {
+                    req.status = ApprovalStatus.EXPIRED
+                    req.completedAtMs = now
+                    changed = true
+                    DecisionOutcome.AlreadyDecided(req)
+                }
+                !approve -> {
+                    req.status = ApprovalStatus.DENIED
+                    req.decidedAtMs = now
+                    req.completedAtMs = now
+                    changed = true
+                    DecisionOutcome.Denied(req)
+                }
+                paused -> DecisionOutcome.Paused
+                req.executor == ApprovalExecutor.BRIDGE -> {
+                    req.status = ApprovalStatus.EXECUTING
+                    req.decidedAtMs = now
+                    changed = true
+                    DecisionOutcome.Execute(req)
+                }
+                else -> {
+                    req.status = ApprovalStatus.APPROVED
+                    req.decidedAtMs = now
+                    changed = true
+                    DecisionOutcome.AwaitingBrain(req)
+                }
             }
         }
         if (changed) {
-            try {
-                onApprovalDecided?.invoke(req)
-            } catch (_: Exception) {
-            }
+            notifyDecided(req)
         }
         return outcome
+    }
+
+    fun claimExternal(approvalId: String): ApprovalRequest? {
+        purgeExpired()
+        if (paused) return null
+        val req = approvals[approvalId] ?: return null
+        var changed = false
+        val claimed = synchronized(req) {
+            val now = clockMs()
+            if (paused || req.executor != ApprovalExecutor.BRAIN || req.status != ApprovalStatus.APPROVED) {
+                return@synchronized null
+            }
+            val decidedAt = req.decidedAtMs ?: req.createdAtMs
+            if (now > decidedAt + approvedClaimTtlMs) {
+                req.status = ApprovalStatus.EXPIRED
+                req.completedAtMs = now
+                changed = true
+                return@synchronized null
+            }
+            req.status = ApprovalStatus.EXECUTING
+            changed = true
+            req
+        }
+        if (changed) {
+            notifyDecided(req)
+        }
+        return claimed
+    }
+
+    fun complete(approvalId: String, ok: Boolean, result: JSONObject): Boolean {
+        val req = approvals[approvalId] ?: return false
+        val updated = synchronized(req) {
+            if (req.status != ApprovalStatus.EXECUTING) return@synchronized false
+            req.status = if (ok) ApprovalStatus.EXECUTED else ApprovalStatus.FAILED
+            req.result = boundedResult(result)
+            req.completedAtMs = clockMs()
+            true
+        }
+        if (updated) {
+            notifyDecided(req)
+        }
+        return updated
+    }
+
+    fun cancel(approvalId: String): Boolean {
+        purgeExpired()
+        val req = approvals[approvalId] ?: return false
+        var changed = false
+        val cancelled = synchronized(req) {
+            val now = clockMs()
+            if (req.status != ApprovalStatus.PENDING) return@synchronized false
+            if (now > req.expiresAtMs) {
+                req.status = ApprovalStatus.EXPIRED
+                req.completedAtMs = now
+                changed = true
+                return@synchronized false
+            }
+            req.status = ApprovalStatus.DENIED
+            req.decidedAtMs = now
+            req.completedAtMs = now
+            changed = true
+            true
+        }
+        if (changed) {
+            notifyDecided(req)
+        }
+        return cancelled
+    }
+
+    fun getApproval(approvalId: String): ApprovalRequest? {
+        purgeExpired()
+        return approvals[approvalId]
     }
 
     fun listApprovals(onlyPending: Boolean = false): List<ApprovalRequest> {
@@ -194,35 +345,6 @@ class PolicyGate(
         return approvals.values
             .filter { !onlyPending || it.status == ApprovalStatus.PENDING }
             .sortedByDescending { it.createdAtMs }
-    }
-
-    private fun verifyAndConsumeApproval(
-        approvalId: String,
-        approvalToken: String,
-        toolName: String,
-        argsHash: String
-    ): PolicyDecision {
-        val req = approvals[approvalId] ?: return PolicyDecision.Deny("Unknown approvalId")
-        synchronized(req) {
-            if (clockMs() > req.expiresAtMs) {
-                req.status = ApprovalStatus.EXPIRED
-                return PolicyDecision.Deny("Approval expired")
-            }
-            if (req.status != ApprovalStatus.APPROVED) {
-                return PolicyDecision.Deny("Approval is not in APPROVED state (${req.status.name.lowercase()})")
-            }
-            if (req.toolName != toolName || req.argsHash != argsHash) {
-                return PolicyDecision.Deny("Approval scope mismatch (tool or arguments changed)")
-            }
-            val expectedHash = req.tokenHash ?: return PolicyDecision.Deny("Approval token missing")
-            val providedHash = sha256Bytes(approvalToken)
-            if (!MessageDigest.isEqual(expectedHash, providedHash)) {
-                return PolicyDecision.Deny("Invalid approvalToken")
-            }
-            req.status = ApprovalStatus.CONSUMED
-            req.tokenHash = null
-            return PolicyDecision.Allow
-        }
     }
 
     private fun computeEscalationReason(
@@ -285,18 +407,47 @@ class PolicyGate(
 
     private fun purgeExpired() {
         val now = clockMs()
+        val expiredNow = mutableListOf<ApprovalRequest>()
         val iterator = approvals.entries.iterator()
         while (iterator.hasNext()) {
             val req = iterator.next().value
             synchronized(req) {
-                if ((req.status == ApprovalStatus.PENDING || req.status == ApprovalStatus.APPROVED) && now > req.expiresAtMs) {
-                    req.status = ApprovalStatus.EXPIRED
-                    req.tokenHash = null
-                }
-                if (now - req.createdAtMs > approvalTtlMs * 6) {
-                    iterator.remove()
+                when (req.status) {
+                    ApprovalStatus.EXECUTING -> return@synchronized
+                    ApprovalStatus.PENDING -> {
+                        if (now > req.expiresAtMs) {
+                            req.status = ApprovalStatus.EXPIRED
+                            req.completedAtMs = now
+                            expiredNow.add(req)
+                        }
+                    }
+                    ApprovalStatus.APPROVED -> {
+                        val decidedAt = req.decidedAtMs ?: req.createdAtMs
+                        if (now > decidedAt + approvedClaimTtlMs) {
+                            req.status = ApprovalStatus.EXPIRED
+                            req.completedAtMs = now
+                            expiredNow.add(req)
+                        }
+                    }
+                    ApprovalStatus.EXECUTED,
+                    ApprovalStatus.FAILED,
+                    ApprovalStatus.DENIED,
+                    ApprovalStatus.EXPIRED -> {
+                        val doneAt = req.completedAtMs ?: req.decidedAtMs ?: req.expiresAtMs
+                        if (now - doneAt > finishedRetentionMs) {
+                            iterator.remove()
+                        }
+                    }
                 }
             }
+        }
+        expiredNow.forEach { notifyDecided(it) }
+    }
+
+    private fun notifyDecided(req: ApprovalRequest) {
+        try {
+            onApprovalDecided?.invoke(req)
+        } catch (_: Exception) {
         }
     }
 
@@ -307,7 +458,7 @@ class PolicyGate(
     }
 
     /**
-     * Display-only summary for the owner's approval card (the binding check uses [ApprovalRequest.argsHash]).
+     * Display-only summary for the owner's approval card (execution always uses [ApprovalRequest.argumentsCopy]).
      * Long string values are shortened first so short identifying fields such as an SMS recipient
      * survive even when another value (e.g. a long message body) sorts before them.
      */
@@ -332,6 +483,13 @@ class PolicyGate(
     companion object {
         private const val MAX_SUMMARY_CHARS = 200
         private const val MAX_SUMMARY_VALUE_CHARS = 60
+        const val BRIDGE_PACKAGE = "io.paila.bridge"
+
+        val EXTERNAL_APPROVAL_TOOLS = setOf(
+            "paila.gmail_send",
+            "paila.google_api",
+            "paila.telegram_send"
+        )
 
         val DEFAULT_SENSITIVE_PACKAGES = setOf(
             "com.android.settings",

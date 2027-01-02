@@ -1,5 +1,8 @@
 package io.paila.bridge.mcp
 
+import io.paila.bridge.policy.ApprovalRequest
+import io.paila.bridge.policy.DecisionOutcome
+import io.paila.bridge.policy.PolicyDecision
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -11,6 +14,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
@@ -31,7 +35,8 @@ class McpServer(
     private val ownerToken: String,
     private val port: Int = 8765,
     private val maxBodyBytes: Int = 256 * 1024,
-    private val serverVersion: String = "0.1.0"
+    private val serverVersion: String = "0.1.0",
+    private val onApproved: ((ApprovalRequest) -> Unit)? = null
 ) {
     private val running = AtomicBoolean(false)
     @Volatile private var serverSocket: ServerSocket? = null
@@ -117,6 +122,10 @@ class McpServer(
 
     private fun routeRequest(req: HttpRequest, output: OutputStream) {
         val path = req.path.substringBefore('?')
+        val authHeader = req.headers["authorization"]
+        val isBridge = verifyBearer(authHeader, bridgeToken)
+        val isOwner = verifyBearer(authHeader, ownerToken)
+
         when {
             req.method == "GET" && path == "/health" -> {
                 writeJson(
@@ -129,7 +138,7 @@ class McpServer(
                 )
             }
             req.method == "POST" && path == "/mcp" -> {
-                if (!verifyBearer(req.headers["authorization"], bridgeToken)) {
+                if (!isBridge) {
                     writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
                     return
                 }
@@ -140,17 +149,22 @@ class McpServer(
                     writeJson(output, 200, response)
                 }
             }
+            req.method == "POST" && path == "/approvals/request" -> {
+                if (!isBridge) {
+                    writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
+                    return
+                }
+                handleApprovalRequest(req.body, output)
+            }
             req.method == "POST" && path == "/approvals/decide" -> {
-                if (!verifyBearer(req.headers["authorization"], ownerToken)) {
+                if (!isOwner) {
                     writeJson(output, 401, JSONObject().put("error", "Owner authorization required"))
                     return
                 }
                 handleApprovalDecision(req.body, output)
             }
             req.method == "GET" && path == "/approvals" -> {
-                if (!verifyBearer(req.headers["authorization"], ownerToken) &&
-                    !verifyBearer(req.headers["authorization"], bridgeToken)
-                ) {
+                if (!isOwner && !isBridge) {
                     writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
                     return
                 }
@@ -158,9 +172,134 @@ class McpServer(
                 registry.policyGate.listApprovals().forEach { arr.put(it.toJson()) }
                 writeJson(output, 200, JSONObject().put("approvals", arr))
             }
+            req.method == "GET" && path.startsWith("/approvals/") -> {
+                val rawId = path.removePrefix("/approvals/")
+                if (rawId.isBlank() || rawId.contains('/')) {
+                    writeJson(output, 404, JSONObject().put("error", "Not found"))
+                    return
+                }
+                if (!isOwner && !isBridge) {
+                    writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
+                    return
+                }
+                val approvalId = decodeSegment(rawId)
+                val approval = registry.policyGate.getApproval(approvalId)
+                if (approval == null) {
+                    writeJson(output, 404, JSONObject().put("error", "Unknown approvalId"))
+                    return
+                }
+                writeJson(output, 200, approval.toDetailJson())
+            }
+            req.method == "POST" && path.startsWith("/approvals/") -> {
+                val rest = path.removePrefix("/approvals/")
+                val slash = rest.indexOf('/')
+                if (slash <= 0) {
+                    writeJson(output, 404, JSONObject().put("error", "Not found"))
+                    return
+                }
+                val approvalId = decodeSegment(rest.substring(0, slash))
+                val action = rest.substring(slash + 1)
+                if (approvalId.isBlank() || action.contains('/')) {
+                    writeJson(output, 404, JSONObject().put("error", "Not found"))
+                    return
+                }
+                when (action) {
+                    "claim" -> {
+                        if (!isBridge) {
+                            writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
+                            return
+                        }
+                        if (registry.policyGate.paused) {
+                            writeJson(output, 409, JSONObject().put("error", "PAILA is paused"))
+                            return
+                        }
+                        val claimed = registry.policyGate.claimExternal(approvalId)
+                        if (claimed == null) {
+                            writeJson(output, 409, JSONObject().put("error", "Approval cannot be claimed"))
+                        } else {
+                            writeJson(output, 200, JSONObject().put("approval", claimed.toDetailJson()))
+                        }
+                    }
+                    "complete" -> {
+                        if (!isBridge) {
+                            writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
+                            return
+                        }
+                        handleApprovalComplete(approvalId, req.body, output)
+                    }
+                    "cancel" -> {
+                        if (!isBridge) {
+                            writeJson(output, 401, JSONObject().put("error", "Unauthorized"))
+                            return
+                        }
+                        if (registry.policyGate.cancel(approvalId)) {
+                            writeJson(output, 200, JSONObject().put("ok", true))
+                        } else {
+                            writeJson(output, 409, JSONObject().put("error", "Approval cannot be cancelled"))
+                        }
+                    }
+                    else -> writeJson(output, 404, JSONObject().put("error", "Not found"))
+                }
+            }
             else -> {
                 writeJson(output, 404, JSONObject().put("error", "Not found"))
             }
+        }
+    }
+
+    private fun handleApprovalRequest(body: String, output: OutputStream) {
+        val json = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            writeJson(output, 400, JSONObject().put("error", "Invalid JSON"))
+            return
+        }
+        val toolName = json.optNonNullString("toolName", "").trim()
+        if (toolName.isBlank()) {
+            writeJson(output, 400, JSONObject().put("error", "toolName is required"))
+            return
+        }
+        if (json.has("arguments") && !json.isNull("arguments") && json.optJSONObject("arguments") == null) {
+            writeJson(output, 400, JSONObject().put("error", "arguments must be a JSON object"))
+            return
+        }
+        val args = json.optJSONObject("arguments") ?: JSONObject()
+        val source = json.optNonNullString("source", "untrusted").ifBlank { "untrusted" }
+        when (val decision = registry.policyGate.requestExternal(toolName, args, source)) {
+            is PolicyDecision.RequireApproval -> {
+                writeJson(output, 202, JSONObject().put("approval", decision.request.toJson()))
+            }
+            is PolicyDecision.Deny -> {
+                val status = if (registry.policyGate.paused) 409 else 400
+                writeJson(output, status, JSONObject().put("error", decision.reason))
+            }
+            is PolicyDecision.Allow -> {
+                writeJson(output, 409, JSONObject().put("error", "Unexpected allow for external request"))
+            }
+        }
+    }
+
+    private fun handleApprovalComplete(approvalId: String, body: String, output: OutputStream) {
+        val json = try {
+            JSONObject(body)
+        } catch (_: Exception) {
+            writeJson(output, 400, JSONObject().put("error", "Invalid JSON"))
+            return
+        }
+        if (json.opt("ok") !is Boolean) {
+            writeJson(output, 400, JSONObject().put("error", "ok boolean is required"))
+            return
+        }
+        if (json.has("result") && !json.isNull("result") && json.optJSONObject("result") == null) {
+            writeJson(output, 400, JSONObject().put("error", "result must be a JSON object"))
+            return
+        }
+        val ok = json.getBoolean("ok")
+        val result = json.optJSONObject("result") ?: JSONObject()
+        if (registry.policyGate.complete(approvalId, ok, result)) {
+            writeJson(output, 200, JSONObject().put("ok", true))
+        } else {
+            writeJson(output, 409, JSONObject().put("error", "Approval is not in EXECUTING state"))
         }
     }
 
@@ -177,16 +316,36 @@ class McpServer(
             return
         }
         val approve = json.getBoolean("approve")
-        val (request, token) = registry.policyGate.decide(approvalId, approve)
-        if (request == null) {
-            writeJson(output, 404, JSONObject().put("error", "Unknown approvalId"))
-            return
+        when (val outcome = registry.policyGate.decide(approvalId, approve)) {
+            is DecisionOutcome.NotFound -> {
+                writeJson(output, 404, JSONObject().put("error", "Unknown approvalId"))
+            }
+            is DecisionOutcome.Paused -> {
+                writeJson(output, 409, JSONObject().put("error", "PAILA is paused"))
+            }
+            is DecisionOutcome.AlreadyDecided -> {
+                writeJson(
+                    output,
+                    409,
+                    JSONObject()
+                        .put("error", "Approval already decided")
+                        .put("approval", outcome.request.toJson())
+                )
+            }
+            is DecisionOutcome.Execute -> {
+                try {
+                    onApproved?.invoke(outcome.request)
+                } catch (_: Exception) {
+                }
+                writeJson(output, 200, JSONObject().put("approval", outcome.request.toJson()))
+            }
+            is DecisionOutcome.AwaitingBrain -> {
+                writeJson(output, 200, JSONObject().put("approval", outcome.request.toJson()))
+            }
+            is DecisionOutcome.Denied -> {
+                writeJson(output, 200, JSONObject().put("approval", outcome.request.toJson()))
+            }
         }
-        val res = JSONObject().put("approval", request.toJson())
-        if (token != null) {
-            res.put("approvalToken", token)
-        }
-        writeJson(output, 200, res)
     }
 
     internal fun handleMcpJsonRpc(rawBody: String): JSONObject? {
@@ -239,8 +398,15 @@ class McpServer(
                     return jsonRpcError(id, -32602, "Invalid params._meta: expected JSON object")
                 }
                 val args = params.optJSONObject("arguments") ?: JSONObject()
-                val meta = params.optJSONObject("_meta")
-                val exec = registry.execute(toolName, args, meta)
+                val rawMeta = params.optJSONObject("_meta")
+                val cleanMeta = rawMeta?.let {
+                    JSONObject().apply {
+                        if (it.has("source") && !it.isNull("source")) {
+                            put("source", it.optNonNullString("source", ""))
+                        }
+                    }
+                }
+                val exec = registry.execute(toolName, args, cleanMeta)
                 val content = JSONArray().put(
                     JSONObject()
                         .put("type", "text")
@@ -256,6 +422,12 @@ class McpServer(
             }
             else -> jsonRpcError(id, -32601, "Method not found: $method")
         }
+    }
+
+    private fun decodeSegment(raw: String): String = try {
+        URLDecoder.decode(raw, StandardCharsets.UTF_8.name()).trim()
+    } catch (_: Exception) {
+        raw.trim()
     }
 
     private fun jsonRpcResult(id: Any, result: JSONObject): JSONObject = JSONObject()
@@ -424,9 +596,11 @@ class McpServer(
         val bytes = body.toString().toByteArray(StandardCharsets.UTF_8)
         val reason = when (status) {
             200 -> "OK"
+            202 -> "Accepted"
             400 -> "Bad Request"
             401 -> "Unauthorized"
             404 -> "Not Found"
+            409 -> "Conflict"
             413 -> "Payload Too Large"
             else -> "Error"
         }

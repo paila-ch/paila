@@ -63,9 +63,12 @@ import io.paila.bridge.capabilities.SensorRadioProvider
 import io.paila.bridge.capabilities.SherpaVoiceManager
 import io.paila.bridge.capabilities.UiAutomationBridge
 import io.paila.bridge.policy.ApprovalRequest
+import io.paila.bridge.policy.ApprovalStatus
+import io.paila.bridge.policy.DecisionOutcome
 import io.paila.bridge.voice.GeminiLiveProtocol
 import io.paila.bridge.voice.HandOffRequest
 import io.paila.bridge.ui.AppUsage
+import io.paila.bridge.ui.ApprovalCards
 import io.paila.bridge.ui.CompanionSetupStatus
 import io.paila.bridge.ui.CompanionState
 import io.paila.bridge.ui.FaceCallbacks
@@ -201,6 +204,7 @@ class MainActivity : Activity() {
     private var cachedSetupStatus: CompanionSetupStatus? = null
     private var brainReachable: Boolean? = null
     private var whisperMessage: String = ""
+    private var lastExecutingApprovalId: String? = null
     private var pendingSubmittedOrderId: String? = null
     private var supportCheckBusy = false
     private var supportTunnelConnected = false
@@ -283,8 +287,32 @@ class MainActivity : Activity() {
             if (!isFinishing && !isDestroyed) {
                 bindSpeakingListener()
                 syncLockTaskIfRequested()
+                checkExecutedApprovalWhisper()
                 refreshCurrentScreen()
             }
+        }
+    }
+
+    private fun checkExecutedApprovalWhisper() {
+        val trackedId = lastExecutingApprovalId ?: return
+        val req = PailaBridgeService.activePolicyGate?.getApproval(trackedId) ?: return
+        when (req.status) {
+            ApprovalStatus.EXECUTED -> {
+                lastExecutingApprovalId = null
+                showWhisper(tr("Erledigt.", "Done."))
+            }
+            ApprovalStatus.FAILED -> {
+                lastExecutingApprovalId = null
+                showWhisper(tr("Fehlgeschlagen.", "Failed."))
+            }
+            ApprovalStatus.EXPIRED -> {
+                lastExecutingApprovalId = null
+                showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
+            }
+            ApprovalStatus.DENIED -> {
+                lastExecutingApprovalId = null
+            }
+            else -> Unit
         }
     }
 
@@ -797,6 +825,12 @@ class MainActivity : Activity() {
     private fun buildFace(column: LinearLayout): () -> Unit {
         val profile = PailaTheme.uiProfile(this)
         renderedFaceProfile = profile
+        val approvalCards = ApprovalCards(
+            ui = ui,
+            locale = { locale },
+            onDecideApproval = { id, approve -> decideApproval(id, approve) },
+            onDecideProposal = { id, approve -> decideProposal(id, approve) }
+        )
         return PailaFaceView.build(
             context = this,
             column = column,
@@ -887,8 +921,8 @@ class MainActivity : Activity() {
                 onShowWhisper = { msg -> showWhisper(msg) },
                 onRenderAttachments = { row, scroll -> renderAttachmentChips(row, scroll) },
                 onRenderToday = { list, allLink -> renderToday(list, allLink) },
-                onBuildApprovalCard = { req -> buildApprovalCard(req) },
-                onBuildProposalCard = { prop -> buildProposalCard(prop) },
+                onBuildApprovalCard = { req -> approvalCards.approval(req) },
+                onBuildProposalCard = { prop -> approvalCards.proposal(prop) },
                 onStateColor = { st -> stateColor(st) },
                 onStyledChatInput = { hint -> styledChatInput(hint) },
                 onCompactComposerButton = { label, desc, primary, onClick ->
@@ -1365,73 +1399,6 @@ class MainActivity : Activity() {
         CompanionState.OFFLINE -> palette.paused
     }
 
-    private fun buildApprovalCard(req: ApprovalRequest): LinearLayout {
-        val formatted = PailaHumanFormatter.formatApprovalPrompt(req.toolName, req.argsSummary, req.source, locale)
-        val card = ui.card(borderColor = if (formatted.isUntrustedWarning) palette.amber else palette.accent)
-        var detail = formatted.detail
-        if (formatted.isUntrustedWarning) {
-            val caution = PailaHumanFormatter.untrustedCautionNote(locale)
-            card.addView(ui.banner("⚠  $caution"))
-            detail = detail.removePrefix(caution).trim()
-        }
-        card.addView(ui.text(formatted.title, 20f, bold = true), ui.blockParams(bottomMarginDp = 8))
-        if (detail.isNotBlank()) {
-            card.addView(ui.text(detail, 16f, palette.textMuted), ui.blockParams(bottomMarginDp = 16))
-        }
-        val approve = ui.pill(formatted.approveLabel, PillStyle.PRIMARY) { decideApproval(req.id, approve = true) }.apply {
-            minHeight = ui.dp(64)
-            minimumHeight = ui.dp(64)
-        }
-        val deny = ui.pill(formatted.denyLabel, PillStyle.SECONDARY) { decideApproval(req.id, approve = false) }.apply {
-            minHeight = ui.dp(64)
-            minimumHeight = ui.dp(64)
-        }
-        card.addView(ui.row(approve, deny).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-        })
-        return card
-    }
-
-    private fun buildProposalCard(prop: PailaProposal): LinearLayout {
-        val card = ui.card(borderColor = palette.amber)
-        val safeName = prop.helperName
-            .replace(Regex("[\\r\\n\\t\\p{Cc}\\u202A-\\u202E\\u2066-\\u2069]+"), " ")
-            .trim()
-            .take(40)
-            .ifBlank { tr("Helfer", "Helper") }
-        val safeAction = prop.draftAction
-            .replace(Regex("[\\r\\n\\t\\p{Cc}\\u202A-\\u202E\\u2066-\\u2069]+"), " ")
-            .trim()
-            .take(400)
-            .trimEnd('.', '!', '?')
-        val caution = tr(
-            "Vorschlag von $safeName — nichts passiert ohne dein OK.",
-            "Suggestion from $safeName — nothing runs without your OK."
-        )
-        val promptTitle = tr(
-            "$safeName hat gesagt, ich würde $safeAction. Ist das okay?",
-            "$safeName said, I would $safeAction. Is that ok?"
-        )
-        card.addView(ui.banner("⚠  $caution"))
-        card.addView(ui.text(promptTitle, 20f, bold = true), ui.blockParams(bottomMarginDp = 16))
-        val approve = ui.pill(tr("Ja", "Yes"), PillStyle.PRIMARY) {
-            decideProposal(prop.id, approve = true)
-        }.apply {
-            minHeight = ui.dp(64)
-            minimumHeight = ui.dp(64)
-        }
-        val deny = ui.pill(tr("Nein", "No"), PillStyle.SECONDARY) {
-            decideProposal(prop.id, approve = false)
-        }.apply {
-            minHeight = ui.dp(64)
-            minimumHeight = ui.dp(64)
-        }
-        card.addView(ui.row(approve, deny).apply {
-            (layoutParams as LinearLayout.LayoutParams).bottomMargin = 0
-        })
-        return card
-    }
-
     private fun decideProposal(proposalId: String, approve: Boolean) {
         if (!decidingProposalIds.add(proposalId)) return
         usage.reached(if (approve) "decide.yes" else "decide.no")
@@ -1458,17 +1425,39 @@ class MainActivity : Activity() {
     }
 
     private fun decideApproval(approvalId: String, approve: Boolean) {
+        val controller = PailaBridgeService.activeApprovalController
         val gate = PailaBridgeService.activePolicyGate
-        if (gate == null) {
+        if (controller == null && gate == null) {
             showWhisper(tr("Ich starte noch — bitte gleich nochmal.", "Still starting up — please try again in a moment."))
             return
         }
-        val (_, token) = gate.decide(approvalId, approve)
+        val leaveForeground: () -> Boolean = {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val inLockTask = am != null && am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE
+            if (inLockTask) false else moveTaskToBack(true)
+        }
+        val outcome = controller?.decide(approvalId, approve, leaveForeground)
+            ?: gate!!.decide(approvalId, approve)
         usage.reached(if (approve) "decide.yes" else "decide.no")
-        when {
-            approve && token != null -> showWhisper(tr("Erledigt — ich mache das jetzt.", "Approved — going ahead now."))
-            approve -> showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
-            else -> showWhisper(tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it."))
+        when (outcome) {
+            is DecisionOutcome.Execute,
+            is DecisionOutcome.AwaitingBrain -> {
+                lastExecutingApprovalId = approvalId
+                showWhisper(tr("Genehmigt — wird ausgeführt…", "Approved — running now…"))
+            }
+            is DecisionOutcome.Denied ->
+                showWhisper(tr("Abgelehnt — ich mache das nicht.", "Declined — I won't do it."))
+            is DecisionOutcome.Paused ->
+                showWhisper(tr("Pausiert — PAILA zuerst fortsetzen.", "Resume PAILA first"))
+            is DecisionOutcome.NotFound ->
+                showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
+            is DecisionOutcome.AlreadyDecided -> {
+                if (outcome.request.status == ApprovalStatus.EXPIRED) {
+                    showWhisper(tr("Diese Anfrage ist leider abgelaufen.", "This request has already expired."))
+                } else {
+                    showWhisper(tr("Diese Anfrage wurde bereits entschieden.", "This request was already decided."))
+                }
+            }
         }
         refreshCurrentScreen()
     }

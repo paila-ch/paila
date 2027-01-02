@@ -36,6 +36,62 @@ function createMockBridgeServer() {
       return send(200, { approvals: [...approvals.values()] });
     }
 
+    if (req.method === 'POST' && req.url === '/approvals/request') {
+      if (auth !== `Bearer ${BRIDGE_TOKEN}`) {
+        return send(401, { error: 'Unauthorized' });
+      }
+      const { toolName, arguments: args = {}, source = 'untrusted' } = JSON.parse(bodyText);
+      const id = `apr_${crypto.randomBytes(6).toString('hex')}`;
+      const item = {
+        id,
+        toolName,
+        executor: 'brain',
+        source,
+        argsSummary: JSON.stringify(args),
+        status: 'pending',
+      };
+      approvals.set(id, item);
+      return send(202, { approval: item });
+    }
+
+    if (req.method === 'GET' && req.url.startsWith('/approvals/')) {
+      if (auth !== `Bearer ${BRIDGE_TOKEN}` && auth !== `Bearer ${OWNER_TOKEN}`) {
+        return send(401, { error: 'Unauthorized' });
+      }
+      const id = decodeURIComponent(req.url.slice('/approvals/'.length));
+      const item = approvals.get(id);
+      if (!item) return send(404, { error: 'Unknown approvalId' });
+      return send(200, item);
+    }
+
+    const actionMatch = req.method === 'POST' && req.url.match(/^\/approvals\/([^/]+)\/(claim|complete|cancel)$/);
+    if (actionMatch) {
+      if (auth !== `Bearer ${BRIDGE_TOKEN}`) {
+        return send(401, { error: 'Unauthorized' });
+      }
+      const id = decodeURIComponent(actionMatch[1]);
+      const action = actionMatch[2];
+      const item = approvals.get(id);
+      if (!item) return send(409, { error: 'Unknown approvalId' });
+      if (action === 'claim') {
+        if (item.status !== 'approved') return send(409, { error: 'Cannot claim' });
+        item.status = 'executing';
+        return send(200, { approval: item });
+      }
+      if (action === 'complete') {
+        if (item.status !== 'executing') return send(409, { error: 'Not executing' });
+        const { ok, result } = JSON.parse(bodyText);
+        item.status = ok ? 'executed' : 'failed';
+        item.result = result ?? {};
+        return send(200, { ok: true });
+      }
+      if (action === 'cancel') {
+        if (item.status !== 'pending') return send(409, { error: 'Not pending' });
+        item.status = 'denied';
+        return send(200, { ok: true });
+      }
+    }
+
     if (req.method === 'POST' && req.url === '/approvals/decide') {
       if (auth !== `Bearer ${OWNER_TOKEN}`) {
         return send(401, { error: 'Owner authorization required' });
@@ -43,10 +99,16 @@ function createMockBridgeServer() {
       const { approvalId, approve } = JSON.parse(bodyText);
       const item = approvals.get(approvalId);
       if (!item) return send(404, { error: 'Unknown approvalId' });
-      item.status = approve ? 'approved' : 'denied';
-      const token = approve ? `pat_${crypto.randomBytes(12).toString('hex')}` : undefined;
-      if (token) item._token = token;
-      return send(200, { approval: item, ...(token ? { approvalToken: token } : {}) });
+      if (item.status !== 'pending') return send(409, { error: 'Already decided', approval: item });
+      if (!approve) {
+        item.status = 'denied';
+      } else if (item.executor === 'brain') {
+        item.status = 'approved';
+      } else {
+        item.status = 'executed';
+        item.result = { ok: true, mode: 'sip', number: item._args?.number || '' };
+      }
+      return send(200, { approval: item });
     }
 
     if (req.method === 'POST' && req.url === '/mcp') {
@@ -107,36 +169,17 @@ function createMockBridgeServer() {
           });
         }
         if (name === 'phone.call_place') {
-          if (meta.approvalId && meta.approvalToken) {
-            const item = approvals.get(meta.approvalId);
-            if (item && item.status === 'approved' && item._token === meta.approvalToken) {
-              item.status = 'consumed';
-              const payload = { ok: true, mode: 'sip', number: args.number };
-              return send(200, {
-                jsonrpc: '2.0',
-                id: rpc.id,
-                result: {
-                  content: [{ type: 'text', text: JSON.stringify(payload) }],
-                  structuredContent: payload,
-                  isError: false,
-                },
-              });
-            }
-            const denied = { status: 'denied', reason: 'Invalid approval' };
-            return send(200, {
-              jsonrpc: '2.0',
-              id: rpc.id,
-              result: {
-                content: [{ type: 'text', text: JSON.stringify(denied) }],
-                structuredContent: denied,
-                isError: true,
-              },
-            });
-          }
           const id = `apr_${crypto.randomBytes(6).toString('hex')}`;
-          const reqObj = { id, toolName: name, status: 'pending', source: meta.source || 'trusted' };
+          const reqObj = {
+            id,
+            toolName: name,
+            executor: 'bridge',
+            status: 'pending',
+            source: meta.source || 'trusted',
+            _args: args,
+          };
           approvals.set(id, reqObj);
-          const payload = { status: 'approval_required', approval: reqObj };
+          const payload = { status: 'approval_required', approval: { id, toolName: name, executor: 'bridge', status: 'pending', source: reqObj.source } };
           return send(200, {
             jsonrpc: '2.0',
             id: rpc.id,
@@ -199,7 +242,7 @@ describe('Phase 1: PailaMcpClient + Hardware Bridge Contract', () => {
     });
   });
 
-  it('executes Tier 0 autonomous tool and completes Tier 2 owner approval round-trip', async () => {
+  it('executes Tier 0 autonomous tool and completes Tier 2 and external approval lifecycles without tokens', async () => {
     const agentClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN });
     const ownerClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN, ownerToken: OWNER_TOKEN });
 
@@ -217,27 +260,31 @@ describe('Phase 1: PailaMcpClient + Hardware Bridge Contract', () => {
     // Agent without ownerToken cannot approve
     await assert.rejects(() => agentClient.decideApproval(approvalId, true), BridgeError);
 
-    // Owner approves and receives single-use approvalToken
+    // Owner approves; response contains no approvalToken / pat_
     const decision = await ownerClient.decideApproval(approvalId, true);
-    assert.ok(decision.approvalToken.startsWith('pat_'));
+    assert.equal(decision.approvalToken, undefined);
+    assert.equal(decision.approval.status, 'executed');
 
-    // Retry with approval succeeds
-    const second = await agentClient.callTool(
-      'phone.call_place',
-      { number: '+41310000000' },
-      { approvalId, approvalToken: decision.approvalToken }
-    );
-    assert.equal(second.ok, true);
-    assert.equal(second.data.number, '+41310000000');
+    const detail = await agentClient.getApproval(approvalId);
+    assert.equal(detail.status, 'executed');
+    assert.equal(detail.result.number, '+41310000000');
 
-    // Replay with consumed token is denied
-    const replay = await agentClient.callTool(
-      'phone.call_place',
-      { number: '+41310000000' },
-      { approvalId, approvalToken: decision.approvalToken }
-    );
-    assert.equal(replay.ok, false);
-    assert.equal(replay.denied, true);
+    // External Brain approval lifecycle: request -> decide -> claim (once) -> complete
+    const extReq = await agentClient.requestApproval({
+      toolName: 'paila.gmail_send',
+      arguments: { to: 'a@b.ch', subject: 'Hi', body: 'Hello' },
+      source: 'untrusted',
+    });
+    assert.equal(extReq.status, 'pending');
+    const extDecided = await ownerClient.decideApproval(extReq.id, true);
+    assert.equal(extDecided.approval.status, 'approved');
+    const claimed = await agentClient.claimApproval(extReq.id);
+    assert.equal(claimed.status, 'executing');
+    await assert.rejects(() => agentClient.claimApproval(extReq.id), (err) => err.status === 409);
+    await agentClient.completeApproval(extReq.id, { ok: true, result: { messageId: 'm1' } });
+    const extDetail = await agentClient.getApproval(extReq.id);
+    assert.equal(extDetail.status, 'executed');
+    assert.equal(extDetail.result.messageId, 'm1');
 
     // Owner-only client (without bridgeToken) can list approvals
     const ownerOnlyClient = new PailaMcpClient({ baseUrl, ownerToken: OWNER_TOKEN });
@@ -251,7 +298,7 @@ describe('Phase 1: PailaMcpClient + Hardware Bridge Contract', () => {
     assert.equal(failedTool.isError, true);
   });
 
-  it('supports ping, deny, untrusted source metadata, error mapping, and validation', async () => {
+  it('supports ping, deny, cancel, untrusted source metadata, error mapping, and validation', async () => {
     const agentClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN });
     const ownerClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN, ownerToken: OWNER_TOKEN });
 
@@ -279,6 +326,11 @@ describe('Phase 1: PailaMcpClient + Hardware Bridge Contract', () => {
     const denied = await ownerClient.decideApproval(pending.data.approval.id, false);
     assert.equal(denied.approval.status, 'denied');
     assert.equal(denied.approvalToken, undefined);
+
+    // Cancel pending approval
+    const ext2 = await agentClient.requestApproval({ toolName: 'paila.telegram_send', arguments: { text: 'hi' } });
+    await agentClient.cancelApproval(ext2.id);
+    assert.equal((await agentClient.getApproval(ext2.id)).status, 'denied');
   });
 
   it('executes bridge CLI commands including --key=value flags and exit codes', async () => {
@@ -321,22 +373,8 @@ describe('Phase 1: PailaMcpClient + Hardware Bridge Contract', () => {
       ['bridge-client/src/cli.mjs', 'approve', pendingResult.data.approval.id],
       { env }
     );
-    const { approvalToken } = JSON.parse(approveOut);
-    assert.ok(approvalToken.startsWith('pat_'));
-
-    const { stdout: replayOut } = await execFileAsync(
-      'node',
-      [
-        'bridge-client/src/cli.mjs',
-        'call',
-        'phone.call_place',
-        '{"number":"+41315550000"}',
-        `--approval-id=${pendingResult.data.approval.id}`,
-        '--approval-token',
-        approvalToken,
-      ],
-      { env }
-    );
-    assert.equal(JSON.parse(replayOut).ok, true);
+    const decided = JSON.parse(approveOut);
+    assert.equal(decided.approvalToken, undefined);
+    assert.equal(decided.approval.status, 'executed');
   });
 });

@@ -3,32 +3,41 @@ package io.paila.bridge
 import io.paila.bridge.mcp.McpServer
 import io.paila.bridge.mcp.ToolDefinition
 import io.paila.bridge.mcp.ToolRegistry
+import io.paila.bridge.policy.ApprovalStatus
 import io.paila.bridge.policy.CapabilityTier
 import io.paila.bridge.policy.PolicyGate
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class McpServerTest {
 
     private lateinit var server: McpServer
     private lateinit var registry: ToolRegistry
+    private lateinit var gate: PolicyGate
     private val bridgeToken = "bridge_secret_token_123"
     private val ownerToken = "owner_secret_token_456"
     @Volatile private var simulatedActivePackage: String? = "com.whatsapp"
+    private val callExecutions = AtomicInteger(0)
+    @Volatile private var lastExecutedCallArgs: JSONObject? = null
 
     @Before
     fun setUp() {
         simulatedActivePackage = "com.whatsapp"
-        val gate = PolicyGate()
+        callExecutions.set(0)
+        lastExecutedCallArgs = null
+        gate = PolicyGate()
         registry = ToolRegistry(
             policyGate = gate,
             activePackageProvider = { simulatedActivePackage },
@@ -55,7 +64,11 @@ class McpServerTest {
                 description = "Call",
                 tier = CapabilityTier.TIER_2_APPROVAL,
                 inputSchema = JSONObject().put("type", "object"),
-                handler = { args -> JSONObject().put("placed", true).put("number", args.optString("number")) }
+                handler = { args ->
+                    callExecutions.incrementAndGet()
+                    lastExecutedCallArgs = JSONObject(args.toString())
+                    JSONObject().put("placed", true).put("number", args.optString("number"))
+                }
             )
         )
         registry.register(
@@ -82,11 +95,42 @@ class McpServerTest {
                 handler = { args -> JSONObject().put("ok", true).put("pkg", args.optString("packageName")) }
             )
         )
+        registry.register(
+            ToolDefinition(
+                name = "phone.batch",
+                description = "Batch",
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
+                inputSchema = JSONObject().put("type", "object"),
+                contextHandler = { args, context ->
+                    val calls = args.optJSONArray("calls") ?: JSONArray()
+                    val results = JSONArray()
+                    var allOk = true
+                    for (i in 0 until calls.length()) {
+                        val item = calls.getJSONObject(i)
+                        val res = registry.execute(
+                            item.getString("tool"),
+                            item.optJSONObject("arguments") ?: JSONObject(),
+                            JSONObject().put("source", context.source)
+                        )
+                        if (!res.ok) allOk = false
+                        results.put(JSONObject().put("tool", item.getString("tool")).put("ok", res.ok).put("result", res.payload))
+                    }
+                    JSONObject().put("ok", allOk).put("results", results)
+                }
+            )
+        )
         server = McpServer(
             registry = registry,
             bridgeToken = bridgeToken,
             ownerToken = ownerToken,
-            port = 0
+            port = 0,
+            onApproved = { req ->
+                val t = Thread {
+                    registry.executeApproved(req)
+                }
+                t.isDaemon = true
+                t.start()
+            }
         )
         server.start()
     }
@@ -118,7 +162,7 @@ class McpServerTest {
         val (code1, body1) = http("POST", "/mcp", bridgeToken, listReq)
         assertEquals(200, code1)
         val tools = JSONObject(body1).getJSONObject("result").getJSONArray("tools")
-        assertEquals(4, tools.length())
+        assertEquals(5, tools.length())
 
         val callReq = JSONObject()
             .put("jsonrpc", "2.0")
@@ -134,8 +178,8 @@ class McpServerTest {
     }
 
     @Test
-    fun tier2RequiresSeparateOwnerTokenToApproveAndThenSucceeds() {
-        val callArgs = JSONObject().put("number", "+41311234567")
+    fun tier2ExecutesOnceWithStoredArgsOnOwnerDecideAndNeverReturnsPatTokens() {
+        val callArgs = JSONObject().put("number", "+41311234567").put("mode", "sip")
         val callReq = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 3)
@@ -145,24 +189,46 @@ class McpServerTest {
 
         val (code1, body1) = http("POST", "/mcp", bridgeToken, callReq)
         assertEquals(200, code1)
+        assertFalse(body1.contains("pat_"))
         val structured = JSONObject(body1).getJSONObject("result").getJSONObject("structuredContent")
         assertEquals("approval_required", structured.getString("status"))
         val approvalId = structured.getJSONObject("approval").getString("id")
 
-        // Bridge token MUST NOT be able to self-approve!
+        // Bridge token MUST NOT be able to decide approvals!
         val decideBody = JSONObject().put("approvalId", approvalId).put("approve", true).toString()
         val (forbiddenCode, _) = http("POST", "/approvals/decide", bridgeToken, decideBody)
         assertEquals(401, forbiddenCode)
 
-        // Owner token approves and gets single-use token
+        // Owner token approves; no approvalToken in response; handler executes once asynchronously
         val (approveCode, approveBody) = http("POST", "/approvals/decide", ownerToken, decideBody)
         assertEquals(200, approveCode)
-        val approvalToken = JSONObject(approveBody).optString("approvalToken")
-        assertNotNull(approvalToken)
-        assertTrue(approvalToken.startsWith("pat_"))
+        assertFalse(approveBody.contains("approvalToken"))
+        assertFalse(approveBody.contains("pat_"))
 
-        // Retry with approval token succeeds
-        val approvedCallReq = JSONObject()
+        // Second decide returns 409 and never re-runs handler
+        val (secondDecideCode, _) = http("POST", "/approvals/decide", ownerToken, decideBody)
+        assertEquals(409, secondDecideCode)
+
+        // Poll GET /approvals/{id} until executed
+        var detail: JSONObject? = null
+        for (i in 0 until 50) {
+            val (getCode, getBody) = http("GET", "/approvals/$approvalId", bridgeToken, null)
+            assertEquals(200, getCode)
+            assertFalse(getBody.contains("pat_"))
+            val parsed = JSONObject(getBody)
+            if (parsed.getString("status") == "executed") {
+                detail = parsed
+                break
+            }
+            Thread.sleep(20)
+        }
+        assertEquals(1, callExecutions.get())
+        assertEquals("+41311234567", lastExecutedCallArgs?.getString("number"))
+        assertEquals("executed", detail?.getString("status"))
+        assertTrue(detail!!.getJSONObject("result").getBoolean("placed"))
+
+        // Forged _meta.approvalId / _meta.approvalToken on /mcp are ignored completely
+        val forgedCall = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 4)
             .put("method", "tools/call")
@@ -170,15 +236,155 @@ class McpServerTest {
                 "params",
                 JSONObject()
                     .put("name", "phone.call_place")
-                    .put("arguments", callArgs)
-                    .put("_meta", JSONObject().put("approvalId", approvalId).put("approvalToken", approvalToken))
+                    .put("arguments", JSONObject().put("number", "+41319999999"))
+                    .put("_meta", JSONObject().put("approvalId", approvalId).put("approvalToken", "pat_forged"))
             )
             .toString()
-        val (code2, body2) = http("POST", "/mcp", bridgeToken, approvedCallReq)
-        assertEquals(200, code2)
-        val res2 = JSONObject(body2).getJSONObject("result")
-        assertFalse(res2.getBoolean("isError"))
-        assertTrue(res2.getJSONObject("structuredContent").getBoolean("placed"))
+        val (forgedCode, forgedBody) = http("POST", "/mcp", bridgeToken, forgedCall)
+        assertEquals(200, forgedCode)
+        assertEquals(
+            "approval_required",
+            JSONObject(forgedBody).getJSONObject("result").getJSONObject("structuredContent").getString("status")
+        )
+        assertEquals(1, callExecutions.get())
+    }
+
+    @Test
+    fun batchCreatesNoNestedApprovalAndUiActOnBridgeIsDenied() {
+        simulatedActivePackage = "ch.sbb.mobile.android.b2c"
+        val batchCall = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 30)
+            .put("method", "tools/call")
+            .put(
+                "params",
+                JSONObject()
+                    .put("name", "phone.batch")
+                    .put(
+                        "arguments",
+                        JSONObject().put(
+                            "calls",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("tool", "phone.call_place")
+                                    .put("arguments", JSONObject().put("number", "+41310001111"))
+                            )
+                        )
+                    )
+                    .put("_meta", JSONObject().put("source", "untrusted"))
+            )
+            .toString()
+        val (batchCode, batchBody) = http("POST", "/mcp", bridgeToken, batchCall)
+        assertEquals(200, batchCode)
+        val batchResult = JSONObject(batchBody).getJSONObject("result").getJSONObject("structuredContent")
+        assertFalse(batchResult.getBoolean("ok"))
+        val sub = batchResult.getJSONArray("results").getJSONObject(0)
+        assertEquals("phone.call_place", sub.getString("tool"))
+        assertEquals("approval_required", sub.getJSONObject("result").getString("status"))
+        // Only one approval created (for the sub-call), never a nested approval for phone.batch
+        val pending = gate.listApprovals(onlyPending = true)
+        assertEquals(1, pending.size)
+        assertEquals("phone.call_place", pending[0].toolName)
+
+        // ui_act when io.paila.bridge is in front is denied without creating an approval
+        simulatedActivePackage = "io.paila.bridge"
+        val spoofedUiAct = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", 31)
+            .put("method", "tools/call")
+            .put(
+                "params",
+                JSONObject()
+                    .put("name", "phone.ui_act")
+                    .put(
+                        "arguments",
+                        JSONObject()
+                            .put("action", "click_text")
+                            .put("text", "Approve")
+                            .put("packageName", "com.whatsapp")
+                    )
+                    .put("_meta", JSONObject().put("source", "trusted"))
+            )
+            .toString()
+        val (uiCode, uiBody) = http("POST", "/mcp", bridgeToken, spoofedUiAct)
+        assertEquals(200, uiCode)
+        assertEquals(
+            "denied",
+            JSONObject(uiBody).getJSONObject("result").getJSONObject("structuredContent").getString("status")
+        )
+        assertEquals(1, gate.listApprovals(onlyPending = true).size)
+    }
+
+    @Test
+    fun externalApprovalLifecycleEndpointsWorkAndEnforcePauseAndSingleClaim() {
+        val reqBody = JSONObject()
+            .put("toolName", "paila.gmail_send")
+            .put("arguments", JSONObject().put("to", "a@b.ch").put("subject", "Hi").put("body", "ok"))
+            .put("source", "untrusted")
+            .toString()
+
+        // Owner token cannot request external approval
+        val (unauthReqCode, _) = http("POST", "/approvals/request", ownerToken, reqBody)
+        assertEquals(401, unauthReqCode)
+
+        val (reqCode, reqResp) = http("POST", "/approvals/request", bridgeToken, reqBody)
+        assertEquals(202, reqCode)
+        val approvalId = JSONObject(reqResp).getJSONObject("approval").getString("id")
+
+        // Claim before approval -> 409
+        val (earlyClaimCode, _) = http("POST", "/approvals/$approvalId/claim", bridgeToken, "{}")
+        assertEquals(409, earlyClaimCode)
+
+        // Owner approves -> status becomes approved
+        val (decideCode, decideResp) = http(
+            "POST",
+            "/approvals/decide",
+            ownerToken,
+            JSONObject().put("approvalId", approvalId).put("approve", true).toString()
+        )
+        assertEquals(200, decideCode)
+        assertEquals("approved", JSONObject(decideResp).getJSONObject("approval").getString("status"))
+        assertFalse(decideResp.contains("pat_"))
+
+        // Paused blocks claim -> 409
+        gate.paused = true
+        val (pausedClaimCode, _) = http("POST", "/approvals/$approvalId/claim", bridgeToken, "{}")
+        assertEquals(409, pausedClaimCode)
+        val (pausedReqCode, _) = http("POST", "/approvals/request", bridgeToken, reqBody)
+        assertEquals(409, pausedReqCode)
+        gate.paused = false
+
+        // Claim succeeds once, second claim returns 409
+        val (claimCode1, claimResp1) = http("POST", "/approvals/$approvalId/claim", bridgeToken, "{}")
+        assertEquals(200, claimCode1)
+        assertEquals("executing", JSONObject(claimResp1).getJSONObject("approval").getString("status"))
+        val (claimCode2, _) = http("POST", "/approvals/$approvalId/claim", bridgeToken, "{}")
+        assertEquals(409, claimCode2)
+
+        // Complete succeeds once, second complete returns 409
+        val compBody = JSONObject().put("ok", true).put("result", JSONObject().put("messageId", "m1")).toString()
+        val (compCode1, _) = http("POST", "/approvals/$approvalId/complete", bridgeToken, compBody)
+        assertEquals(200, compCode1)
+        val (compCode2, _) = http("POST", "/approvals/$approvalId/complete", bridgeToken, compBody)
+        assertEquals(409, compCode2)
+
+        // GET /approvals/{id} includes result, GET /approvals does not
+        val (detailCode, detailBody) = http("GET", "/approvals/$approvalId", bridgeToken, null)
+        assertEquals(200, detailCode)
+        assertEquals("m1", JSONObject(detailBody).getJSONObject("result").getString("messageId"))
+
+        val (listCode, listBody) = http("GET", "/approvals", bridgeToken, null)
+        assertEquals(200, listCode)
+        assertFalse(listBody.contains("messageId"))
+
+        // Cancel on pending approval works once
+        val (reqCode2, reqResp2) = http("POST", "/approvals/request", bridgeToken, reqBody)
+        assertEquals(202, reqCode2)
+        val id2 = JSONObject(reqResp2).getJSONObject("approval").getString("id")
+        val (cancelCode1, _) = http("POST", "/approvals/$id2/cancel", bridgeToken, "{}")
+        assertEquals(200, cancelCode1)
+        val (cancelCode2, _) = http("POST", "/approvals/$id2/cancel", bridgeToken, "{}")
+        assertEquals(409, cancelCode2)
     }
 
     @Test
@@ -205,7 +411,6 @@ class McpServerTest {
         val structured = JSONObject(body).getJSONObject("result").getJSONObject("structuredContent")
         assertEquals("approval_required", structured.getString("status"))
 
-        // Unresolved notification key also strips spoofed packageName and fails closed
         val unresolvedSpoofed = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 6)
@@ -230,38 +435,11 @@ class McpServerTest {
     }
 
     @Test
-    fun uiActBlocksCallerPackageSpoofingAndHandlerErrorsSetIsErrorFlag() {
-        simulatedActivePackage = "io.paila.bridge"
-        val spoofedUiAct = JSONObject()
-            .put("jsonrpc", "2.0")
-            .put("id", 7)
-            .put("method", "tools/call")
-            .put(
-                "params",
-                JSONObject()
-                    .put("name", "phone.ui_act")
-                    .put(
-                        "arguments",
-                        JSONObject()
-                            .put("action", "click_text")
-                            .put("text", "Approve")
-                            .put("packageName", "com.whatsapp")
-                    )
-            )
-            .toString()
-        val (code1, body1) = http("POST", "/mcp", bridgeToken, spoofedUiAct)
-        assertEquals(200, code1)
-        assertEquals(
-            "approval_required",
-            JSONObject(body1).getJSONObject("result").getJSONObject("structuredContent").getString("status")
-        )
-
-        // JSON-RPC notification without id returns 202 Accepted
+    fun handlerErrorsSetIsErrorFlagAndNotificationsReturn202() {
         val notif = JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized").toString()
         val (notifCode, _) = http("POST", "/mcp", bridgeToken, notif)
         assertEquals(202, notifCode)
 
-        // Handler returning ok=false surfaces isError=true
         val failCall = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 8)
@@ -285,7 +463,6 @@ class McpServerTest {
         val (ownerCode, _) = http("POST", "/mcp", ownerToken, listReq)
         assertEquals(401, ownerCode)
 
-        // Declared Content-Length above the limit is rejected before the body is read.
         java.net.Socket("127.0.0.1", server.boundPort).use { s ->
             s.soTimeout = 5000
             val head = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $bridgeToken\r\n" +
@@ -398,11 +575,9 @@ class McpServerTest {
         assertEquals(200, pingCode)
         assertTrue(JSONObject(pingBody).has("result"))
 
-        // Unauthenticated GET /approvals rejected
         val (unauthCode, _) = http("GET", "/approvals", null, null)
         assertEquals(401, unauthCode)
 
-        // Create approval request then deny it
         val callReq = JSONObject()
             .put("jsonrpc", "2.0")
             .put("id", 13)
@@ -412,25 +587,23 @@ class McpServerTest {
         val (_, callBody) = http("POST", "/mcp", bridgeToken, callReq)
         val approvalId = JSONObject(callBody).getJSONObject("result").getJSONObject("structuredContent").getJSONObject("approval").getString("id")
 
-        // GET /approvals works with bridgeToken and never exposes tokenHash/approvalToken
         val (listCode, listBody) = http("GET", "/approvals", bridgeToken, null)
         assertEquals(200, listCode)
         val approvals = JSONObject(listBody).getJSONArray("approvals")
         assertTrue(approvals.length() >= 1)
-        assertFalse(listBody.contains("tokenHash"))
+        assertFalse(listBody.contains("pat_"))
 
-        // Deny with ownerToken
         val (denyCode, denyBody) = http("POST", "/approvals/decide", ownerToken, JSONObject().put("approvalId", approvalId).put("approve", false).toString())
         assertEquals(200, denyCode)
-        val denyJson = JSONObject(denyBody)
-        assertFalse(denyJson.has("approvalToken"))
-        assertEquals("denied", denyJson.getJSONObject("approval").getString("status"))
+        assertFalse(denyBody.contains("pat_"))
+        assertEquals("denied", JSONObject(denyBody).getJSONObject("approval").getString("status"))
 
-        // Unknown approvalId -> 404; invalid body -> 400
         val (notFoundCode, _) = http("POST", "/approvals/decide", ownerToken, JSONObject().put("approvalId", "apr_missing").put("approve", true).toString())
         assertEquals(404, notFoundCode)
         val (badDecideCode, _) = http("POST", "/approvals/decide", ownerToken, "{bad json")
         assertEquals(400, badDecideCode)
+        val (missingDetailCode, _) = http("GET", "/approvals/apr_missing", bridgeToken, null)
+        assertEquals(404, missingDetailCode)
     }
 
     @Test
@@ -454,22 +627,6 @@ class McpServerTest {
         val (code2, body2) = http("POST", "/mcp", bridgeToken, badArgsReq)
         assertEquals(200, code2)
         assertEquals(-32602, JSONObject(body2).getJSONObject("error").getInt("code"))
-
-        val nullMetaFields = JSONObject()
-            .put("jsonrpc", "2.0")
-            .put("id", 16)
-            .put("method", "tools/call")
-            .put(
-                "params",
-                JSONObject()
-                    .put("name", "phone.call_place")
-                    .put("arguments", JSONObject().put("number", "+41310000001"))
-                    .put("_meta", JSONObject().put("approvalId", JSONObject.NULL).put("approvalToken", JSONObject.NULL))
-            )
-            .toString()
-        val (code3, body3) = http("POST", "/mcp", bridgeToken, nullMetaFields)
-        assertEquals(200, code3)
-        assertEquals("approval_required", JSONObject(body3).getJSONObject("result").getJSONObject("structuredContent").getString("status"))
     }
 
     @Test
@@ -487,7 +644,6 @@ class McpServerTest {
             assertTrue(responseText, responseText.contains("\"id\":17"))
         }
 
-        // Oversized chunked payload -> 413
         java.net.Socket("127.0.0.1", server.boundPort).use { s ->
             s.soTimeout = 5000
             val oversizedHex = (256 * 1024 + 10).toString(16)
@@ -498,7 +654,6 @@ class McpServerTest {
             assertTrue(statusLine, statusLine.startsWith("HTTP/1.1 413"))
         }
 
-        // Both Content-Length and Transfer-Encoding -> 400
         java.net.Socket("127.0.0.1", server.boundPort).use { s ->
             s.soTimeout = 5000
             val req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer $bridgeToken\r\n" +

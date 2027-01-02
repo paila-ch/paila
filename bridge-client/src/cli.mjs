@@ -5,7 +5,7 @@ const USAGE = `PAILA Bridge CLI
 Usage:
   node bridge-client/src/cli.mjs health
   node bridge-client/src/cli.mjs tools
-  node bridge-client/src/cli.mjs call <toolName> [jsonArgs] [--source trusted|untrusted] [--approval-id <id>] [--approval-token <tok>]
+  node bridge-client/src/cli.mjs call <toolName> [jsonArgs] [--source trusted|untrusted]
       (without --source trusted, the bridge treats the call as untrusted and Tier 1 tools need approval)
   node bridge-client/src/cli.mjs approvals
   node bridge-client/src/cli.mjs approve <approvalId>
@@ -81,8 +81,6 @@ async function main() {
       }
       const meta = {};
       if (flags.source) meta.source = String(flags.source);
-      if (flags['approval-id']) meta.approvalId = String(flags['approval-id']);
-      if (flags['approval-token']) meta.approvalToken = String(flags['approval-token']);
       const res = await client.callTool(toolName, rawArgs, meta);
       console.log(JSON.stringify(res, null, 2));
       process.exitCode = res.ok ? 0 : 1;

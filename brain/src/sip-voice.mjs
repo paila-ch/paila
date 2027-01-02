@@ -42,9 +42,15 @@ export class SipVoiceCoordinator {
   #cfg;
   #bridgeClient;
   #transport;
+  #approvalCoordinator;
   #sessions = new Map();
 
-  constructor({ config = {}, bridgeClient, transport = new DryRunSipTransport() } = {}) {
+  constructor({
+    config = {},
+    bridgeClient,
+    transport = new DryRunSipTransport(),
+    approvalCoordinator = null,
+  } = {}) {
     if (!bridgeClient) throw new TypeError('bridgeClient is required');
     this.#cfg = {
       enabled: Boolean(config.enabled),
@@ -55,12 +61,15 @@ export class SipVoiceCoordinator {
     };
     this.#bridgeClient = bridgeClient;
     this.#transport = transport;
+    this.#approvalCoordinator = approvalCoordinator;
   }
 
   /**
    * Place an outbound SIP call. Always gates through `phone.call_place` on `paila-bridge`.
+   * When the bridge requires owner approval, tracks it with `execute = null` and dials once
+   * the bridge reports `EXECUTED`.
    */
-  async placeOutboundCall(number, { source = 'trusted', approvalId = null, approvalToken = null } = {}) {
+  async placeOutboundCall(number, { source = 'trusted', orderId = null } = {}) {
     if (!this.#cfg.enabled) {
       return { ok: false, state: 'disabled', error: 'SIP calling is disabled in config' };
     }
@@ -70,30 +79,42 @@ export class SipVoiceCoordinator {
     }
 
     const safeSource = source === 'trusted' ? 'trusted' : 'untrusted';
-    const meta = { source: safeSource };
-    if (approvalId) {
-      meta.approvalId = String(approvalId);
-    }
-    if (approvalToken) {
-      meta.approvalToken = String(approvalToken);
-    }
-
     const gateRes = await this.#bridgeClient.callTool(
       'phone.call_place',
       { number: normalized, mode: 'sip' },
-      meta
+      { source: safeSource }
     );
 
     if (!gateRes.ok) {
+      const approval = gateRes.data?.approval || null;
+      if (gateRes.approvalRequired && approval && this.#approvalCoordinator) {
+        let dialed = false;
+        this.#approvalCoordinator.track({
+          approval,
+          orderId,
+          execute: null,
+          onApprovalExecuted: async () => {
+            if (dialed) return null;
+            dialed = true;
+            const session = await this.#dialSip(normalized, safeSource);
+            return { ok: true, text: `SIP call placed to ${normalized} (${session.sessionId}).` };
+          },
+        });
+      }
       return {
         ok: false,
         state: gateRes.approvalRequired ? 'pending_approval' : 'denied',
         approvalRequired: gateRes.approvalRequired,
-        approval: gateRes.data?.approval || null,
+        approval,
         reason: gateRes.data?.reason || gateRes.data?.error || 'Blocked by PolicyGate',
       };
     }
 
+    const session = await this.#dialSip(normalized, safeSource);
+    return { ok: true, session };
+  }
+
+  async #dialSip(normalized, safeSource) {
     const sessionId = `sip_${crypto.randomBytes(6).toString('hex')}`;
     const dialRes = await this.#transport.dial({
       sessionId,
@@ -112,7 +133,7 @@ export class SipVoiceCoordinator {
       startedAtMs: Date.now(),
     };
     this.#sessions.set(sessionId, session);
-    return { ok: true, session };
+    return session;
   }
 
   /**

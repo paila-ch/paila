@@ -626,4 +626,35 @@ class PailaHumanFormatterTest {
             assertEquals(it, null, PailaHumanFormatter.detectSpeechLanguage(it))
         }
     }
+
+    @Test
+    fun formatsBrainExternalApprovalPromptsInGermanAndEnglish() {
+        val mailDe = PailaHumanFormatter.formatApprovalPrompt(
+            "paila.gmail_send",
+            summary("to" to "bob@example.com", "subject" to "Hallo", "body" to "Wie gehts?"),
+            "untrusted",
+            UiLocale.DE
+        )
+        assertEquals("Darf ich eine E-Mail an bob@example.com senden?", mailDe.title)
+        assertTrue(mailDe.isUntrustedWarning)
+        assertTrue(mailDe.detail.contains("Betreff: Hallo"))
+
+        val tgEn = PailaHumanFormatter.formatApprovalPrompt(
+            "paila.telegram_send",
+            summary("recipient" to "Julia", "text" to "Arriving soon"),
+            "trusted",
+            UiLocale.EN
+        )
+        assertEquals("May I send a Telegram message to Julia?", tgEn.title)
+        assertEquals("“Arriving soon”", tgEn.detail)
+
+        val gApiDe = PailaHumanFormatter.formatApprovalPrompt(
+            "paila.google_api",
+            summary("method" to "post", "url" to "https://www.googleapis.com/calendar/v3/calendars/primary/events?alt=json"),
+            "untrusted",
+            UiLocale.DE
+        )
+        assertEquals("Darf ich eine Google-Anfrage ausführen?", gApiDe.title)
+        assertTrue(gApiDe.detail.contains("POST www.googleapis.com/calendar/v3/calendars/primary/events"))
+    }
 }

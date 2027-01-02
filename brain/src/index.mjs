@@ -11,6 +11,7 @@ import { IntelligenceRouter } from './router.mjs';
 import { EdgeVoicePipeline, detectWakeWord } from './edge-voice.mjs';
 import { SipVoiceCoordinator } from './sip-voice.mjs';
 import { ApprovalRelay } from './approval-relay.mjs';
+import { ApprovalCoordinator } from './approval-coordinator.mjs';
 import { BrainHeartbeat } from './heartbeat.mjs';
 import { OrderStore, isSyntheticVoicePromptText } from './order-store.mjs';
 import { ProposalStore, MAX_PENDING_PER_HELPER } from './proposal-store.mjs';
@@ -50,7 +51,7 @@ Usage:
   node brain/src/index.mjs --daemon
   node brain/src/index.mjs --recall "<query>"
   node brain/src/index.mjs --voice "<transcript>" [--speak]
-  node brain/src/index.mjs --sip-call <number> [--approval-id <id>] [--approval-token <tok>]`;
+  node brain/src/index.mjs --sip-call <number>`;
 
 const TICK_LOG_KEEPALIVE_MS = 30 * 60 * 1000;
 const SUPPORT_HUB_TIMEOUT_MS = 75_000;
@@ -126,8 +127,57 @@ export function createBrainRuntime(
   const modeController = new ModeController(cfg.mode);
   const router = new IntelligenceRouter({ memory, llmClient: llmClient ?? createHttpLlmClient(cfg.llm) });
   const voice = new EdgeVoicePipeline({ config: cfg.edgeVoice, bridgeClient });
-  const sip = new SipVoiceCoordinator({ config: cfg.sip, bridgeClient });
-  const approvalRelay = new ApprovalRelay({ config: cfg.ownerApproval });
+  const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
+  for (const stale of orderStore.listOrders({ limit: 100 })) {
+    if (stale.status === 'waiting_approval') {
+      try {
+        orderStore.addStep(stale.id, { label: 'Interrupted by restart', ok: false });
+        orderStore.appendMessage(stale.id, {
+          role: 'assistant',
+          text: 'Interrupted, please ask again.',
+          untrusted: true,
+        });
+        orderStore.updateOrder(stale.id, {
+          status: 'error',
+          summary: 'interrupted, please ask again',
+          pendingApprovalIds: [],
+        });
+      } catch {
+        // Ignore recovery errors
+      }
+    }
+  }
+  let telegramChannel = null;
+  const approvalRelay = new ApprovalRelay({
+    config: cfg.ownerApproval,
+    notifyFn: async (payload) => {
+      const tgStatus = telegramChannel?.getStatus?.();
+      if (!tgStatus?.configured || !tgStatus?.paired || !tgStatus?.ownerChatId) {
+        return { skipped: true };
+      }
+      const res = await telegramChannel.sendMessage(tgStatus.ownerChatId, payload.text);
+      if (res && res.ok === false) {
+        throw new Error(res.error || 'Telegram notification delivery failed');
+      }
+      return { ok: true };
+    },
+  });
+  const approvalCoordinator = new ApprovalCoordinator({
+    bridgeClient,
+    orderStore,
+    approvalRelay,
+    notifyOwner: async (text) => {
+      const tgStatus = telegramChannel?.getStatus?.();
+      if (tgStatus?.configured && tgStatus?.paired && tgStatus?.ownerChatId) {
+        await telegramChannel.sendMessage(tgStatus.ownerChatId, text);
+      }
+    },
+  });
+  const sip = new SipVoiceCoordinator({
+    config: cfg.sip,
+    bridgeClient,
+    approvalCoordinator,
+  });
   const heartbeat = new BrainHeartbeat({
     bridgeClient,
     memory,
@@ -137,7 +187,6 @@ export function createBrainRuntime(
     voice,
   });
 
-  const orderStore = new OrderStore({ stateDir: cfg.stateDir }).load();
   const proposalStore = new ProposalStore({ stateDir: cfg.stateDir }).load();
   const uiProfileStore = new UiProfileStore({ stateDir: cfg.stateDir }).load();
   if (cfg.tolino?.configError) {
@@ -208,6 +257,7 @@ export function createBrainRuntime(
   let inFlightAbortController = null;
   const isOrderBusy = () => Boolean(inFlightOrderId);
   const cancelOrder = (orderId) => {
+    approvalCoordinator.cancelForOrder(orderId).catch(() => {});
     if (inFlightOrderId === orderId && inFlightAbortController) {
       try {
         inFlightAbortController.abort(new Error('Cancelled by user'));
@@ -773,7 +823,7 @@ export function createBrainRuntime(
     return { ok: true, proposal: finished.proposal, order: finished.order };
   }
 
-  const telegramChannel = new TelegramChannel({
+  telegramChannel = new TelegramChannel({
     botToken: cfg.telegram?.botToken || '',
     ownerChatId: cfg.telegram?.ownerChatId || '',
     helpers: cfg.telegram?.helpers || [],
@@ -1020,6 +1070,7 @@ export function createBrainRuntime(
     voice,
     sip,
     approvalRelay,
+    approvalCoordinator,
     heartbeat,
     orderStore,
     proposalStore,
@@ -1047,7 +1098,7 @@ export function createBrainRuntime(
 }
 
 const BOOL_FLAGS = new Set(['help', 'status', 'once', 'daemon', 'speak']);
-const VALUE_FLAGS = new Set(['recall', 'voice', 'sip-call', 'approval-id', 'approval-token']);
+const VALUE_FLAGS = new Set(['recall', 'voice', 'sip-call']);
 
 function parseCli(argv) {
   const flags = {};
@@ -1122,8 +1173,6 @@ async function main() {
   if (flags['sip-call'] !== undefined) {
     const res = await runtime.sip.placeOutboundCall(String(flags['sip-call']), {
       source: 'trusted',
-      approvalId: flags['approval-id'] || process.env.PAILA_APPROVAL_ID || null,
-      approvalToken: flags['approval-token'] || process.env.PAILA_APPROVAL_TOKEN || null,
     });
     console.log(JSON.stringify(res, null, 2));
     process.exitCode = res.ok ? 0 : 1;
@@ -1146,6 +1195,7 @@ async function main() {
       clearInterval(keepAlive);
       // agy runs in its own process group, so a terminal Ctrl-C no longer reaches it directly.
       runtime.abortInFlightOrder();
+      runtime.approvalCoordinator.stop();
       runtime.heartbeat.stop();
       runtime.devopsService.stop();
       await runtime.telegramChannel.stop();

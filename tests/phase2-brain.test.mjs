@@ -15,6 +15,7 @@ import { IntelligenceRouter } from '../brain/src/router.mjs';
 import { detectVoiceActivity, detectWakeWord, EdgeVoicePipeline } from '../brain/src/edge-voice.mjs';
 import { SipVoiceCoordinator } from '../brain/src/sip-voice.mjs';
 import { ApprovalRelay } from '../brain/src/approval-relay.mjs';
+import { ApprovalCoordinator } from '../brain/src/approval-coordinator.mjs';
 import { BrainHeartbeat } from '../brain/src/heartbeat.mjs';
 import { createBrainRuntime } from '../brain/src/index.mjs';
 import { PailaMcpClient } from '../bridge-client/src/mcp-client.mjs';
@@ -81,15 +82,29 @@ function createPhase2MockBridge() {
     if (req.method === 'GET' && req.url === '/health') {
       return send(200, { ok: true, service: 'paila-bridge', version: '0.1.0' });
     }
+    if (req.method === 'GET' && req.url.startsWith('/approvals/')) {
+      if (auth !== `Bearer ${BRIDGE_TOKEN}` && auth !== `Bearer ${OWNER_TOKEN}`) {
+        return send(401, { error: 'Unauthorized' });
+      }
+      const id = decodeURIComponent(req.url.slice('/approvals/'.length));
+      const item = state.approvals.get(id);
+      if (!item) return send(404, { error: 'Not found' });
+      return send(200, item);
+    }
     if (req.method === 'POST' && req.url === '/approvals/decide') {
       if (auth !== `Bearer ${OWNER_TOKEN}`) return send(401, { error: 'Unauthorized' });
       const { approvalId, approve } = JSON.parse(bodyText);
       const item = state.approvals.get(approvalId);
       if (!item) return send(404, { error: 'Not found' });
-      item.status = approve ? 'approved' : 'denied';
-      const tok = approve ? `pat_${crypto.randomBytes(10).toString('hex')}` : undefined;
-      if (tok) item._tok = tok;
-      return send(200, { approval: item, ...(tok ? { approvalToken: tok } : {}) });
+      if (!approve) {
+        item.status = 'denied';
+      } else if (item.executor === 'brain') {
+        item.status = 'approved';
+      } else {
+        item.status = 'executed';
+        item.result = { ok: true, mode: item._args?.mode || 'sip', number: item._args?.number || '' };
+      }
+      return send(200, { approval: item });
     }
     if (req.method === 'POST' && req.url === '/mcp') {
       if (auth !== `Bearer ${BRIDGE_TOKEN}`) return send(401, { error: 'Unauthorized' });
@@ -125,23 +140,17 @@ function createPhase2MockBridge() {
             approvals: [...state.approvals.values()].filter((a) => !args.onlyPending || a.status === 'pending'),
           });
         case 'phone.call_place': {
-          if (meta.approvalId && meta.approvalToken) {
-            const item = state.approvals.get(meta.approvalId);
-            if (item && item.status === 'approved' && item._tok === meta.approvalToken) {
-              item.status = 'consumed';
-              return reply({ ok: true, mode: args.mode || 'sip', number: args.number });
-            }
-            return reply({ status: 'denied', reason: 'Invalid approval' }, true);
-          }
           const id = `apr_${crypto.randomBytes(5).toString('hex')}`;
           const reqObj = {
             id,
             toolName: name,
+            executor: 'bridge',
             source: meta.source || 'trusted',
             reason: 'Tier 2 call requires owner approval',
             argsSummary: JSON.stringify(args),
             status: 'pending',
             expiresAtMs: Date.now() + 300_000,
+            _args: args,
           };
           state.approvals.set(id, reqObj);
           return reply({ status: 'approval_required', approval: reqObj }, true);
@@ -511,29 +520,37 @@ describe('Phase 2: PAILA On-Phone Linux Brain', () => {
   it('gates outbound SIP calls through PolicyGate Tier-2 owner approval and screens inbound callers', async () => {
     const agentClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN });
     const ownerClient = new PailaMcpClient({ baseUrl, bridgeToken: BRIDGE_TOKEN, ownerToken: OWNER_TOKEN });
+    const coordinator = new ApprovalCoordinator({ bridgeClient: agentClient, pollMs: 60_000 });
     const sip = new SipVoiceCoordinator({
       config: { enabled: true, registrar: 'sip.example.ch', allowedAutoAnswerNumbers: ['+41791112233'] },
       bridgeClient: agentClient,
+      approvalCoordinator: coordinator,
     });
 
-    // Without approval -> pending_approval
+    // Without approval -> pending_approval and tracked by ApprovalCoordinator
     const attempt1 = await sip.placeOutboundCall('+41 31 555 00 00');
     assert.equal(attempt1.ok, false);
     assert.equal(attempt1.state, 'pending_approval');
     assert.equal(attempt1.approvalRequired, true);
+    assert.equal(sip.listSessions().length, 0);
 
-    // Owner approves on separate owner channel
+    // Owner approves on separate owner channel (bridge executes phone.call_place -> EXECUTED)
     const approvalId = attempt1.approval.id;
-    const { approvalToken } = await ownerClient.decideApproval(approvalId, true);
+    const decided = await ownerClient.decideApproval(approvalId, true);
+    assert.equal(decided.approvalToken, undefined);
 
-    // Retry with single-use approval token -> active SIP session
-    const attempt2 = await sip.placeOutboundCall('+41315550000', { approvalId, approvalToken });
-    assert.equal(attempt2.ok, true);
-    assert.equal(attempt2.session.state, 'active');
+    // Coordinator poll detects EXECUTED and dials the SIP session exactly once
+    await coordinator.pollOnce();
+    await coordinator.pollOnce();
+    const sessions = sip.listSessions();
+    assert.equal(sessions.length, 1);
+    assert.equal(sessions[0].state, 'active');
+    assert.equal(sessions[0].number, '+41315550000');
 
-    const hung = await sip.hangup(attempt2.session.sessionId);
+    const hung = await sip.hangup(sessions[0].sessionId);
     assert.equal(hung.ok, true);
     assert.equal(hung.session.state, 'ended');
+    coordinator.stop();
 
     // Inbound unknown caller -> untrusted screening mode
     const unknownIn = sip.handleInboundCall({ callerNumber: '+41440000000' });

@@ -5,6 +5,7 @@ import io.paila.bridge.mcp.ToolRegistry
 import io.paila.bridge.policy.ApprovalStatus
 import io.paila.bridge.policy.CallContext
 import io.paila.bridge.policy.CapabilityTier
+import io.paila.bridge.policy.DecisionOutcome
 import io.paila.bridge.policy.PolicyDecision
 import io.paila.bridge.policy.PolicyGate
 import io.paila.bridge.ui.ActivityLog
@@ -169,8 +170,8 @@ class ActivityTimelineTest {
             CallContext(source = "notification")
         ) as PolicyDecision.RequireApproval
 
-        val (_, token) = gate.decide(d1.request.id, approve = true)
-        assertTrue(!token.isNullOrBlank())
+        val outcome1 = gate.decide(d1.request.id, approve = true)
+        assertTrue(outcome1 is DecisionOutcome.Execute)
         // Duplicate decision and unknown ID must not re-fire observer.
         gate.decide(d1.request.id, approve = false)
         gate.decide("apr_missing", approve = true)
@@ -178,7 +179,7 @@ class ActivityTimelineTest {
 
         assertEquals(
             listOf(
-                d1.request.id to ApprovalStatus.APPROVED,
+                d1.request.id to ApprovalStatus.EXECUTING,
                 d2.request.id to ApprovalStatus.DENIED
             ),
             decisions
@@ -191,7 +192,7 @@ class ActivityTimelineTest {
             JSONObject().put("number", "+41790000000"),
             CallContext(source = "trusted")
         ) as PolicyDecision.RequireApproval
-        val (_, token3) = throwingGate.decide(d3.request.id, approve = true)
-        assertTrue(!token3.isNullOrBlank())
+        val outcome3 = throwingGate.decide(d3.request.id, approve = true)
+        assertTrue(outcome3 is DecisionOutcome.Execute)
     }
 }

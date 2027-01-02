@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import io.paila.bridge.admin.DeviceOwnerController
+import io.paila.bridge.approval.ApprovalController
 import io.paila.bridge.capabilities.CommsProvider
 import io.paila.bridge.capabilities.DeviceInterfaceProvider
 import io.paila.bridge.capabilities.DeviceStatusProvider
@@ -39,6 +40,7 @@ class PailaBridgeService : Service() {
     private lateinit var sensorRadioProvider: SensorRadioProvider
     private lateinit var mediaProvider: MediaProvider
     private var mcpServer: McpServer? = null
+    private var approvalController: ApprovalController? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -56,6 +58,7 @@ class PailaBridgeService : Service() {
         activeMediaProvider = mediaProvider
 
         val gate = PolicyGate(
+            approvalTtlMs = 15 * 60 * 1000L,
             allowedRecipients = allowlist,
             onApprovalDecided = { notifyStateChanged() }
         ).apply {
@@ -74,23 +77,35 @@ class PailaBridgeService : Service() {
         )
         registerAllTools(registry, deviceStatus, deviceOwner, deviceInterfaces, comms, sensorRadioProvider, mediaProvider, gate)
 
+        val controller = ApprovalController(
+            gate = gate,
+            registry = registry,
+            activePackage = { UiAutomationBridge.resolveActivePackage() },
+            onChanged = { notifyStateChanged() }
+        )
         val server = McpServer(
             registry = registry,
             bridgeToken = bridgeToken,
             ownerToken = ownerToken,
             port = DEFAULT_PORT,
-            maxBodyBytes = 2 * 1024 * 1024
+            maxBodyBytes = 2 * 1024 * 1024,
+            onApproved = { req -> controller.execute(req) }
         )
         try {
             server.start()
             mcpServer = server
+            approvalController = controller
             runningPort = server.boundPort
             activePolicyGate = gate
+            activeApprovalController = controller
             activeDeviceStatusProvider = deviceStatus
             activeSensorRadioProvider = sensorRadioProvider
         } catch (_: Exception) {
+            controller.shutdown()
+            approvalController = null
             runningPort = -1
             activePolicyGate = null
+            activeApprovalController = null
             activeDeviceStatusProvider = null
             activeSensorRadioProvider = null
         }
@@ -107,8 +122,11 @@ class PailaBridgeService : Service() {
     override fun onDestroy() {
         mcpServer?.stop()
         mcpServer = null
+        approvalController?.shutdown()
+        approvalController = null
         runningPort = -1
         activePolicyGate = null
+        activeApprovalController = null
         activeDeviceStatusProvider = null
         activeSensorRadioProvider = null
         activeMediaProvider = null
@@ -657,7 +675,7 @@ class PailaBridgeService : Service() {
             ToolDefinition(
                 name = "phone.batch",
                 description = "META-INTERFACE: Execute up to 8 phone.* tool calls sequentially in one round-trip, enforcing PolicyGate on every sub-call.",
-                tier = CapabilityTier.TIER_1_BOUNDED,
+                tier = CapabilityTier.TIER_0_AUTONOMOUS,
                 inputSchema = JSONObject()
                     .put("type", "object")
                     .put("properties", JSONObject()
@@ -847,6 +865,8 @@ class PailaBridgeService : Service() {
         @Volatile var runningPort: Int = -1
             private set
         @Volatile var activePolicyGate: PolicyGate? = null
+            private set
+        @Volatile var activeApprovalController: ApprovalController? = null
             private set
         @Volatile var activeDeviceStatusProvider: DeviceStatusProvider? = null
             private set
