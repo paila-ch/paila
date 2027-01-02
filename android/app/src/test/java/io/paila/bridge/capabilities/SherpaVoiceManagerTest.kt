@@ -289,16 +289,18 @@ class SherpaVoiceManagerTest {
     @Test
     fun `legacy voice and STT prefs sanitize safely and voice input availability gates mic buttons`() {
         assertFalse(PailaTheme.isExplicitTtsVoice(null))
-        assertFalse(PailaTheme.isExplicitTtsVoice("eva"))
+        assertFalse(PailaTheme.isExplicitTtsVoice(""))
+        assertFalse(PailaTheme.isExplicitTtsVoice("bad voice!"))
+        assertTrue(PailaTheme.isExplicitTtsVoice("eva"))
         assertTrue(PailaTheme.isExplicitTtsVoice(PailaTheme.VOICE_SYSTEM))
         assertTrue(PailaTheme.isExplicitTtsVoice(PailaTheme.VOICE_DII))
-        assertEquals(PailaTheme.VOICE_SYSTEM, PailaTheme.resolveTtsVoice("eva"))
+        assertEquals(PailaTheme.VOICE_SYSTEM, PailaTheme.resolveTtsVoice("bad voice!"))
         assertEquals(PailaTheme.VOICE_DII, PailaTheme.resolveTtsVoice("dii"))
         assertEquals(
             PailaTheme.VOICE_DII,
             SherpaVoiceManager.resolveEffectiveVoiceId(
-                savedVoice = PailaTheme.resolveTtsVoice("eva"),
-                hasExplicitPref = PailaTheme.isExplicitTtsVoice("eva"),
+                savedVoice = PailaTheme.resolveTtsVoice("bad voice!"),
+                hasExplicitPref = PailaTheme.isExplicitTtsVoice("bad voice!"),
                 detectedSherpaVoice = SherpaVoiceManager.SherpaVoice.DII,
                 hasNonSherpaEngine = true,
                 defaultSynthPackage = SherpaVoiceManager.SHERPA_PACKAGE
