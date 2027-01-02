@@ -84,7 +84,7 @@ else
   fi
 
   echo "[release] Fetching origin/main, origin/stable, and tags..."
-  git fetch --quiet origin main --tags
+  git fetch --quiet --force origin main --tags
   git fetch --quiet origin "+refs/heads/stable:refs/remotes/origin/stable" 2>/dev/null || true
 
   ORIGIN_MAIN_SHA="$(git rev-parse origin/main)"
